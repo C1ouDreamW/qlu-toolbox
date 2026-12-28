@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { registerPlugin } from '@capacitor/core'
-import { ArrowLeft, BookOpenCheck, Play, RotateCcw, Save, ShieldCheck } from 'lucide-vue-next'
+import { BookOpenCheck, Play, RotateCcw, Save, ShieldCheck } from 'lucide-vue-next'
 import { defaultCreditRules, normalizeCreditRules, parseCreditPlan, summarizeCredits, type CreditCapture } from '@lumatile/academic-core'
+import MobileTopBar from './MobileTopBar.vue'
 
 defineProps<{ nativeAndroid: boolean; gradeBusy: boolean }>()
 const emit = defineEmits<{ back: [] }>()
@@ -59,9 +60,10 @@ async function start() {
 </script>
 
 <template>
-  <section class="page credit-page">
-    <button class="page-back" :disabled="running" @click="emit('back')"><ArrowLeft />返回工具箱</button>
-    <div class="page-title"><p class="eyebrow">CREDIT REPORT</p><h1>学分修读情况</h1><p>对照培养方案，核对综合素质选修课的已修、在修学分与各模块要求。</p></div>
+  <section class="subpage credit-page">
+    <MobileTopBar title="学分修读情况" back-label="返回工具箱" :back-disabled="running" @back="emit('back')" />
+    <div class="page">
+    <p class="page-lead">对照培养方案，核对综合素质选修课的已修、在修学分与各模块要求。</p>
     <section class="card credit-settings">
       <h2><BookOpenCheck />统计设置</h2>
       <div class="credit-major" role="group" aria-label="专业类型">
@@ -98,15 +100,47 @@ async function start() {
       </section>
       <details v-for="group in [{ label: '其他公选课（计入总学分）', courses: report.extra_elective }, { label: '未归类课程（不计入以上模块）', courses: report.unmatched }]" :key="group.label" class="card credit-result"><summary>{{ group.label }} · {{ group.courses.length }} 门</summary><ul class="credit-courses"><li v-for="(course, index) in group.courses" :key="index"><strong>{{ course.name }}</strong><span>{{ course.term }} · {{ course.credit }} 学分 · {{ course.state === 'passed' ? `成绩 ${course.score}` : course.state === 'in_progress' ? '在修' : '未通过' }}</span></li></ul></details>
     </template>
+    </div>
   </section>
 </template>
 
 <style scoped>
-.credit-page{--credit-muted:#667d93;--credit-surface:#f1f6fa;--credit-line:#d8e6f1;--credit-blue:#075ebd}
-.credit-page .card{display:block;margin-bottom:16px}.credit-page h2{display:flex;align-items:center;margin:0 0 14px;font-size:17px}.credit-page h2 svg{width:20px;margin-right:8px}
-.credit-major{display:grid;grid-template-columns:1fr 1fr;gap:10px}.credit-major button{padding:13px 6px;border:1px solid var(--credit-line);border-radius:12px;background:var(--credit-surface);color:inherit}.credit-major button[aria-pressed=true]{border-color:var(--credit-blue);color:var(--credit-blue)}.credit-major strong,.credit-major small{display:block}.credit-major strong{font-size:14px}.credit-major small{margin-top:6px;font-size:11px}
-.credit-rules{margin-top:18px}.credit-page summary{padding:10px 0;cursor:pointer;font-size:13px;font-weight:650}.credit-rules summary small{display:block;margin-top:5px;color:var(--credit-muted);font-weight:400}.credit-rules label{display:grid;grid-template-columns:minmax(0,1fr) 80px;align-items:center;gap:10px;margin:12px 0;font-size:13px}.credit-rules input{width:100%;padding:10px;border:1px solid var(--credit-line);border-radius:8px;background:var(--credit-surface);color:inherit;font:inherit}.credit-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.credit-actions .secondary{margin:0}
-.credit-privacy{font-size:12px;line-height:1.7;color:var(--credit-muted);margin:18px 0}.credit-privacy svg{width:15px;height:15px;vertical-align:middle;margin-right:5px}.credit-note{font-size:12px;line-height:1.6;color:var(--credit-muted)}.credit-warning{padding:14px;border-radius:12px;background:#fff3d6;color:#795510;font-size:13px;line-height:1.6}.credit-total{display:block;margin:10px 0 18px;font-size:42px;letter-spacing:-1px;color:var(--credit-blue);font-variant-numeric:tabular-nums}.credit-total small{font-size:16px;letter-spacing:0;color:var(--credit-muted);font-weight:400}.credit-overview progress{width:100%;height:10px;accent-color:var(--credit-blue)}.credit-facts{display:grid;grid-template-columns:1fr 1fr;margin-top:14px;font-size:13px;color:var(--credit-muted)}.credit-facts strong{margin-left:6px;font-size:22px;color:var(--credit-blue)}
-.credit-result p,.credit-module p{font-size:13px;line-height:1.7}.credit-result article{padding:12px 0;border-top:1px solid var(--credit-line);font-size:14px}.credit-result article p{margin-bottom:0;color:var(--credit-muted)}.credit-result>small{color:var(--credit-muted);font-size:11px}.credit-badge{display:inline-block;padding:6px 10px;border-radius:8px;background:#fff3d6;color:#795510;font-size:12px}.credit-badge[data-satisfied=true]{background:#e3f3eb;color:#176442}.credit-subs{padding-left:18px;font-size:12px;line-height:1.9}.credit-courses{list-style:none;padding:0;margin:0}.credit-courses li{padding:11px 0;border-top:1px solid var(--credit-line);font-size:13px;overflow-wrap:anywhere}.credit-courses strong,.credit-courses span{display:block}.credit-courses span{margin-top:5px;color:var(--credit-muted);font-size:12px;line-height:1.6}
-@media(prefers-color-scheme:dark){.credit-page{--credit-muted:#9eb1c1;--credit-surface:#1b2e40;--credit-line:#324c63;--credit-blue:#83c5ff}.credit-warning,.credit-badge{color:#ffd979;background:#302817}.credit-badge[data-satisfied=true]{color:#91dfb4;background:#173e30}}
+.credit-page .card{display:block;margin-bottom:14px}
+.credit-page h2{display:flex;align-items:center;margin:0 0 14px;font-size:16px;color:var(--text)}
+.credit-page h2 svg{width:19px;height:19px;margin-right:8px;color:var(--primary)}
+.credit-major{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.credit-major button{padding:12px 8px;border:1px solid var(--line-strong);border-radius:12px;background:var(--surface-2);color:var(--text)}
+.credit-major button[aria-pressed=true]{border-color:var(--primary);color:var(--primary);background:var(--primary-soft)}
+.credit-major strong,.credit-major small{display:block}
+.credit-major strong{font-size:14px}
+.credit-major small{margin-top:5px;font-size:11px;color:var(--muted)}
+.credit-major button[aria-pressed=true] small{color:var(--primary);opacity:.88}
+.credit-rules{margin-top:16px}
+.credit-page summary{padding:10px 0;cursor:pointer;font-size:13px;font-weight:700;color:var(--text)}
+.credit-rules summary small{display:block;margin-top:4px;color:var(--muted);font-weight:400}
+.credit-rules label{display:grid;grid-template-columns:minmax(0,1fr) 80px;align-items:center;gap:10px;margin:12px 0;font-size:13px}
+.credit-rules input{width:100%;padding:9px 10px;border:1px solid var(--line-strong);border-radius:9px;background:var(--surface-2);color:var(--text);font:inherit}
+.credit-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.credit-actions .secondary{margin:0}
+.credit-privacy{font-size:12px;line-height:1.65;color:var(--muted);margin:16px 0}
+.credit-privacy svg{width:15px;height:15px;vertical-align:middle;margin-right:5px;color:var(--primary)}
+.credit-note{font-size:12px;line-height:1.6;color:var(--muted)}
+.credit-page .error{padding:11px 12px;border:1px solid var(--red-line);border-radius:12px;background:var(--red-soft);color:var(--red);font-size:12px;line-height:1.55}
+.credit-warning{padding:12px 14px;border:1px solid var(--amber-line);border-radius:12px;background:var(--amber-soft);color:var(--amber);font-size:13px;line-height:1.6}
+.credit-total{display:block;margin:8px 0 16px;font-size:40px;letter-spacing:-1px;color:var(--primary);font-variant-numeric:tabular-nums}
+.credit-total small{font-size:15px;letter-spacing:0;color:var(--muted);font-weight:400}
+.credit-overview progress{width:100%;height:9px;accent-color:var(--primary-btn)}
+.credit-facts{display:grid;grid-template-columns:1fr 1fr;margin-top:14px;font-size:13px;color:var(--muted)}
+.credit-facts strong{margin-left:6px;font-size:21px;color:var(--primary)}
+.credit-result p,.credit-module p{font-size:13px;line-height:1.65;color:var(--text)}
+.credit-result article{padding:12px 0;border-top:1px solid var(--line);font-size:14px}
+.credit-result article p{margin-bottom:0;color:var(--muted)}
+.credit-result>small{color:var(--muted);font-size:11px}
+.credit-badge{display:inline-block;padding:5px 10px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-size:12px}
+.credit-badge[data-satisfied=true]{background:var(--green-soft);color:var(--green)}
+.credit-subs{padding-left:18px;font-size:12px;line-height:1.9;color:var(--muted)}
+.credit-courses{list-style:none;padding:0;margin:0}
+.credit-courses li{padding:11px 0;border-top:1px solid var(--line);font-size:13px;overflow-wrap:anywhere}
+.credit-courses strong,.credit-courses span{display:block}
+.credit-courses span{margin-top:4px;color:var(--muted);font-size:12px;line-height:1.55}
 </style>
