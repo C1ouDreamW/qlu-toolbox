@@ -12,7 +12,7 @@ description: >-
 ## 一、硬性红线（操作前必读）
 
 1. **必须获得用户明确授权**：日常开发任务严禁修改版本号、更新日志、发布开关、线上清单或创建推送标签。
-2. **唯一版本入口**：人工只改 [config/release-versions.json](../../../config/release-versions.json)；严禁手改 `package.json`、`package-lock.json`、`apps/mobile/package.json`、`apps/desktop/python/lumatile/__init__.py` 中的生成版本号。
+2. **唯一版本入口**为 [config/release-versions.json](../../../config/release-versions.json)。Tauri 构建元数据与 `apps/mobile/package.json`、`package-lock.json` 中的移动版本字段由脚本生成。
 3. **不可变发布与渠道隔离**：
    - 已公开的版本、GitHub Release 资产和标签**绝不覆盖替换**；修复问题必须递增版本号和原生构建号发新版。
    - 严禁将 Alpha APK 改名充当 Stable；Alpha 与 Stable 各自保持独立证书指纹与更新清单。

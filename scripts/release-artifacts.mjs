@@ -19,13 +19,12 @@ export function assertWindowsX64(bytes) {
   if (offset > bytes.length - 6 || bytes.readUInt32LE(offset) !== 0x00004550 || bytes.readUInt16LE(offset + 4) !== 0x8664) throw new Error('Expected a Windows x64 executable')
 }
 
-// PE ProductVersion may include the builder's fourth numeric build component.
-export function assertWindowsProductVersion(actual, expected) {
-  compareVersions(expected, expected)
-  if (typeof actual !== 'string') throw new Error('Windows executable version mismatch')
-  const parts = actual.split('.')
-  if ((parts.length !== 3 && parts.length !== 4) || parts.slice(0, 3).join('.') !== expected ||
-      (parts.length === 4 && (!/^(0|[1-9]\d*)$/.test(parts[3]) || Number(parts[3]) > 65535))) throw new Error('Windows executable version mismatch')
+export function assertWindowsFileVersion(parts, expected) {
+  if (!Array.isArray(parts) || parts.length !== 4 ||
+      !parts.every(part => Number.isInteger(part) && part >= 0 && part <= 65535) ||
+      parts.join('.') !== expected) {
+    throw new Error('Windows native build version mismatch')
+  }
 }
 
 export function taggedRelease(root, platform, tag, requireEnabled = true) {
@@ -67,6 +66,16 @@ export function targetFor(platform) {
   if (platform === 'windows') return desktopTarget('win32', 'x64')
   if (platform === 'macos') return desktopTarget('darwin', 'arm64')
   throw new Error(`Unknown desktop platform: ${platform}`)
+}
+
+export function desktopPackageNames({ platform, channel, version }) {
+  const target = targetFor(platform)
+  if (channel !== 'debug') return artifactFileNames(target, version, false, channel)
+  assertChannelVersion(version, channel)
+  return platform === 'macos' ? { dmg: `LumaTile-Debug-macOS-v${version}-arm64.dmg` } : {
+    installer: `LumaTile-Debug-Windows-v${version}-x64-Setup.exe`,
+    portable: `LumaTile-Debug-Windows-v${version}-x64.zip`,
+  }
 }
 
 export function manifestTarget(platform) {

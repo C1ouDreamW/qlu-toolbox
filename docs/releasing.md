@@ -8,6 +8,8 @@
 
 Alpha / Debug 可以与 Stable 共存，私有数据互不读取；需要转移课表时，由用户主动导出再导入。Android 不同机器的 Debug 密钥可能不同，签名冲突时只处理独立 Debug 应用，不卸载 Stable。
 
+桌面使用 Tauri 构建。Windows 用 `npm run dist:installer` 生成 NSIS 安装包和单文件便携 ZIP，macOS 用 `npm run dist:mac` 生成 ad-hoc 签名的 DMG。Debug 产物位于 `release/`，可用 `node scripts/verify-release-build.mjs --rehearsal <windows|macos> release release/verification.json` 校验。
+
 ## 发布客户端
 
 1. 在 `config/release-versions.json` 更新对应渠道的共用版本号和三个原生构建号。分别在三份 `changelogs/<platform>.md` 添加同版本的日志。

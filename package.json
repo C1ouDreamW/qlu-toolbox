@@ -9,26 +9,21 @@
   ],
   "author": "C1ouDreamW",
   "description": "一格有光：面向齐鲁工业大学学生的非官方本地校园效率工具",
-  "main": "dist-electron/apps/desktop/electron/main.js",
   "type": "module",
   "scripts": {
     "doctor": "node scripts/doctor.mjs",
     "release:prepare": "node scripts/prepare-release.mjs",
-    "test:release": "node --test tests/release.test.mjs tests/desktop-manifest.test.mjs tests/release-pipeline.test.mjs tests/rehearsal.test.mjs tests/android-signing.test.mjs tests/channels.test.mjs tests/detach-dmg.test.mjs",
-    "predev": "node scripts/prepare-release.mjs --platform host",
-    "dev": "concurrently -k \"vite --config apps/desktop/vite.config.ts --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
-    "dev:tauri": "node scripts/desktop-tauri.mjs dev",
-    "typecheck": "vue-tsc -p apps/desktop/tsconfig.json --noEmit && tsc -p apps/desktop/electron/tsconfig.json --noEmit",
+    "test:release": "node --test tests/release.test.mjs tests/desktop-manifest.test.mjs tests/release-pipeline.test.mjs tests/rehearsal.test.mjs tests/android-signing.test.mjs tests/channels.test.mjs tests/detach-dmg.test.mjs tests/updates.test.mjs",
+    "dev": "node scripts/desktop-tauri.mjs dev",
+    "typecheck": "vue-tsc -p apps/desktop/tsconfig.json --noEmit",
     "test:mobile": "vitest run --config apps/mobile/vitest.config.ts",
-    "test:desktop": "npm run build:electron && node --test tests/desktop.test.mjs tests/updates.test.mjs",
+    "test:desktop": "cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml && node --test tests/desktop.test.mjs",
     "build:renderer": "vite build --config apps/desktop/vite.config.ts",
-    "build:electron": "tsc -p apps/desktop/electron/tsconfig.json",
-    "build:backend": "uv run --locked pyinstaller --noconfirm --distpath backend-dist --workpath backend-build apps/desktop/python/LumaTileWorker.spec",
-    "build": "npm run typecheck && npm run build:renderer && npm run build:electron",
-    "dist": "node scripts/prepare-release.mjs --platform windows && npm run build:backend && npm run build && electron-builder --win dir --x64",
-    "dist:zip": "node scripts/prepare-release.mjs --platform windows && npm run build:backend && npm run build && electron-builder --win zip --x64",
-    "dist:installer": "node scripts/prepare-release.mjs --platform windows && npm run build:backend && npm run build && electron-builder --win nsis --x64",
-    "dist:mac": "node scripts/prepare-release.mjs --platform macos && npm run build:backend && npm run build && electron-builder --mac dmg --arm64",
+    "build": "npm run typecheck && npm run build:renderer",
+    "dist": "node scripts/desktop-tauri.mjs build",
+    "dist:zip": "node scripts/desktop-tauri.mjs build --platform windows --portable-only",
+    "dist:installer": "node scripts/desktop-tauri.mjs build --platform windows",
+    "dist:mac": "node scripts/desktop-tauri.mjs build --platform macos",
     "mobile:dev": "npm run dev --workspace @lumatile/mobile",
     "mobile:build": "npm run build --workspace @lumatile/mobile",
     "mobile:sync": "npm run cap:sync --workspace @lumatile/mobile"
@@ -43,92 +38,12 @@
     "vue": "^3.5.17"
   },
   "devDependencies": {
-    "@electron/asar": "3.4.1",
     "@tauri-apps/cli": "^2.13.1",
     "@vitejs/plugin-vue": "^6.0.0",
-    "concurrently": "^9.2.0",
-    "cross-env": "^7.0.3",
-    "electron": "^37.2.0",
-    "electron-builder": "^26.0.12",
     "js-yaml": "4.3.0",
-    "vitest": "^4.0.0",
     "typescript": "^5.8.3",
     "vite": "^7.0.4",
-    "vue-tsc": "^3.0.1",
-    "wait-on": "^8.0.4"
-  },
-  "build": {
-    "appId": "student.qlu.toolbox",
-    "productName": "LumaTile",
-    "asar": true,
-    "compression": "maximum",
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist-renderer/**/*",
-      "dist-electron/apps/desktop/electron/**/*",
-      "dist-electron/packages/release-contract/**/*",
-      "package.json",
-      "config/release-migration.json",
-      "apps/desktop/assets/**/*",
-      "packages/branding/lumatile.png",
-      "packages/branding/lumatile-alpha.png",
-      {
-        "from": "apps/desktop/python/lumatile",
-        "to": "lumatile",
-        "filter": ["build-info.json"]
-      }
-    ],
-    "win": {
-      "icon": "apps/desktop/assets/lumatile.ico",
-      "target": ["nsis"],
-      "artifactName": "LumaTile_v${version}_${arch}.${ext}",
-      "extraResources": [
-        {
-          "from": "backend-dist/LumaTileWorker.exe",
-          "to": "backend/LumaTileWorker.exe"
-        }
-      ]
-    },
-    "mac": {
-      "icon": "apps/desktop/assets/lumatile.icns",
-      "category": "public.app-category.education",
-      "identity": "-",
-      "entitlements": "apps/desktop/installer-assets/entitlements.mac.plist",
-      "entitlementsInherit": "apps/desktop/installer-assets/entitlements.mac.plist",
-      "target": ["dmg"],
-      "artifactName": "LumaTile_v${version}_${arch}.${ext}",
-      "extraResources": [
-        {
-          "from": "backend-dist/LumaTileWorker",
-          "to": "backend/LumaTileWorker"
-        }
-      ]
-    },
-    "dmg": {
-      "title": "LumaTile ${version}",
-      "artifactName": "LumaTile_v${version}_${arch}.${ext}"
-    },
-    "nsis": {
-      "artifactName": "LumaTile_v${version}_${arch}_Setup.${ext}",
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "perMachine": false,
-      "selectPerMachineByDefault": false,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "LumaTile",
-      "runAfterFinish": true,
-      "deleteAppDataOnUninstall": false,
-      "installerLanguages": ["zh_CN"],
-      "displayLanguageSelector": false,
-      "installerIcon": "apps/desktop/assets/lumatile.ico",
-      "uninstallerIcon": "apps/desktop/assets/lumatile.ico",
-      "installerHeader": "apps/desktop/installer-assets/installerHeader.bmp",
-      "installerSidebar": "apps/desktop/installer-assets/installerSidebar.bmp",
-      "uninstallerSidebar": "apps/desktop/installer-assets/installerSidebar.bmp",
-      "include": "apps/desktop/installer-assets/installer.nsh"
-    }
+    "vitest": "^4.0.0",
+    "vue-tsc": "^3.0.1"
   }
 }

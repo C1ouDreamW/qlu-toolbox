@@ -1,4 +1,4 @@
-"""Android 更新弹窗的 Markdown 渲染与高度回归。需先运行 npm run mobile:build。"""
+"""Android 更新弹窗的 Markdown 渲染与高度回归。需使用允许检查更新的移动端构建。"""
 import functools
 import http.server
 import json
@@ -97,6 +97,9 @@ class MobileUpdateDialogTests(unittest.TestCase):
     def test_update_notes_render_markdown_without_filling_the_screen(self):
         if not (ROOT / 'apps/mobile/dist/index.html').exists():
             self.skipTest('Build the mobile renderer before running UI regression tests')
+        metadata = ROOT / 'apps/mobile/build-info.json'
+        if metadata.exists() and not json.loads(metadata.read_text(encoding='utf-8'))['updatesEnabled']:
+            self.skipTest('This UI regression requires a renderer with updates enabled')
         from playwright.sync_api import sync_playwright
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=str(ROOT)))
         thread = threading.Thread(target=server.serve_forever, daemon=True)

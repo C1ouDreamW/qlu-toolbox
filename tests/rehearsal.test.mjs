@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { rehearsalIdentity } from '../scripts/rehearse-release.mjs'
-import { assertWindowsProductVersion, assertWindowsX64, createReleaseBundle } from '../scripts/release-artifacts.mjs'
+import { assertWindowsFileVersion, assertWindowsX64, createReleaseBundle, desktopPackageNames } from '../scripts/release-artifacts.mjs'
 import { publishPlatformRelease } from '../scripts/publish-release.mjs'
 import { assertAndroidApkIdentity } from '../scripts/android-apk-verification.mjs'
 
@@ -92,6 +92,25 @@ test('Windows native metadata rejects arm64, x86, truncated and invalid PE heade
 })
 
 test('Windows four-part resource versions match the application version without accepting other releases', () => {
-  for (const actual of ['2.0.4', '2.0.4.0', '2.0.4.83']) assert.doesNotThrow(() => assertWindowsProductVersion(actual, '2.0.4'))
-  for (const actual of ['2.0.5.0', '2.0.40.0', '2.0.4-beta', '2.0.4.0.0', '2.0.4.foo', '2.0.4.-1', '2.0.4.65536', '2.0.4.00', undefined]) assert.throws(() => assertWindowsProductVersion(actual, '2.0.4'), /mismatch/)
+  assert.doesNotThrow(() => assertWindowsFileVersion([2, 0, 4, 83], '2.0.4.83'))
+  for (const actual of [[2, 0, 5, 83], [2, 0, 4, 0], [2, 0, 4], [2, 0, 4, 83, 0], [2, 0, 4, -1], [2, 0, 4, 65536], ['2', 0, 4, 83], '2.0.4.83', undefined]) {
+    assert.throws(() => assertWindowsFileVersion(actual, '2.0.4.83'), /mismatch/)
+  }
+})
+
+test('desktop package names preserve published artifact names and isolate Debug', async t => {
+  const { root } = await fixture(t)
+  assert.deepEqual(desktopPackageNames(rehearsalIdentity(root, 'windows').information), {
+    installer: 'LumaTile-Debug-Windows-v2.0.6-debug.0-x64-Setup.exe',
+    portable: 'LumaTile-Debug-Windows-v2.0.6-debug.0-x64.zip',
+  })
+  assert.deepEqual(desktopPackageNames(rehearsalIdentity(root, 'macos').information), {
+    dmg: 'LumaTile-Debug-macOS-v2.0.5-debug.0-arm64.dmg',
+  })
+  assert.deepEqual(desktopPackageNames({ platform: 'windows', channel: 'stable', version: '2.0.6' }), {
+    installer: 'LumaTile-Windows-v2.0.6-x64-Setup.exe', portable: 'LumaTile-Windows-v2.0.6-x64.zip',
+  })
+  assert.deepEqual(desktopPackageNames({ platform: 'macos', channel: 'alpha', version: '2.0.6-alpha.1' }), {
+    dmg: 'LumaTile-Alpha-macOS-v2.0.6-alpha.1-arm64.dmg',
+  })
 })

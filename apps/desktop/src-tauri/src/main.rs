@@ -19,7 +19,7 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let info = BuildInfo::load()?;
-    let _policy = identity::bridge_version(identity::MIGRATION_POLICY)?;
+    let bridge_version = identity::bridge_version(identity::MIGRATION_POLICY)?;
     let context = tauri::generate_context!();
     if info.application_id != context.config().identifier
         || Some(&info.product_name) != context.config().product_name.as_ref()
@@ -28,8 +28,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("原生应用包与桌面构建元数据不一致".into());
     }
-    if std::env::args().nth(1).as_deref() == Some("--build-info") {
-        println!("{}", identity::PREPARED_BUILD);
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--build-info") {
+        let mut metadata: serde_json::Value = serde_json::from_str(identity::PREPARED_BUILD)?;
+        metadata["bridgeVersion"] = serde_json::json!(bridge_version);
+        if let Some(output) = args.next() {
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(output)?;
+            writeln!(file, "{metadata}")?;
+        } else {
+            println!("{metadata}");
+        }
         return Ok(());
     }
 

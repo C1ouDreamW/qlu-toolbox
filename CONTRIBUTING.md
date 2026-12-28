@@ -40,13 +40,12 @@
 
 按[项目结构](README.md#项目结构)查找源码。`apps/` 下按桌面端、Android、官网和服务端分目录，仓库级开发和打包命令在根目录运行。官网与服务端有自己的[本地验证命令](deploy/server/README.md#本地检查)。
 
-桌面使用 Node.js 22、uv 与 Python 3.12；Android 额外需要 JDK 21、SDK API 36、build-tools 36.0.0。桌面只支持原生 Windows x64 / macOS arm64，不使用 Rosetta 构建 arm64 包。新机器无需正式或 Alpha 签名材料。
+客户端使用 Node.js 22。桌面需要通过 rustup 安装 Rust stable，Windows x64 还需 MSVC C++ Build Tools、Windows SDK 和 WebView2 Runtime，macOS arm64 需要原生 Node、Rust 和 Xcode Command Line Tools。Android 需要 JDK 21、SDK API 36 和 build-tools 36.0.0。
 
 先安装锁定依赖，再检查当前目标：
 
 ```shell
 npm ci
-uv sync --locked
 npm run doctor
 # 仅 Android：npm run doctor -- --platform android
 # 两者一起：npm run doctor -- --platform all
@@ -57,16 +56,13 @@ npm run doctor
 桌面启动：
 
 ```shell
-npm run build:electron
 npm run dev
 ```
 
-Tauri 改造分支使用原生 Rust stable 工具链。`--ui-rehearsal` 使用临时应用数据和无痕主窗口，适合验证设置、课表和教务采集。
+`--ui-rehearsal` 使用临时应用数据和无痕主窗口，适合验证设置、课表和教务采集。
 
 ```shell
-npm run doctor -- --tauri
-npm run dev:tauri -- --ui-rehearsal
-cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+npm run dev -- --ui-rehearsal
 ```
 
 移动端 Web 开发使用 `npm run mobile:dev`；原生 Debug 构建步骤见 [`apps/mobile/README.md`](apps/mobile/README.md)。两个开发入口均默认 Debug，使用独立名称、包名和私有数据目录，关闭在线更新与匿名统计。不要用正式 key 给 Debug 签名。不同机器的 Android Debug key 不同，无法直接覆盖时只卸载 Debug 应用并保留所需 Debug 测试数据；不要卸载 Stable 解决开发安装冲突。
@@ -74,8 +70,6 @@ cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 针对修改范围验证：
 
 ```shell
-uv lock --check
-uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v
 npm run test:release
 npm run test:desktop
 npm run test:mobile
@@ -83,22 +77,22 @@ npm run typecheck
 npm run build
 ```
 
-桌面完整 Debug 打包使用 Windows 的 `npm run dist:installer` / `npm run dist:zip`，或原生 arm64 Mac 的 `npm run dist:mac`；这些入口自动准备身份并构建 Python worker。只运行 electron-builder 可能打入上次构建的 worker，不作为版本一致性验收。
+桌面 Debug 打包使用 Windows 的 `npm run dist:installer`（NSIS 和 ZIP）或 `npm run dist:zip`（仅 ZIP），或原生 arm64 Mac 的 `npm run dist:mac`。入口会生成渠道配置，调用 Tauri CLI，并将包写入 `release/`。
 
-Windows 也可运行[免安装目录构建脚本](apps/desktop/scripts/build.bat)或[安装包构建脚本](apps/desktop/scripts/build-installer.bat)。脚本会从仓库根目录安装依赖并运行对应的 Debug 构建命令。
+Windows 也可运行[便携 ZIP 构建脚本](apps/desktop/scripts/build.bat)或[安装包构建脚本](apps/desktop/scripts/build-installer.bat)。脚本会从仓库根目录安装依赖并运行对应的 Debug 构建命令。
 
-开发准备会把当前渠道版本注入 package / lock / Python 版本载体，并生成被忽略的 build-info.json。提交前检查 diff，勿将本地 Debug 注入当作版本发布提交；只还原本次生成的版本字段，保留真实依赖和源码修改。平台渠道权威配置、实际产物核验与迁移状态见 [`config/README.md`](config/README.md)。
+桌面版本和渠道由被 Git 忽略的 Tauri 配置与 `build-info.json` 提供。移动构建还会更新 workspace 和锁文件的版本字段，提交前只清理本次生成的版本 diff。平台渠道配置与产物核验见 [`config/README.md`](config/README.md)。
 
 PR CI 和构建演练只使用 Debug / 临时密钥；同仓库与 fork PR 均不接收 Alpha 或正式长期签名 Secret。Alpha 是独立的长期测试应用，需要单独的版本、包身份、更新源及 Android 签名；把 Debug 包重新命名或把 Alpha 包覆盖到 Stable 都不构成发布。流程与停点见[签名规则](docs/release-security.md)。
 
-修改桌面 Python 依赖时在根目录使用 `uv add` 或 `uv remove`。服务端 Python 依赖在 `backend/` 管理。修改前端依赖请使用 `npm install`，并一并提交相应的锁文件。
+修改桌面原生依赖使用 Cargo，前端依赖使用 npm，同时提交相应锁文件。`backend/` 的 Python 依赖和根目录 `tooling` 组中的可选素材与浏览器工具分别由 uv 管理。
 
 ### CI 按改动范围执行
 
 | 改动 | 运行的检查 |
 | --- | --- |
-| 桌面源码、桌面 Python 依赖 | Windows 和 macOS 的测试、Debug 打包及包内身份校验 |
-| Windows 安装素材或脚本、macOS 图标或权限文件 | 对应桌面平台的检查 |
+| 桌面 Vue 或 Tauri 源码和依赖 | Windows 和 macOS 的测试、Debug 打包及包内身份校验 |
+| Windows 安装素材或脚本、macOS 图标 | 对应桌面平台的检查 |
 | Android 应用源码或构建入口 | Android 的测试、Debug 打包及包内身份校验 |
 | 双端共享包、根 npm 锁文件 | Windows、macOS 和 Android 检查 |
 | 发布工具、渠道配置、工作流 | 对应的发布工具测试、工作流检查和受影响的客户端构建 |
@@ -110,7 +104,7 @@ Alpha 和 Stable 各自使用三端共用标签，命令与签名规则见[发�
 
 ## 代码与数据要求
 
-- 保持 Vue 渲染进程、Electron 主进程和 Python Bridge 之间的权限边界；渲染进程不应直接访问文件系统、数据库或任意系统命令。
+- 文件系统、数据库和系统命令由 Rust 管理。仅本地 `main` 窗口拥有 Tauri IPC capability。独立教务窗口使用受限的原生回传通道。
 - 新增工具应遵守本地优先、手动登录、最小权限和不收集账号信息的原则。
 - 不要提交账号、密码、验证码、Cookie、成绩文件、浏览器档案、未经脱敏的日志或包含个人信息的测试材料。
 - 不要提交构建目录、安装包、压缩包、数据库、代码签名证书、私钥或其他凭据。
@@ -129,6 +123,6 @@ Pull Request 需要说明：
 - 已知问题或后续工作；
 - 涉及界面修改时，提供不包含个人信息的截图或录屏。
 
-跨平台适配还应在真实目标系统上验证开发启动、应用打包、首次启动、本地 Python 后端、文件选择与打开、浏览器登录和核心工具流程。可以在 Pull Request 中提供测试构建的生成方法，但不要把生成的二进制文件提交进 Git。
+跨平台适配还应在真实目标系统上验证开发启动、应用打包、首次启动、文件选择与打开、独立教务窗口登录和核心工具流程。可以在 Pull Request 中提供测试构建的生成方法。
 
 所有外部贡献都需要经过维护者审查后合入。正式安装包、GitHub Release、发布标签和签名材料仅由维护者控制的发布流程处理；贡献者提供的二进制文件不会直接作为正式版本发布。

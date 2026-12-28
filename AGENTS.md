@@ -21,13 +21,12 @@
 | 路径 | 职责 |
 |---|---|
 | `apps/desktop/src/` | 桌面 Vue 3 + TypeScript 页面、组件、样式与 `store.ts` 状态 |
-| `apps/desktop/electron/` | `main.ts` 主进程、`preload.cts` 权限接口、`bridge.ts` Python IPC 客户端与更新逻辑 |
-| `apps/desktop/python/` | `main.py`、`lumatile/bridge.py` 负责本地 Bridge / Worker 入口与任务调度。`lumatile/core/` 和 `lumatile/modules/` 保存桌面领域规则、存储和 Playwright 自动化。PyInstaller spec 同在此目录。 |
+| `apps/desktop/src-tauri/` | Tauri 2 原生壳，负责本地存储、Excel 读写、系统对话框、联网与独立教务 WebView |
 | `apps/mobile/src/`、`apps/mobile/android/` | 移动 Vue / Web Worker；Capacitor 8、Kotlin、Room、受限教务 WebView 与原生插件 |
 | `frontend/website/`、`frontend/console/` | 公开官网直接部署 `public/`，维护者控制台使用 Vue、TypeScript 和 Vite 构建后部署 `dist/` |
 | `backend/` | 共享 Django API、认证、数据和定时任务。项目配置在 `config/`，业务与迁移在 `portal/`。 |
 | `packages/` | `contracts` 数据契约、`academic-core` 学业规则、`schedule-ui` 课表交互逻辑、`update-notes` 更新说明解析、`release-contract` 版本和更新协议、`school-web` 共用教务脚本、`branding` 品牌素材 |
-| `tests/` | 客户端 Python unittest 与仓库级 Node.js 测试。服务端回归放在 `backend/tests/`，Vitest 测试与移动端和共享包源码就近存放。 |
+| `tests/` | 仓库级 Node.js 测试与可选的移动端浏览器回归。桌面 Rust 测试与本地代码就近存放。服务端回归放在 `backend/tests/`，Vitest 测试与移动端和共享包源码就近存放。 |
 | `config/`、`changelogs/`、`scripts/`、`.github/workflows/` | 平台渠道配置、变更日志、开发和发布脚本、CI 与部署工作流 |
 | `deploy/server/`、`deploy/update-source/` | 生产 Compose、Nginx 和部署脚本；旧版更新源部署资料 |
 | `docs/`、`tools/logo-animation/` | 项目文档与 README 素材；自带依赖的独立 React / Remotion 工程 |
@@ -39,39 +38,38 @@
 
 ## 环境与常用命令
 
-使用 Node.js 22、npm workspaces、uv 和 Python 3.12（`.python-version`）；Android 额外需要 JDK 21、SDK API 36、build-tools 36.0.0。macOS arm64 构建使用原生 Node / Python，不能通过 Rosetta 构建。
+客户端使用 Node.js 22 和 npm workspaces。桌面还需要原生 Rust stable 及系统构建工具，Android 需要 JDK 21、SDK API 36 和 build-tools 36.0.0。macOS arm64 桌面构建使用原生 Node 和 Rust。服务端和可选素材工具使用 uv 与 Python 3.12（`.python-version`）。
 
 以下命令默认在仓库根目录执行，按需选择，不是每次修改的必跑清单。
 
 | 场景 | 命令 |
 |---|---|
-| 安装锁定依赖 | `npm ci`；`uv sync --locked` |
+| 安装客户端锁定依赖 | `npm ci`，桌面原生依赖由 Cargo 按 `Cargo.lock` 获取 |
 | 环境诊断 | `npm run doctor`（桌面）；`npm run doctor -- --platform android` 或 `--platform all` |
-| 桌面开发 | 先 `npm run build:electron`，再 `npm run dev`；修改 Electron TypeScript 后重新编译并重启 |
+| 桌面开发 | `npm run dev`（Tauri Debug，原生 WebView） |
 | 移动 Web 开发 | `npm run mobile:dev`（原生功能仍需 Android 验证） |
-| Python 测试 | `uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v`，可用 `-p 'test_credit_report.py'` 等缩小范围 |
-| 桌面测试 | `npm run test:desktop`（已包含 Electron 编译） |
+| 桌面测试 | `npm run test:desktop`（Rust 单测、macOS WebKit 回归及渲染桥接测试） |
+| 可选移动端浏览器回归 | `uv run --locked --group tooling python -B -m unittest discover -s tests -v`，需要 Edge。更新弹窗用例需要启用更新检查的移动端测试构建。 |
 | 移动 Vue 测试 | `npm run test:mobile` |
 | 共享包测试 | `npm test --workspace @lumatile/academic-core`；同样适用于 `@lumatile/schedule-ui`、`@lumatile/update-notes` |
-| 类型检查 | `npm run typecheck`（桌面 Vue 与 Electron）；`npm run typecheck --workspace @lumatile/mobile`（移动 Vue） |
-| Web / Electron 构建 | `npm run build`（已包含桌面类型检查）；`npm run mobile:build`（已包含移动类型检查） |
+| 类型检查 | `npm run typecheck`（桌面 Vue）；`npm run typecheck --workspace @lumatile/mobile`（移动 Vue） |
+| Web 构建 | `npm run build`（桌面，包含类型检查）或 `npm run mobile:build`（移动，包含类型检查） |
 | Android 资源同步 | 先 `npm run mobile:build`，再 `npm run mobile:sync`，之后才构建原生包 |
 | Android Lint / 单测 / Debug APK | 在 `apps/mobile/android/` 执行 `./gradlew lintDebug testDebugUnitTest assembleDebug`；Windows 使用 `./gradlew.bat` |
 | 发布脚本与锁文件检查 | `npm run test:release`；Python 依赖变更时 `uv lock --check` |
-| 桌面 Debug 打包 | Windows：`npm run dist:installer` / `npm run dist:zip`；macOS：`npm run dist:mac`（均会构建 Python Worker） |
+| 桌面 Debug 打包 | Windows 用 `npm run dist:installer`（NSIS 和 ZIP）或 `npm run dist:zip`（仅 ZIP），macOS 用 `npm run dist:mac`（DMG） |
 
 根应用目前没有统一的 Lint / 格式化脚本，不要假设存在 `npm run lint` 或全仓 Prettier。动画工程的命令在其目录内执行，见[动画工程说明](tools/logo-animation/README.md)。官网与服务端的验证命令见[生产服务说明](deploy/server/README.md)。
 
 ## 架构与代码组织
 
-- 桌面调用链为 Vue → `window.lumatile` / preload → Electron IPC → Python Bridge。文件系统、数据库和进程操作留在对应特权层；保持 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`。
-- Python 沿用现有分工：`domain.py` 放领域规则与校验，`service.py` 编排浏览器和文件操作，`worker.py` 处理任务入口与事件；仅在任务需要时增加对应文件，不为每个工具补齐空层。
-- 修改 IPC 方法或事件时，沿实际调用链同步受影响的 preload、类型、调用方、Python 分发与测试。Bridge / Worker 的 stdout 用于逐行 JSON 协议，诊断信息写 stderr，不能混入普通日志。
+- 桌面调用链为 Vue → `window.lumatile`（`src/bridge.ts`）→ Tauri IPC → Rust。仅本地 `main` 窗口持有特权 capability。`school-session` 教务窗口通过受来源、任务令牌、大小和摘要约束的原生通道回传数据。
+- 修改桌面 IPC 方法或事件时，同步检查渲染桥接、类型、调用方、Rust 命令、capability 与测试。文件系统、数据库和进程操作留在原生层。
 - 移动端通过已有 Capacitor 插件访问原生能力；教务页面留在无通用 JavaScript Bridge 的独立 WebView，不能导航到拥有 Capacitor 权限的主 WebView 中。
 - 控制台静态前端从 `console.lumatile.cn` 请求 `api.lumatile.cn/v1/`。管理操作使用 API 域名的 Django 会话 Cookie、精确的跨域来源和 CSRF 校验，后端接口自行验证维护者权限。
-- 共享 TypeScript 领域规则放在 `packages/academic-core`，契约放在 `packages/contracts`，不引入 Electron、Capacitor 或 UI 依赖。桌面仍有 Python 对应规则；变更学年、学期、导出字段、GPA 或学分规则时核对双端语义与现有合成样本，不顺带迁移整套实现。
+- 共享 TypeScript 领域规则放在 `packages/academic-core`，契约放在 `packages/contracts`。共享包保持平台无关。变更学年、学期、导出字段、GPA 或学分规则时核对桌面与 Android 消费方及现有合成样本。
 - Vue 使用 `<script setup lang="ts">`、Composition API；保持 TypeScript `strict`。沿用文件局部风格；Android 原生源码使用 Kotlin。
-- 修改依赖使用 npm 或 `uv add` / `uv remove`，同步对应 `package-lock.json` 或 `uv.lock`；不要引入另一套包管理器。遵守 `.gitattributes` 换行规则，避免无关格式化。
+- 依赖改动使用 npm、Cargo 或 `uv add` / `uv remove`，同步对应锁文件。遵守 `.gitattributes` 换行规则，避免无关格式化。
 
 ## 错误处理与数据安全
 
@@ -88,7 +86,7 @@
 - 按受影响行为与风险选择验证，优先运行相关测试；新增或修复的非平凡行为缺少覆盖时，补充小型回归测试。纯文档或格式调整检查 diff 及涉及的路径、命令即可。相关检查通过后，无新风险不重复运行或扩大到完整套件。
 - 共享逻辑检查受影响的桌面与 Android 使用方；存储、权限、更新、签名或构建变更按受影响链路选择集成验证。涉及校园网登录、原生 WebView、安装升级时，说明实际完成及尚未完成的设备验证，不将全平台真机验收作为每次修改的前置条件。
 - 日常开发、调试和本地验证优先使用 Debug 渠道；执行打包命令前，按实际渠道配置确认构建目标；未经明确授权，不生成或发布正式渠道产物。
-- 启动和构建会注入版本，检查 package / lock / Python 版本载体的 diff；只处理本次生成的改动，不覆盖用户原有修改或真实依赖变更。
+- 桌面构建将版本写入被 Git 忽略的 Tauri 配置和构建元数据。移动构建会更新 workspace 和锁文件中的移动版本，提交前只清理本次注入产生的 diff，保留用户原有修改和真实依赖变更。
 - 完成时简要说明修改内容、已执行验证及未验证部分；不创建未经要求的验收报告、总结文档或检查清单。
 
 ## Git 与发布边界

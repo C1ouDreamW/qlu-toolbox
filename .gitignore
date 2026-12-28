@@ -53,7 +53,6 @@ node_modules/
 *.onefile-build/
 nuitka-crash-report*.xml
 *.spec
-!LumaTileWorker.spec
 .history
 
 # Playwright 与诊断输出

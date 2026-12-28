@@ -122,8 +122,7 @@ Alpha 和 Stable 各自使用一个三端共用版本号。Windows、macOS 和 A
 - **GPA 计算器**：读取分项成绩 XLSX，展示课程成绩分项，支持逐课勾选并计算总学分、总成绩点和加权平均 GPA。
 - **学分修读情况（v2.0.1 新增）**：登录教务后自动读取培养方案修读要求、官方课程映射与全部学年成绩，在本地统计综合素质选修课各模块的学分进度与缺口，给出修读建议，支持自定义修读规则。感谢 [@LoMoCatAp](https://github.com/LoMoCatAp) 贡献。
 - **任务记录**：保存成功、失败、取消和异常中断的任务状态。
-- **本地设置**：管理默认目录、浏览器偏好、主题、启动页、更新检查和登录状态。
-- **备用浏览器**：Edge 和 Chrome 均不可用时，可在应用内按需下载与当前 Playwright 版本匹配的 Chromium。
+- **本地设置**：管理默认目录、主题、启动页、更新检查和教务登录状态。
 
 <p align="center">
   <a href="docs/readme/desktop-home.webp"><img src="docs/readme/desktop-home.webp" width="900" alt="一格有光 v2.0.4 桌面端首页"></a>
@@ -135,7 +134,7 @@ Alpha 和 Stable 各自使用一个三端共用版本号。Windows、macOS 和 A
 
 前往 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 下载对应平台的文件：
 
-- Windows 推荐使用 x64 Setup 安装包。新版文件名为 `LumaTile-Windows-v*-x64-Setup.exe`，2.0.4 的文件名为 `LumaTile_v2.0.4_x64_Setup.exe`。需要免安装使用时，下载 Windows ZIP，完整解压后运行 `LumaTile.exe`，不要只复制可执行文件。
+- Windows 推荐使用 `LumaTile-Windows-v*-x64-Setup.exe`。系统缺少 WebView2 Runtime 时，安装程序会联网安装。使用便携版时，解压 Windows ZIP 后运行其中的 `LumaTile.exe`，系统需已安装 WebView2 Runtime。旧版 2.0.4 的安装包文件名为 `LumaTile_v2.0.4_x64_Setup.exe`。
 - Apple Silicon Mac 下载 arm64 DMG，打开后将 `LumaTile.app` 拖入“应用程序”。新版文件名为 `LumaTile-macOS-v*-arm64.dmg`，2.0.4 的文件名为 `LumaTile_v2.0.4_arm64.dmg`。当前不提供 Intel Mac 版本。
 
 macOS 构建使用 ad-hoc 签名校验完整应用及其内嵌组件，尚未使用 Apple 开发者证书签名或公证。首次启动若被阻止：
@@ -149,20 +148,18 @@ macOS 构建使用 ad-hoc 签名校验完整应用及其内嵌组件，尚未使
 ### 使用流程
 
 1. 打开“分项成绩导出”，选择学年、学期和保存目录。
-2. 在弹出的浏览器窗口中手动完成教务系统登录。
-3. 返回工具箱确认继续，等待查询、校验和保存完成。
+2. 在独立教务窗口中手动登录。
+3. 登录后等待应用查询成绩、校验文件并保存。
 4. 可直接跳转到 GPA 计算器，也可稍后导入保存的 `.xlsx` 文件。
 
-浏览器默认尝试顺序为 Microsoft Edge、Google Chrome、备用 Chromium，可在设置中调整首选浏览器。浏览器登录数据使用工具箱专用档案，不会读取日常浏览器个人资料。
-
-若系统没有可用的 Edge 或 Chrome，应用会先征求同意，再下载备用 Chromium。首次下载约 180 MiB，安装后约占用 350 MiB，需要能够访问 Playwright 浏览器下载服务。
+教务窗口使用 Windows WebView2 或 macOS WKWebView。设置中的「保留教务登录状态」控制专用会话是否留存。
 
 ### 更新与本地数据
 
-- 应用启动时优先检查自建更新源，也可在设置中手动检查；不可用时回退到 GitHub，桌面版只提示更新，不自动下载安装。
-- Windows 安装版可在关闭应用后直接运行新版安装程序覆盖升级；免安装版应完整解压新版并替换旧程序目录。
+- 应用从 GitHub Release 检查当前平台和渠道的更新，也可在设置中手动检查。更新提示会引导到下载页。
+- Windows 安装版使用新版安装程序，便携版直接替换程序文件。
 - macOS 使用新版 DMG 中的 `LumaTile.app` 替换旧版本。
-- 覆盖升级不会删除设置、任务记录、浏览器档案或导出文件。
+- 新版桌面端继续读取同渠道的已有设置、课表、学分规则和任务记录。首次切换到系统 WebView 时需要重新登录教务系统。
 
 为兼容旧版本，品牌切换后仍沿用 `QLUToolbox` 数据目录名称；这只是内部存储路径，不影响用户可见品牌。
 
@@ -236,8 +233,8 @@ LumaTile 保持迁移版的 applicationId 和正式签名，并持续递增 vers
 - 应用不建设代登录、Cookie 中转或成绩云端存储服务。
 - 账号、密码、验证码和 Cookie 不会发送到开发者服务器。
 - 成绩文件和 GPA 结果只在本地处理；用户主动通过其他应用分享文件不在此范围内。
-- 桌面登录状态保存在专用浏览器档案，Android 登录状态保存在应用 WebView 数据中，均可由用户清除。
-- Android 对顶层导航、TLS、XLSX 和更新 APK 进行额外校验；桌面版通过 Electron 沙箱、上下文隔离和预加载层限制渲染进程权限。
+- 桌面与 Android 的教务登录状态保存在各自的专用 WebView 数据中，均可由用户清除。
+- 桌面将文件、存储和系统权限授予本地渲染窗口，通过独立的教务 WebView 采集数据。Android 对顶层导航、TLS、XLSX 和更新 APK 进行额外校验。
 - 启动时更新检查只读取公开更新源上的静态清单。「匿名使用统计」开启时，客户端每次启动额外向同一服务器发送一次心跳，内容仅为随机安装编号、软件版本和系统类型，不含任何个人信息，也不与账号或成绩关联；该功能与"启动时检查更新"是两个独立开关，可分别关闭。
 - 应用每次启动还会读取一次更新源公告（对静态文件的普通 GET 请求，不带任何标识符），同一公告只弹窗一次。
 
@@ -249,14 +246,12 @@ LumaTile 保持迁移版的 applicationId 和正式签名，并持续递增 vers
 
 - Node.js 22
 - npm
-- [uv](https://docs.astral.sh/uv/)
-- Python 3.12，由 uv 按 `.python-version` 准备
+- 桌面需要 Rust stable。Windows x64 使用 MSVC C++ Build Tools 和 Windows SDK，macOS arm64 使用 Xcode Command Line Tools
 - Android 开发额外需要 JDK 21、Android SDK 36 和可用的 Android Gradle 工具链
 
-安装根 workspace 和 Python 依赖：
+安装客户端 workspace 依赖并检查开发环境。
 
 ```powershell
-uv sync --locked
 npm ci
 npm run doctor -- --platform all
 ```
@@ -265,23 +260,15 @@ npm run doctor -- --platform all
 
 日常开发默认生成独立的 **LumaTile Debug**，不需要正式 / Alpha key，不读取 Stable 私有数据，也不请求在线更新。完整新机器检查和贡献流程见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
-客户端版本统一维护在 [`config/release-versions.json`](config/release-versions.json)，开发和打包入口自动准备渠道版本和平台构建号，可能产生可见的版本载体改动。只读检查和平台日志见[版本说明](config/README.md)。桌面开发仅支持原生 Windows x64、macOS arm64，Rosetta 下请切换到 arm64 Node/Python。
-
-首次启动开发环境前先编译 Electron 主进程：
+桌面开发和打包入口根据 `config/release-versions.json` 生成 Tauri 配置与构建元数据。macOS arm64 使用原生 Node 和 Rust。见[版本说明](config/README.md)。
 
 ```powershell
-npm run build:electron
 npm run dev
 ```
 
-修改 `apps/desktop/electron/` 下的 TypeScript 后，需要重新执行 `npm run build:electron` 再重启开发进程。
-
-开发版默认使用项目 `.venv` 中的 Python，可通过 `LUMATILE_PYTHON` 指定其他解释器。旧变量 `QLU_PYTHON` 继续作为兼容回退；同时设置时优先使用 `LUMATILE_PYTHON`。
-
-桌面端验证命令：
+桌面端验证命令
 
 ```powershell
-uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v
 npm run typecheck
 npm run test:desktop
 npm run build
@@ -290,7 +277,7 @@ npm run build
 构建本地 Debug 产物（Alpha / Stable 由维护者的渠道发布入口处理）：
 
 ```powershell
-# Windows NSIS 安装包
+# Windows NSIS 安装包和便携 ZIP
 npm run dist:installer
 
 # Windows 免安装 ZIP
@@ -303,13 +290,13 @@ npm run dist:zip
 npm run dist:mac
 ```
 
-可验证应用签名与内嵌资源是否完整：
+验证 `release/` 中的 DMG、应用签名和原生版本。
 
 ```bash
-codesign --verify --deep --strict --verbose=2 "release/mac-arm64/LumaTile Debug.app"
+node scripts/verify-release-build.mjs --rehearsal macos release release/verification.json
 ```
 
-桌面产物输出到 `release/`；Python Worker 构建中间产物输出到 `backend-dist/` 和 `backend-build/`。
+桌面产物输出到 `release/`。Tauri 构建中间产物位于 `apps/desktop/src-tauri/target/`。
 
 ### Android 端
 
@@ -344,7 +331,7 @@ Release APK 必须配置长期正式签名，具体环境变量和密钥库要�
 
 | 目录 | 职责 |
 | --- | --- |
-| [`apps/desktop/`](apps/desktop/) | Windows 和 macOS 应用。Vue 界面在 `src/`，Electron 主进程和 preload 在 `electron/`，本地 Python Bridge 和 Worker 在 `python/`，打包素材在 `assets/` 和 `installer-assets/`。 |
+| [`apps/desktop/`](apps/desktop/) | Windows 和 macOS 应用。Vue 界面在 `src/`，原生 Tauri 工程在 `src-tauri/`，打包素材在 `assets/` 和 `installer-assets/`。 |
 | [`apps/mobile/`](apps/mobile/) | Android 应用。Vue、Web Worker 在 `src/`，Capacitor 原生工程和 Kotlin 代码在 `android/`。 |
 | [`frontend/website/`](frontend/website/) | 公开官网。静态页面和下载逻辑在 `public/`，测试在 `tests/`。 |
 | [`frontend/console/`](frontend/console/) | 独立运营控制台。登录、反馈、发布、统计与操作记录通过 API 域名访问后端。 |

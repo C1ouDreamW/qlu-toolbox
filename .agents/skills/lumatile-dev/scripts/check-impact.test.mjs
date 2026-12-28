@@ -21,14 +21,14 @@ test('pure markdown changes mark docsOnly without running heavy test suites', ()
   assert.match(result.commands[0], /纯文档改动/)
 })
 
-test('packages/academic-core triggers package, desktop, mobile checks and python sync reminder', () => {
+test('packages/academic-core triggers package, desktop and mobile checks', () => {
   const result = analyzeImpact(['packages/academic-core/src/credit.ts'])
   assert.equal(result.docsOnly, false)
   assert.ok(result.commands.includes('npm test --workspace @lumatile/academic-core'))
   assert.ok(result.commands.includes('npm run typecheck'))
   assert.ok(result.commands.includes('npm run test:mobile'))
   assert.ok(result.commands.includes('npm run typecheck --workspace @lumatile/mobile'))
-  assert.ok(result.reminders.some(item => item.includes('apps/desktop/python/lumatile/modules/')))
+  assert.ok(result.reminders.some(item => item.includes('双端语义')))
   assert.ok(result.reminders.some(item => item.includes('npm run mobile:build && npm run mobile:sync')))
 })
 
@@ -40,16 +40,16 @@ test('backend openapi change triggers console build and test', () => {
   assert.ok(result.highRisk.some(item => item.category === '安全隔离与鉴权边界'))
 })
 
-test('single python test narrows unittest scope with -p', () => {
-  const result = analyzeImpact(['tests/test_credit_report.py'])
+test('optional mobile browser tests use the standalone tooling environment', () => {
+  const result = analyzeImpact(['tests/test_android_schedule_capture.py'])
   assert.deepEqual(result.commands, [
-    "uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -p 'test_credit_report.py' -v",
+    'uv run --locked --group tooling python -B -m unittest discover -s tests -v',
   ])
 })
 
 test('version carrier debug injection and release boundary trigger hygiene warnings', () => {
   const result = analyzeImpact(
-    ['package.json', 'config/release-versions.json', 'apps/desktop/electron/preload.cts'],
+    ['package.json', 'config/release-versions.json', 'apps/desktop/src-tauri/capabilities/main.json'],
     { suspectedDebugInjection: ['package.json'] },
   )
   assert.ok(result.hygieneWarnings.some(item => item.includes('疑似版本注入脏改动')))
@@ -70,6 +70,6 @@ test('Tauri changes trigger Rust verification and classify native security, stor
   const result = analyzeImpact(['tauri.conf.json', 'src/school_window/transfer.rs', 'src/storage.rs', 'src/network.rs']
     .map(file => `apps/desktop/src-tauri/${file}`))
   assert.ok(result.areas.includes('desktop-tauri'))
-  assert.ok(result.commands.includes('cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml'))
+  assert.ok(result.commands.includes('npm run test:desktop'))
   assert.equal(result.highRisk.length, 3)
 })

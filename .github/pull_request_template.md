@@ -16,22 +16,21 @@
 
 - 操作系统及版本：
 - CPU 架构：
-- Node.js / Python 版本（如相关）：
+- Node.js / Rust / Python 版本（如相关）：
 
 已执行：
 
 - [ ] `uv lock --check`
-- [ ] `uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v`
+- [ ] `npm run test:desktop`
 - [ ] `npm run typecheck`
 - [ ] `npm run build`
-- [ ] `npm run build:backend`
 - [ ] 已完成与目标平台对应的应用打包验证
 - [ ] 已完成与本次改动相关的手动验证
 - [ ] 不适用的检查已在下方说明原因
 
 手动验证步骤与结果：
 
-<!-- 涉及跨平台适配时，请说明开发启动、打包安装、Python 后端、文件操作、浏览器登录和核心工具的验证结果。 -->
+<!-- 涉及跨平台适配时，请说明开发启动、打包安装、文件操作、教务窗口登录和核心工具的验证结果。 -->
 
 ## 影响与兼容性
 

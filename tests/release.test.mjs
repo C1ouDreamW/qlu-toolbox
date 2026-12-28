@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { prepareRelease } from '../scripts/prepare-release.mjs'
+import { desktopBuildInfoPath, prepareRelease } from '../scripts/prepare-release.mjs'
 import { assertStableVersion, extractReleaseNotes, hostReleasePlatform, resolveRelease, validateReleaseConfig } from '../scripts/release-config.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const files = ['package.json', 'package-lock.json', 'apps/mobile/package.json', 'apps/desktop/python/lumatile/__init__.py', 'pyproject.toml', 'uv.lock']
+const files = ['package.json', 'package-lock.json', 'apps/mobile/package.json', 'pyproject.toml', 'uv.lock']
+const desktopConfigPath = 'apps/desktop/src-tauri/tauri.generated.conf.json'
+const desktopPlistPath = 'apps/desktop/src-tauri/Info.generated.plist'
 const versions = () => ({ schemaVersion: 1, windows: { version: '2.0.5' }, macos: { version: '2.0.6' }, android: { version: '2.0.7', versionCode: 16 } })
 const readJson = async file => JSON.parse(await readFile(file, 'utf8'))
 const writeJson = (file, value) => writeFile(file, `${JSON.stringify(value, null, 2)}\n`)
@@ -81,8 +83,8 @@ test('check is read-only; verify rejects stale carriers without changing them', 
   const dir = await fixture(t)
   const before = await snapshot(dir)
   const result = await prepareRelease({ root: dir, platform: 'macos', tag: 'mac-v2.0.6', check: true })
-  assert.deepEqual(result.files, ['package.json', 'package-lock.json', 'apps/desktop/python/lumatile/__init__.py', 'apps/desktop/python/lumatile/build-info.json'])
-  await assert.rejects(readFile(join(dir, 'apps/desktop/python/lumatile/build-info.json')), /ENOENT/)
+  assert.deepEqual(result.files, [desktopBuildInfoPath, desktopConfigPath, desktopPlistPath])
+  for (const file of result.files) await assert.rejects(readFile(join(dir, file)), /ENOENT/)
   assert.deepEqual(await snapshot(dir), before)
   await assert.rejects(prepareRelease({ root: dir, platform: 'macos', verify: true }), /stale/)
   assert.deepEqual(await snapshot(dir), before)
@@ -95,24 +97,16 @@ test('one checkout prepares distinct desktop versions while preserving Android a
   const pkg = await readJson(join(dir, 'package.json'))
   pkg.description = 'User edit retained'
   await writeJson(join(dir, 'package.json'), pkg)
+  const expectedFiles = { ...before, 'package.json': await readFile(join(dir, 'package.json'), 'utf8') }
   for (const [platform, version] of [['windows', '2.0.5'], ['macos', '2.0.6']]) {
     await prepareRelease({ root: dir, platform })
-    assert.equal((await readJson(join(dir, 'package.json'))).version, version)
-    assert.equal((await readJson(join(dir, 'package.json'))).description, 'User edit retained')
-    assert.match(await readFile(join(dir, 'apps/desktop/python/lumatile/__init__.py'), 'utf8'), new RegExp(`__version__ = "${version.replaceAll('.', '\\.')}"`))
-    const lock = await readJson(join(dir, 'package-lock.json'))
-    assert.equal(lock.version, version)
-    assert.equal(lock.packages[''].version, version)
-    const originalLock = JSON.parse(before['package-lock.json'])
-    lock.version = originalLock.version
-    lock.packages[''].version = originalLock.packages[''].version
-    assert.deepEqual(lock, originalLock)
-    assert.equal(await readFile(join(dir, 'apps/mobile/package.json'), 'utf8'), before['apps/mobile/package.json'])
+    const info = await readJson(join(dir, desktopBuildInfoPath))
+    assert.equal(info.version, version)
+    assert.equal(info.platform, platform)
+    assert.deepEqual(await snapshot(dir), expectedFiles)
     assert.deepEqual((await prepareRelease({ root: dir, platform, verify: true })).files, [])
     assert.deepEqual((await prepareRelease({ root: dir, platform })).files, [])
   }
-  const after = await snapshot(dir)
-  for (const file of ['pyproject.toml', 'uv.lock', 'config/release-versions.json']) assert.equal(after[file], before[file])
 })
 
 test('Android preparation changes only mobile version records and preserves desktop versions', async t => {
@@ -143,51 +137,8 @@ test('bad identity, missing notes and invalid carriers fail before any mutation'
   assert.deepEqual(await snapshot(dir), before)
   await writeJson(join(dir, 'package-lock.json'), { lockfileVersion: 3, packages: {} })
   const invalidLockSnapshot = await snapshot(dir)
-  await assert.rejects(prepareRelease({ root: dir, platform: 'windows' }), /lockfile/)
+  await assert.rejects(prepareRelease({ root: dir, platform: 'android' }), /lockfile/)
   assert.deepEqual(await snapshot(dir), invalidLockSnapshot)
-})
-
-test('missing Python version fails without partially updating package and lockfile', async t => {
-  const dir = await fixture(t)
-  await writeFile(join(dir, 'apps/desktop/python/lumatile/__init__.py'), '"""User file without a version."""\n')
-  const before = await snapshot(dir)
-  await assert.rejects(prepareRelease({ root: dir, platform: 'windows' }), /__version__/)
-  assert.deepEqual(await snapshot(dir), before)
-})
-
-test('preparation keeps Alpha and Debug installer identities, executables and worker metadata distinct', async t => {
-  const dir = await fixture(t)
-  const config = { schemaVersion: 2,
-    windows: { stable: { version: '2.0.5', buildNumber: 1 }, alpha: { version: '2.1.0-alpha.1', buildNumber: 1 } },
-    macos: { stable: { version: '2.0.6', buildNumber: 3 }, alpha: { version: '2.1.0-alpha.1', buildNumber: 2 } },
-    android: { stable: { version: '2.0.7', versionCode: 16 }, alpha: { version: '2.1.0-alpha.1', versionCode: 1 } } }
-  await writeJson(join(dir, 'config/release-versions.json'), config)
-  for (const channel of ['alpha', 'debug', 'stable']) {
-    await prepareRelease({ root: dir, platform: 'macos', channel })
-    const pkg = await readJson(join(dir, 'package.json'))
-    const info = await readJson(join(dir, 'apps/desktop/python/lumatile/build-info.json'))
-    assert.equal(pkg.build.appId, info.applicationId)
-    assert.equal(pkg.build.productName, info.productName)
-    assert.equal(pkg.build.mac.executableName, info.productName, 'A shared executableName also forces a shared .app / installer directory')
-    assert.equal(pkg.build.win.executableName, info.productName)
-    assert.equal(pkg.build.mac.bundleVersion, info.nativeBuildVersion)
-    assert.equal(pkg.build.mac.extendInfo.CFBundleShortVersionString, info.baseVersion)
-    assert.equal(pkg.build.nsis.shortcutName, info.productName)
-    const suffix = channel === 'alpha' ? '-alpha' : ''
-    assert.equal(pkg.build.win.icon, `apps/desktop/assets/lumatile${suffix}.ico`)
-    assert.equal(pkg.build.mac.icon, `apps/desktop/assets/lumatile${suffix}.icns`)
-    assert.equal(pkg.build.nsis.installerIcon, pkg.build.win.icon)
-    assert.equal(pkg.build.nsis.uninstallerIcon, pkg.build.win.icon)
-    assert.equal(pkg.build.nsis.installerHeader, `apps/desktop/installer-assets/installerHeader${suffix}.bmp`)
-    assert.equal(pkg.build.nsis.installerSidebar, `apps/desktop/installer-assets/installerSidebar${suffix}.bmp`)
-    assert.equal(pkg.build.nsis.uninstallerSidebar, pkg.build.nsis.installerSidebar)
-    for (const path of [pkg.build.win.icon, pkg.build.mac.icon, pkg.build.nsis.installerHeader, pkg.build.nsis.installerSidebar]) {
-      assert.ok((await readFile(join(root, path))).length > 0, path)
-    }
-    assert.equal(info.channel, channel)
-    assert.equal(info.dataNamespace, channel === 'stable' ? 'QLUToolbox' : `LumaTile-${channel === 'alpha' ? 'Alpha' : 'Debug'}`)
-    assert.deepEqual((await prepareRelease({ root: dir, platform: 'macos', channel, verify: true })).files, [])
-  }
 })
 
 test('CLI anchors to the repository, rejects typos and never mutates in check mode', async () => {
