@@ -42,8 +42,9 @@ if (values.platform !== 'android') {
     const vswhere = join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Microsoft Visual Studio/Installer/vswhere.exe')
     command('MSVC x64 Build Tools', vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationVersion'],
       value => /^\d+\./.test(value), '通过 Visual Studio Installer 安装「使用 C++ 的桌面开发」和 Windows SDK')
+    const webview2Key = 'Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     const script = [
-      "Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C89390A672}','HKCU:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C89390A672}' -Name pv -ErrorAction SilentlyContinue",
+      `Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\WOW6432Node\\${webview2Key}','HKCU:\\SOFTWARE\\${webview2Key}' -Name pv -ErrorAction SilentlyContinue`,
       "Where-Object { $_.pv -and $_.pv -ne '0.0.0.0' }",
       'Select-Object -First 1 -ExpandProperty pv',
     ].join(' | ')
