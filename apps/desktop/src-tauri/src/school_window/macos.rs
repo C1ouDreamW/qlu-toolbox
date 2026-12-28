@@ -1,12 +1,18 @@
-use super::{navigation_allowed, school_origin, transfer::MAX_MESSAGE_BYTES, NativeEvent, SESSION};
+use super::{
+    navigation_allowed, school_origin, transfer::MAX_MESSAGE_BYTES, valid_download_length,
+    NativeEvent, DOWNLOAD_FAILED, DOWNLOAD_SIZE_ERROR, SESSION,
+};
 use crate::workbook::MAX_WORKBOOK_BYTES;
 use objc2::{
     define_class, msg_send,
     rc::Retained,
     runtime::{NSObject, ProtocolObject},
-    DeclaredClass, MainThreadMarker, MainThreadOnly,
+    DeclaredClass, MainThreadMarker, MainThreadOnly, Message,
 };
-use objc2_foundation::{ns_string, NSObjectProtocol, NSString, NSUUID};
+use objc2_foundation::{
+    ns_string, NSObjectProtocol, NSProgressReporting, NSRunLoop, NSRunLoopCommonModes, NSString,
+    NSTimer, NSUUID,
+};
 use objc2_foundation::{NSData, NSError, NSURLResponse, NSURL};
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKDownloadRedirectPolicy, WKNavigation, WKNavigationAction,
@@ -17,9 +23,14 @@ use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebViewConfiguration,
     WKWebsiteDataStore,
 };
-use std::cell::Cell;
-use std::sync::mpsc::SyncSender;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    ptr::NonNull,
+    sync::mpsc::SyncSender,
+};
 use tauri::Url;
+use tempfile::TempDir;
 use uuid::Uuid;
 
 define_class!(
@@ -95,8 +106,19 @@ pub(super) fn configuration(
 pub(super) struct NavigationState {
     session: Uuid,
     events: SyncSender<NativeEvent>,
-    download: Cell<*const WKDownload>,
+    download: RefCell<Option<ActiveDownload>>,
     generation: Cell<u64>,
+}
+
+struct ActiveDownload {
+    handle: Retained<WKDownload>,
+    timer: Retained<NSTimer>,
+}
+
+impl Drop for ActiveDownload {
+    fn drop(&mut self) {
+        self.timer.invalidate();
+    }
 }
 
 define_class!(
@@ -190,34 +212,31 @@ define_class!(
             _: &NSString,
             decide: &block2::DynBlock<dyn Fn(*mut NSURL)>,
         ) {
-            let Some(url) = native_url(response.URL()).filter(|url| self.allowed_download(url))
-            else {
+            let destination = native_url(response.URL())
+                .filter(|_| self.ivars().download.borrow().is_none())
+                .and_then(|url| {
+                    SESSION.with(|slot| {
+                        let mut slot = slot.try_borrow_mut().ok()?;
+                        slot.as_mut()
+                            .filter(|session| session.session_id == self.ivars().session)?
+                            .begin_download(url.as_str())
+                    })
+                });
+            let Some(destination) = destination else {
                 decide.call((std::ptr::null_mut(),));
                 return;
             };
-            let length = response.expectedContentLength();
-            if self.ivars().download.get().is_null()
-                && (1..=MAX_WORKBOOK_BYTES as i64).contains(&length)
-            {
-                let destination = SESSION.with(|slot| {
-                    let mut slot = slot.try_borrow_mut().ok()?;
-                    let session = slot
-                        .as_mut()
-                        .filter(|session| session.session_id == self.ivars().session)?;
-                    let mut path = std::path::PathBuf::new();
-                    session
-                        .begin_download(url.as_str(), &mut path)
-                        .then_some(path)
-                });
-                if let Some(destination) = destination {
-                    self.ivars().download.set(download);
-                    let path =
-                        NSURL::fileURLWithPath(&NSString::from_str(&destination.to_string_lossy()));
-                    decide.call((Retained::as_ptr(&path).cast_mut(),));
-                    return;
-                }
+            if !valid_download_length(response.expectedContentLength()) {
+                let _ = self
+                    .ivars()
+                    .events
+                    .try_send(NativeEvent::NativeDownload(Err(DOWNLOAD_SIZE_ERROR)));
+                decide.call((std::ptr::null_mut(),));
+                return;
             }
-            decide.call((std::ptr::null_mut(),));
+            let path = NSURL::fileURLWithPath(&NSString::from_str(&destination.to_string_lossy()));
+            self.watch_download(download, destination);
+            decide.call((Retained::as_ptr(&path).cast_mut(),));
         }
 
         #[unsafe(method(download:willPerformHTTPRedirection:newRequest:decisionHandler:))]
@@ -239,12 +258,12 @@ define_class!(
 
         #[unsafe(method(downloadDidFinish:))]
         fn download_finished(&self, download: &WKDownload) {
-            self.finish_download(download, true);
+            self.finish_download(download, Ok(()));
         }
 
         #[unsafe(method(download:didFailWithError:resumeData:))]
         fn download_failed(&self, download: &WKDownload, _: &NSError, _: Option<&NSData>) {
-            self.finish_download(download, false);
+            self.finish_download(download, Err(DOWNLOAD_FAILED));
         }
     }
 );
@@ -278,13 +297,60 @@ impl NavigationHandler {
             })
     }
 
-    fn finish_download(&self, download: &WKDownload, ok: bool) {
-        if std::ptr::eq(self.ivars().download.get(), download) {
-            self.ivars().download.set(std::ptr::null());
+    fn watch_download(&self, download: &WKDownload, destination: PathBuf) {
+        let progress = download.progress();
+        let events = self.ivars().events.clone();
+        let check = block2::RcBlock::new(move |timer: NonNull<NSTimer>| {
+            let oversized = progress.completedUnitCount() > MAX_WORKBOOK_BYTES as i64
+                || std::fs::metadata(&destination)
+                    .is_ok_and(|file| file.len() > MAX_WORKBOOK_BYTES as u64);
+            if oversized
+                && events
+                    .try_send(NativeEvent::NativeDownload(Err(DOWNLOAD_SIZE_ERROR)))
+                    .is_ok()
+            {
+                unsafe { timer.as_ref() }.invalidate();
+            }
+        });
+        // Common modes also cover native event tracking while the window is being dragged.
+        let timer = unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(0.2, true, &check);
+            NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        };
+        self.ivars().download.replace(Some(ActiveDownload {
+            handle: download.retain(),
+            timer,
+        }));
+    }
+
+    fn finish_download(&self, download: &WKDownload, result: Result<(), &'static str>) {
+        let mut active = self.ivars().download.borrow_mut();
+        if active
+            .as_ref()
+            .is_some_and(|active| std::ptr::eq(&*active.handle, download))
+        {
+            active.take();
             let _ = self
                 .ivars()
                 .events
-                .try_send(NativeEvent::NativeDownload(ok));
+                .try_send(NativeEvent::NativeDownload(result));
+        }
+    }
+
+    pub(super) fn cancel_download(&self, temp: TempDir) {
+        let Some(active) = self.ivars().download.borrow_mut().take() else {
+            return;
+        };
+        active.timer.invalidate();
+        // Keep the private destination alive until WebKit has stopped writing.
+        let temp = RefCell::new(Some(temp));
+        let done = block2::RcBlock::new(move |_: *mut NSData| {
+            temp.borrow_mut().take();
+        });
+        unsafe {
+            active.handle.setDelegate(None);
+            active.handle.cancel(Some(&done));
         }
     }
 
@@ -308,7 +374,7 @@ pub(super) fn install_navigation(
         .set_ivars(NavigationState {
             session,
             events,
-            download: Cell::new(std::ptr::null()),
+            download: RefCell::new(None),
             generation: Cell::new(0),
         });
     unsafe {

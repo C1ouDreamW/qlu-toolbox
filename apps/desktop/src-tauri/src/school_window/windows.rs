@@ -1,7 +1,7 @@
-use super::{NativeEvent, SESSION};
+use super::{valid_download_length, NativeEvent, DOWNLOAD_FAILED, DOWNLOAD_SIZE_ERROR, SESSION};
 use crate::workbook::MAX_WORKBOOK_BYTES;
 use ::windows::core::{Interface, HSTRING, PWSTR};
-use std::{path::PathBuf, sync::mpsc::SyncSender};
+use std::sync::mpsc::SyncSender;
 use uuid::Uuid;
 use webview2_com::{
     take_pwstr, BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
@@ -45,29 +45,30 @@ pub(super) fn install_hooks(
                 let Some(args) = args else { return Ok(()) };
                 let mut pending = false;
                 let result = (|| {
+                    // Suppress the default download UI for accepted and rejected downloads.
+                    args.SetHandled(true)?;
                     let download = args.DownloadOperation()?;
                     let mut uri = PWSTR::null();
                     download.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
-                    let mut length = -1;
-                    download.TotalBytesToReceive(&mut length)?;
-                    if length > MAX_WORKBOOK_BYTES as i64 {
-                        return args.SetCancel(true);
-                    }
                     let target = SESSION.with(|slot| {
                         let mut slot = slot.try_borrow_mut().ok()?;
-                        let session = slot
-                            .as_mut()
-                            .filter(|session| session.session_id == session_id)?;
-                        let mut path = PathBuf::new();
-                        session.begin_download(&uri, &mut path).then_some(path)
+                        slot.as_mut()
+                            .filter(|session| session.session_id == session_id)?
+                            .begin_download(&uri)
                     });
                     let Some(target) = target else {
                         return args.SetCancel(true);
                     };
                     pending = true;
+                    let mut length = -1;
+                    download.TotalBytesToReceive(&mut length)?;
+                    if !valid_download_length(length) {
+                        let _ =
+                            events.try_send(NativeEvent::NativeDownload(Err(DOWNLOAD_SIZE_ERROR)));
+                        return args.SetCancel(true);
+                    }
                     args.SetResultFilePath(&HSTRING::from(target.as_os_str()))?;
-                    args.SetHandled(true)?;
                     let limited = events.clone();
                     download.add_BytesReceivedChanged(
                         &BytesReceivedChangedEventHandler::create(Box::new(move |download, _| {
@@ -75,10 +76,15 @@ pub(super) fn install_hooks(
                                 return Ok(());
                             };
                             let mut bytes = 0;
-                            if download.BytesReceived(&mut bytes).is_err()
-                                || bytes > MAX_WORKBOOK_BYTES as i64
-                            {
-                                let _ = limited.try_send(NativeEvent::NativeDownload(false));
+                            let error = if download.BytesReceived(&mut bytes).is_err() {
+                                Some(DOWNLOAD_FAILED)
+                            } else if bytes > MAX_WORKBOOK_BYTES as i64 {
+                                Some(DOWNLOAD_SIZE_ERROR)
+                            } else {
+                                None
+                            };
+                            if let Some(error) = error {
+                                let _ = limited.try_send(NativeEvent::NativeDownload(Err(error)));
                                 download.Cancel()?;
                             }
                             Ok(())
@@ -93,14 +99,18 @@ pub(super) fn install_hooks(
                             };
                             let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
                             if let Err(error) = download.State(&mut state) {
-                                let _ = completed.try_send(NativeEvent::NativeDownload(false));
+                                let _ = completed
+                                    .try_send(NativeEvent::NativeDownload(Err(DOWNLOAD_FAILED)));
                                 let _ = download.Cancel();
                                 return Err(error);
                             }
                             if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                                let _ = completed.try_send(NativeEvent::NativeDownload(
-                                    state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-                                ));
+                                let result = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                                    Ok(())
+                                } else {
+                                    Err(DOWNLOAD_FAILED)
+                                };
+                                let _ = completed.try_send(NativeEvent::NativeDownload(result));
                             }
                             Ok(())
                         })),
@@ -109,10 +119,10 @@ pub(super) fn install_hooks(
                     Ok(())
                 })();
                 if result.is_err() {
-                    let _ = args.SetCancel(true);
                     let _ = args.SetHandled(true);
+                    let _ = args.SetCancel(true);
                     if pending {
-                        let _ = events.try_send(NativeEvent::NativeDownload(false));
+                        let _ = events.try_send(NativeEvent::NativeDownload(Err(DOWNLOAD_FAILED)));
                     }
                 }
                 result
