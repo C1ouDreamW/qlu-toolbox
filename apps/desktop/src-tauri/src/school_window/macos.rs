@@ -96,6 +96,7 @@ pub(super) struct NavigationState {
     session: Uuid,
     events: SyncSender<NativeEvent>,
     download: Cell<*const WKDownload>,
+    generation: Cell<u64>,
 }
 
 define_class!(
@@ -148,13 +149,19 @@ define_class!(
             }
         }
 
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn started(&self, _: &WKWebView, _: Option<&WKNavigation>) {
+            let generation = &self.ivars().generation;
+            generation.set(generation.get().wrapping_add(1));
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn loaded(&self, view: &WKWebView, _: Option<&WKNavigation>) {
             if let Some(url) = native_url(unsafe { view.URL() }) {
                 let _ = self
                     .ivars()
                     .events
-                    .try_send(NativeEvent::Page(url.to_string()));
+                    .try_send(NativeEvent::MacPage(url.to_string(), self.generation()));
             }
         }
 
@@ -243,6 +250,22 @@ define_class!(
 );
 
 impl NavigationHandler {
+    pub(super) fn generation(&self) -> u64 {
+        self.ivars().generation.get()
+    }
+
+    pub(super) fn evaluate(&self, view: &wry::WebView, token: Uuid, script: &str) {
+        use wry::WebViewExtMacOS;
+
+        let events = self.ivars().events.clone();
+        let generation = self.generation();
+        super::webkit_eval::evaluate(&view.webview(), script, move |success| {
+            if !success {
+                let _ = events.try_send(NativeEvent::ScriptFailure(token, generation));
+            }
+        });
+    }
+
     fn allowed_download(&self, url: &Url) -> bool {
         school_origin(url)
             && SESSION.with(|slot| {
@@ -286,6 +309,7 @@ pub(super) fn install_navigation(
             session,
             events,
             download: Cell::new(std::ptr::null()),
+            generation: Cell::new(0),
         });
     unsafe {
         let handler: Retained<NavigationHandler> = msg_send![super(handler), init];
