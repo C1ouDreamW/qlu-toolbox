@@ -4,11 +4,11 @@ interface Window {
   lumatile: {
     platform: string
     invoke<T>(method: string, params?: Record<string, unknown>): Promise<T>
-    onEvent(callback: (name: string, payload: unknown) => void): () => void
+    onEvent(callback: (name: string, payload: unknown) => void): Promise<() => void> | (() => void)
+    onFileDrop?(callback: (payload: import('@tauri-apps/api/webview').DragDropEvent) => void): Promise<() => void>
     selectDirectory(defaultPath?: string): Promise<string | null>
     selectFile(options?: string | { title?: string; defaultPath?: string; filterName?: string; extensions?: string[] }): Promise<string | null>
     saveTextFile(options: { defaultName?: string; title?: string; contents: string }): Promise<string | null>
-    getFilePath(file: File): string
     openPath(target: string): Promise<string>
     showItem(target: string): Promise<void>
     copyText?(value: string): Promise<void>
@@ -18,8 +18,9 @@ interface Window {
     sendStatsBeacon(): Promise<void>
     fetchAnnouncement(): Promise<Announcement | null>
     submitFeedback(payload: { type: 'bug' | 'suggestion'; content: string; contact: string }): Promise<{ id: string }>
-    windowAction(action: 'minimize' | 'maximize' | 'close'): void
+    windowAction(action: 'minimize' | 'maximize' | 'close' | 'drag'): void
     syncTheme?(theme: 'light' | 'dark' | 'system'): void
+    saveUiState?(): void
   }
 }
 

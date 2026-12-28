@@ -95,6 +95,7 @@ function chooseDisplay(item: SchedulePlacement) {
   selected.value = item.course
   displayChoiceError.value = saveScheduleDisplayChoices(schedule.value.id, displayChoices.value)
     ? '' : '已切换显示，但未能记住选择；重启后可能恢复默认。'
+  if (!displayChoiceError.value) window.lumatile.saveUiState?.()
 }
 function dayDate(day: number) { return dates.value[day - 1] }
 function noClass(day: number) {

@@ -2,6 +2,7 @@ export type PageName = 'home' | 'tools' | 'tasks' | 'settings' | 'about' | 'grad
 export type Theme = 'light' | 'dark' | 'system'
 
 import type { QluScheduleDomPayload, StoredSchedule } from '@lumatile/contracts'
+import type { CreditCapture, summarizeCredits } from '@lumatile/academic-core'
 
 export type {
   NoClassDate, PeriodTime, QluScheduleDomPayload, ScheduleBook, ScheduleCourse, ScheduleImportPreview,
@@ -12,7 +13,6 @@ export interface Settings {
   schema_version: number
   welcome_accepted: boolean
   default_output_dir: string
-  preferred_browser: 'auto' | 'edge' | 'chrome' | 'chromium'
   keep_login_state: boolean
   theme: Theme
   check_updates: boolean
@@ -40,20 +40,6 @@ export interface ToolManifest {
   id: string; name: string; description: string; category: string; version: string; icon_text: string
 }
 
-export interface BrowserComponentStatus {
-  installed: boolean
-  hasFiles: boolean
-  installing: boolean
-  version: string
-  revision: string
-  path: string
-  executable: string
-  sizeBytes: number
-  downloadSizeMiB: number
-  installedSizeMiB: number
-  error: string
-}
-
 export interface BootstrapData {
   version: string
   channel?: 'debug' | 'alpha' | 'stable'
@@ -64,119 +50,27 @@ export interface BootstrapData {
   semesters: Record<string, string>
   tool: ToolManifest
   tools: ToolManifest[]
-  browserComponent: BrowserComponentStatus
-  paths: Record<'settings' | 'tasks' | 'schedules' | 'logs' | 'profiles' | 'browsers' | 'data', string>
+  paths: Record<'settings' | 'tasks' | 'schedules' | 'logs' | 'profiles' | 'data', string>
   metadata: Record<'author' | 'email' | 'github' | 'repository' | 'issues' | 'releases', string>
 }
 
 export interface GradeEvent {
-  type: 'status' | 'log' | 'success' | 'error' | 'cancelled' | 'browser_required'
+  type: 'status' | 'log' | 'success' | 'error' | 'cancelled' | 'interrupted'
   stage?: string; message?: string; path?: string; code?: string
-  downloadSizeMiB?: number; installedSizeMiB?: number
 }
 
 export interface ScheduleImportEvent {
-  type: 'status' | 'log' | 'success' | 'error' | 'cancelled' | 'browser_required'
+  type: GradeEvent['type']
   stage?: string; message?: string; code?: string
   kind?: 'workbook' | 'qlu-dom'; fileName?: string; rows?: string[][]; dom?: QluScheduleDomPayload
 }
 
-export interface BrowserComponentEvent {
-  type: 'progress' | 'success' | 'error' | 'cancelled'
-  progress?: number
-  message?: string
-  status?: BrowserComponentStatus
-}
-
-export interface GPAScoreRow {
-  name: string
-  score: string
-  is_final: boolean
-}
-
-export interface GPACourse {
-  id: string
-  name: string
-  code: string
-  college: string
-  teaching_class: string
-  academic_year: string
-  semester: string
-  credit: number | null
-  components: GPAScoreRow[]
-  final_score: string
-  grade_point: number | null
-  included: boolean
-  issue: string
-}
-
-export interface GPAWorkbook {
-  fileName: string
-  filePath: string
-  rowCount: number
-  courses: GPACourse[]
-  warnings: string[]
-}
-
-export interface CreditCourseStat {
-  code: string
-  name: string
-  credit: number
-  state: 'passed' | 'in_progress' | 'failed'
-  score: string
-  term: string
-  module: string
-  source: 'official' | 'keyword' | 'extra' | 'ignored'
-}
-
-export interface CreditSubStat {
-  key: string
-  label: string
-  required: number
-  earned: number
-  in_progress: number
-  gap: number
-  satisfied: boolean
-}
-
-export interface CreditModuleStat {
-  key: string
-  label: string
-  required: number
-  earned: number
-  in_progress: number
-  gap: number
-  satisfied: boolean
-  art_only: boolean
-  subs: CreditSubStat[]
-  courses: CreditCourseStat[]
-}
-
-export interface CreditRecommendation {
-  key: string
-  label: string
-  detail: string
-  credit: number
-}
-
-export interface CreditReport {
-  source: 'plan' | 'fallback'
-  art_major: boolean
-  total_required: number
-  total_earned: number
-  total_in_progress: number
-  total_gap: number
-  modules: CreditModuleStat[]
-  unfulfilled: string[]
-  recommendations: CreditRecommendation[]
-  extra_elective: CreditCourseStat[]
-  unmatched: CreditCourseStat[]
-  snapshotDir?: string
-}
+export type CreditReport = ReturnType<typeof summarizeCredits> & { snapshotDir?: string }
+export type CreditModuleStat = CreditReport['modules'][number]
 
 export interface CreditEvent {
-  type: 'status' | 'log' | 'success' | 'error' | 'cancelled' | 'browser_required'
-  stage?: string; message?: string; code?: string; report?: CreditReport
+  type: GradeEvent['type'] | 'captured'
+  stage?: string; message?: string; code?: string; capture?: CreditCapture; path?: string
 }
 
 export interface CreditRulesSub {

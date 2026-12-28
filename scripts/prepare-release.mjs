@@ -10,10 +10,11 @@ import { buildInformation } from '../packages/release-contract/channel-contract.
 const repositoryRoot = fileURLToPath(new URL('../', import.meta.url))
 
 // Read and validate every input before writing any version carrier. Never reset a checkout.
-export async function prepareRelease({ root = repositoryRoot, platform, tag, channel, target, check = false, verify = false }) {
+export async function prepareRelease({ root = repositoryRoot, platform, tag, channel, target, check = false, verify = false, tauri = false }) {
   if (check && verify) throw new Error('--check and --verify are mutually exclusive')
   if (platform === 'host') platform = hostReleasePlatform()
   const release = resolveRelease(await readReleaseConfig(root), { platform, tag, channel, target })
+  if (tauri && platform === 'android') throw new Error('Tauri preparation requires a desktop target')
   let commit = null
   try { commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() } catch { /* Source archive / isolated fixture. */ }
   const information = buildInformation(release, commit)
@@ -29,7 +30,7 @@ export async function prepareRelease({ root = repositoryRoot, platform, tag, cha
     if (JSON.stringify(value) !== original) changes.push({ file, before, after: `${JSON.stringify(value, null, 2)}\n` })
   }
   const desktop = platform !== 'android'
-  await jsonVersion(desktop ? 'package.json' : 'apps/mobile/package.json', value => {
+  if (!tauri) await jsonVersion(desktop ? 'package.json' : 'apps/mobile/package.json', value => {
     value.version = release.version
     if (desktop) {
       value.build.appId = information.applicationId
@@ -57,7 +58,7 @@ export async function prepareRelease({ root = repositoryRoot, platform, tag, cha
       value.build.dmg.title = `${information.productName} \${version}`
     }
   })
-  await jsonVersion('package-lock.json', value => {
+  if (!tauri) await jsonVersion('package-lock.json', value => {
     if (value.lockfileVersion !== 3 || !value.packages?.[''] || !value.packages?.['apps/mobile']) {
       throw new Error('Expected npm lockfile v3 with root and mobile workspace records')
     }
@@ -68,16 +69,50 @@ export async function prepareRelease({ root = repositoryRoot, platform, tag, cha
       value.packages['apps/mobile'].version = release.version
     }
   })
-  if (desktop) {
+  if (desktop && !tauri) {
     const file = 'apps/desktop/python/lumatile/__init__.py'
     const before = await readFile(resolve(root, file), 'utf8')
     const after = replacePythonVersion(before, release.version)
     if (before !== after) changes.push({ file, before, after })
   }
-  const metadataFile = desktop ? 'apps/desktop/python/lumatile/build-info.json' : 'apps/mobile/build-info.json'
-  const before = await readFile(resolve(root, metadataFile), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error })
-  const after = `${JSON.stringify(information, null, 2)}\n`
-  if (before !== after) changes.push({ file: metadataFile, before, after })
+  async function generatedFile(file, after) {
+    const before = await readFile(resolve(root, file), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error })
+    if (before !== after) changes.push({ file, before, after })
+  }
+  const generatedJson = (file, value) => generatedFile(file, `${JSON.stringify(value, null, 2)}\n`)
+  if (tauri) {
+    const suffix = information.channel === 'alpha' ? '-alpha' : ''
+    const icon = `../assets/lumatile${suffix}`
+    await generatedJson('apps/desktop/src-tauri/build-info.json', information)
+    await generatedJson('apps/desktop/src-tauri/tauri.generated.conf.json', {
+      identifier: information.applicationId,
+      productName: information.productName,
+      mainBinaryName: information.productName.replace(' ', '-'),
+      version: platform === 'windows' ? `${information.version}+${information.buildNumber}` : information.version,
+      bundle: {
+        icon: [`../../../packages/branding/lumatile${suffix}.png`, `${icon}.icns`, `${icon}.ico`],
+        macOS: { bundleVersion: String(information.buildNumber), infoPlist: 'Info.generated.plist' },
+        windows: {
+          nsis: {
+            installerIcon: `${icon}.ico`,
+            headerImage: `../installer-assets/installerHeader${suffix}.bmp`,
+            sidebarImage: `../installer-assets/installerSidebar${suffix}.bmp`,
+          },
+        },
+      },
+    })
+    await generatedFile('apps/desktop/src-tauri/Info.generated.plist', `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+  <dict>
+    <key>CFBundleShortVersionString</key>
+    <string>${information.baseVersion}</string>
+  </dict>
+</plist>
+`)
+  } else {
+    const metadataFile = desktop ? 'apps/desktop/python/lumatile/build-info.json' : 'apps/mobile/build-info.json'
+    await generatedJson(metadataFile, information)
+  }
   if (verify && changes.length) throw new Error(`Version carriers are stale for ${platform}: ${changes.map(change => change.file).join(', ')}`)
   if (!check && !verify) {
     // Detect changes made while the plan was being prepared, without overwriting them.
@@ -96,13 +131,16 @@ export async function prepareRelease({ root = repositoryRoot, platform, tag, cha
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: {
     platform: { type: 'string' }, tag: { type: 'string' }, channel: { type: 'string' }, target: { type: 'string' },
-    check: { type: 'boolean' }, verify: { type: 'boolean' },
+    check: { type: 'boolean' }, verify: { type: 'boolean' }, tauri: { type: 'boolean' },
   } })
   if (!values.channel) {
     values.channel = process.env.LUMATILE_BUILD_CHANNEL
     if (!values.channel && values.verify) {
       const desktop = values.platform !== 'android'
-      try { values.channel = JSON.parse(await readFile(resolve(repositoryRoot, desktop ? 'apps/desktop/python/lumatile/build-info.json' : 'apps/mobile/build-info.json'), 'utf8')).channel } catch { /* Require preparation below. */ }
+      const metadataFile = desktop
+        ? (values.tauri ? 'apps/desktop/src-tauri/build-info.json' : 'apps/desktop/python/lumatile/build-info.json')
+        : 'apps/mobile/build-info.json'
+      try { values.channel = JSON.parse(await readFile(resolve(repositoryRoot, metadataFile), 'utf8')).channel } catch { /* Require preparation below. */ }
     }
     values.channel ||= 'debug'
   }

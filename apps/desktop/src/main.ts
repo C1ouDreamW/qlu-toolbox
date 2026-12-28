@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
 import App from './App.vue'
+import { installDesktopBridge } from './bridge'
 import './styles.css'
 
-createApp(App).mount('#app')
+void installDesktopBridge().then(() => createApp(App).mount('#app'))

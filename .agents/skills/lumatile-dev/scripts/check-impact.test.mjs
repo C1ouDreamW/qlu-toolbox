@@ -65,3 +65,11 @@ test('changelogs are not treated as docsOnly and trigger release tests', () => {
   assert.equal(result.docsOnly, false)
   assert.ok(result.commands.includes('npm run test:release'))
 })
+
+test('Tauri changes trigger Rust verification and classify native security, storage and update boundaries', () => {
+  const result = analyzeImpact(['tauri.conf.json', 'src/school_window/transfer.rs', 'src/storage.rs', 'src/network.rs']
+    .map(file => `apps/desktop/src-tauri/${file}`))
+  assert.ok(result.areas.includes('desktop-tauri'))
+  assert.ok(result.commands.includes('cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml'))
+  assert.equal(result.highRisk.length, 3)
+})

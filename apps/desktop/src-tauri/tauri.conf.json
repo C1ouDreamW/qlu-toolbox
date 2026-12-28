@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LumaTile Debug",
+  "identifier": "student.qlu.toolbox.debug",
+  "build": {
+    "beforeDevCommand": "npm exec -- vite --config apps/desktop/vite.config.ts --host 127.0.0.1 --port 5173 --strictPort",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm run build:renderer",
+    "frontendDist": "../../../dist-renderer"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "width": 1220,
+        "height": 790,
+        "minWidth": 980,
+        "minHeight": 650,
+        "backgroundColor": "#f3f6fb"
+      }
+    ],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "nsis"],
+    "icon": ["../../../packages/branding/lumatile.png", "../assets/lumatile.icns", "../assets/lumatile.ico"],
+    "category": "Education",
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": { "installMode": "currentUser", "languages": ["SimpChinese"] }
+    }
+  }
+}

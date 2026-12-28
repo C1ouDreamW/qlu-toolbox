@@ -27,7 +27,7 @@ const showLogs = ref(false)
 const grade = appStore.state.grade
 const stages = [
   { id: 'environment', label: '检查环境' },
-  { id: 'browser', label: '启动浏览器' },
+  { id: 'browser', label: '打开教务窗口' },
   { id: 'login', label: '登录教务系统' },
   { id: 'query', label: '查询成绩' },
   { id: 'validate', label: '校验文件' },
@@ -72,7 +72,8 @@ async function start() {
 }
 
 async function command(commandName: 'continue' | 'cancel') {
-  await api.invoke('gradeCommand', { command: commandName })
+  try { await api.invoke('gradeCommand', { command: commandName }) }
+  catch (error) { appStore.notify(error instanceof Error ? error.message : String(error), 'error') }
 }
 
 function reset() {

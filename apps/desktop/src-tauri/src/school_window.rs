@@ -1,0 +1,873 @@
+#[cfg(target_os = "macos")]
+mod macos;
+mod transfer;
+#[cfg(target_os = "windows")]
+mod windows;
+
+use crate::{
+    identity::AppPaths,
+    storage::{CreditRulesStore, TaskEnd, TaskStore},
+    workbook::{self, MAX_WORKBOOK_BYTES},
+};
+use chrono::Local;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    cell::RefCell,
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager, Url, Window, WindowBuilder, WindowEvent};
+use tempfile::TempDir;
+use transfer::{school_origin, Gate, Message, PayloadKind};
+use uuid::Uuid;
+#[cfg(target_os = "windows")]
+use wry::PageLoadEvent;
+use wry::{NewWindowResponse, WebView, WebViewBuilder};
+
+const LABEL: &str = "school-session";
+const LOGIN_URL: &str = "https://jw.qlu.edu.cn/";
+const SSO_ORIGIN: &str = "https://sso.qlu.edu.cn";
+const SCHEDULE_PATH: &str = "/jwglxt/kbcx/xskbcx_cxXskbcxIndex.html";
+const SCHEDULE_EXPORT_PATH: &str = "/jwglxt/kbcx/xskbcx_cxDcExcelXskb.html";
+const SCORE_PATH: &str = "/jwglxt/cjcx/cjcx_cxDgXscj.html";
+const GRADE_EXPORT_PATH: &str = "/jwglxt/cjcx/cjcx_dcXsKccjList.html";
+const PLAN_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html";
+const SCHEDULE_SCRIPT: &str = include_str!("../../../../packages/school-web/qlu-schedule-dom.js");
+const SCHEDULE_EXPORT: &str =
+    include_str!("../../../../packages/school-web/schedule-export-interceptor.js");
+const GRADE_SCRIPT: &str = include_str!("../../../../packages/school-web/grade-export.js");
+const CREDIT_SCRIPT: &str = include_str!("../../../../packages/school-web/credit-capture.js");
+const PLAN_OBSERVER: &str = include_str!("../../../../packages/school-web/credit-plan-observer.js");
+const TRANSPORT: &str = include_str!("school_window/transport.js");
+const NETWORK_ERROR: &str = "访问教务超时，请检查校园网或学校 VPN 后重试";
+const EXPORT_COLUMNS: [&str; 9] = [
+    "kcmc@课程名称",
+    "xnmmc@学年",
+    "xqmmc@学期",
+    "kkbmmc@开课学院",
+    "kch@课程代码",
+    "jxbmc@教学班",
+    "xf@学分",
+    "xmcj@成绩",
+    "xmblmc@成绩分项",
+];
+
+thread_local! {
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeOptions {
+    pub academic_year: String,
+    pub semester: String,
+    pub output_dir: PathBuf,
+}
+
+pub enum Request {
+    Grade(GradeOptions),
+    Schedule,
+    Credit,
+}
+
+impl Request {
+    fn metadata(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Grade(_) => ("grade-export", "分项成绩导出", "gradeExport"),
+            Self::Schedule => ("schedule-import", "导入教务课表", "scheduleImport"),
+            Self::Credit => ("credit-report", "学分修读情况", "creditReport"),
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if let Self::Grade(options) = self {
+            let (start, end) = options
+                .academic_year
+                .split_once('-')
+                .ok_or("学年格式无效")?;
+            if start.len() != 4
+                || !start.parse::<u32>().is_ok_and(|year| {
+                    (2000..=2100).contains(&year) && end == (year + 1).to_string()
+                })
+                || !matches!(options.semester.as_str(), "3" | "12")
+            {
+                return Err("学年或学期无效");
+            }
+            if !options.output_dir.is_absolute() {
+                return Err("请选择有效的保存位置");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Login,
+    Schedule,
+    Grade,
+    Plan,
+    Credit,
+}
+
+impl Phase {
+    fn page(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Login => None,
+            Self::Schedule => Some((SCHEDULE_PATH, "N253508", "schedule")),
+            Self::Grade => Some((SCORE_PATH, "N305005", "gradeFile")),
+            Self::Plan => Some((PLAN_PATH, "N153540", "creditPlan")),
+            Self::Credit => Some((SCORE_PATH, "N305005", "creditGrades")),
+        }
+    }
+
+    fn accepts(self, kind: PayloadKind) -> bool {
+        matches!(
+            (self, kind),
+            (
+                Self::Schedule,
+                PayloadKind::ScheduleDom | PayloadKind::ScheduleFile
+            ) | (Self::Grade, PayloadKind::GradeFile)
+                | (Self::Plan, PayloadKind::CreditPlan)
+                | (Self::Credit, PayloadKind::CreditGrades)
+        )
+    }
+}
+
+struct Session {
+    view: WebView,
+    #[cfg(target_os = "macos")]
+    _navigation: objc2::rc::Retained<macos::NavigationHandler>,
+    window: Window,
+    request: Request,
+    phase: Phase,
+    gate: Gate,
+    task_id: String,
+    session_id: Uuid,
+    last_page: Option<Url>,
+    native_download: Option<(Uuid, PathBuf, PayloadKind)>,
+    temp: TempDir,
+    task_store: TaskStore,
+    credit_store: CreditRulesStore,
+    credit_plan: Option<CreditCapture>,
+    awaiting_credit_analysis: bool,
+    grade_attempt: usize,
+}
+
+#[derive(Deserialize)]
+struct CreditCapture {
+    html: String,
+    course_map: std::collections::BTreeMap<String, Vec<CreditCourse>>,
+    items: Vec<serde_json::Map<String, Value>>,
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct CreditCourse {
+    code: String,
+    name: String,
+}
+
+enum NativeEvent {
+    Page(String),
+    Message(String, String),
+    NativeDownload(bool),
+    #[cfg(target_os = "macos")]
+    NetworkFailure,
+    Closed,
+    Timeout(Uuid),
+}
+
+pub fn start(
+    app: &AppHandle,
+    paths: &AppPaths,
+    tasks: TaskStore,
+    request: Request,
+    keep: bool,
+) -> Result<String, String> {
+    request.validate()?;
+    if SESSION.with(|slot| slot.borrow().is_some()) || app.get_window(LABEL).is_some() {
+        return Err("已有教务任务正在运行".into());
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("lumatile-school-")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let (tool_id, title, _) = request.metadata();
+    let window = WindowBuilder::new(app, LABEL)
+        .title(format!("学校教务系统 · {title}"))
+        .inner_size(1050.0, 760.0)
+        .min_inner_size(700.0, 480.0)
+        .visible(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let session_id = Uuid::new_v4();
+    let events = event_queue(app, session_id);
+    #[cfg(target_os = "windows")]
+    let mut context = {
+        let profile = if keep {
+            paths.profile_dir.join("school-session")
+        } else {
+            temp.path().join("profile")
+        };
+        wry::WebContext::new(Some(profile))
+    };
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        let received = events.clone();
+        WebViewBuilder::new_with_web_context(&mut context)
+            .with_browser_accelerator_keys(false)
+            .with_default_context_menus(false)
+            .with_ipc_handler(move |message| {
+                let uri = message.uri().to_string();
+                if message.body().len() <= transfer::MAX_MESSAGE_BYTES
+                    && Url::parse(&uri).is_ok_and(|url| school_origin(&url))
+                {
+                    let _ = received.try_send(NativeEvent::Message(uri, message.into_body()));
+                }
+            })
+    };
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use wry::WebViewBuilderExtMacos;
+        let config = macos::configuration(&app.config().identifier, keep, events.clone())?;
+        WebViewBuilder::new().with_webview_configuration(config)
+    };
+    let observer = format!(
+        "if (location.origin === '{}' && location.pathname === '{}') {{\n{PLAN_OBSERVER}\n}}",
+        transfer::ACADEMIC_ORIGIN,
+        PLAN_PATH
+    );
+    let builder = builder
+        .with_incognito(!keep)
+        .with_devtools(false)
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
+        .with_navigation_handler(|raw| Url::parse(&raw).is_ok_and(|url| navigation_allowed(&url)))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_initialization_script(observer);
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let loaded = events.clone();
+        builder.with_on_page_load_handler(move |event, raw| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let _ = loaded.try_send(NativeEvent::Page(raw));
+            }
+        })
+    };
+    let view = builder.build(&window);
+    let view = match view {
+        Ok(view) => view,
+        Err(error) => {
+            let _ = window.destroy();
+            return Err(format!("无法启动教务 WebView：{error}"));
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let navigation = macos::install_navigation(&view, session_id, events.clone())?;
+    #[cfg(target_os = "windows")]
+    if let Err(error) = windows::install_hooks(&view, session_id, events.clone()) {
+        drop(view);
+        let _ = window.destroy();
+        return Err(format!("无法初始化教务下载校验：{error}"));
+    }
+    let summary = match &request {
+        Request::Grade(options) => format!(
+            "{} 第{}学期",
+            options.academic_year,
+            if options.semester == "3" { 1 } else { 2 }
+        ),
+        _ => title.into(),
+    };
+    let task_id = match tasks.create(tool_id, title, "1.0.0", &summary) {
+        Ok(id) => id,
+        Err(error) => {
+            drop(view);
+            let _ = window.destroy();
+            return Err(error.to_string());
+        }
+    };
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if events.try_send(NativeEvent::Closed).is_ok() {
+                api.prevent_close();
+            }
+        }
+        WindowEvent::Destroyed => {
+            let _ = events.try_send(NativeEvent::Closed);
+        }
+        _ => {}
+    });
+    let session = Session {
+        view,
+        #[cfg(target_os = "macos")]
+        _navigation: navigation,
+        window,
+        request,
+        phase: Phase::Login,
+        gate: Gate::new(Instant::now() + Duration::from_secs(300)),
+        task_id: task_id.clone(),
+        session_id,
+        last_page: None,
+        native_download: None,
+        temp,
+        task_store: tasks,
+        credit_store: CreditRulesStore::new(paths),
+        credit_plan: None,
+        awaiting_credit_analysis: false,
+        grade_attempt: 0,
+    };
+    session.status("login", "请在教务窗口手动登录");
+    session.arm_timeout();
+    let shown = session
+        .view
+        .load_url(LOGIN_URL)
+        .map_err(|_| NETWORK_ERROR.to_owned())
+        .and_then(|()| {
+            session
+                .window
+                .show()
+                .map_err(|_| "无法显示教务窗口".to_owned())
+        });
+    SESSION.with(|slot| *slot.borrow_mut() = Some(session));
+    if let Err(error) = shown {
+        finish_current(session_id, TaskEnd::Failed, json!({"message": error}));
+        return Err(error);
+    }
+    Ok(task_id)
+}
+
+fn event_queue(app: &AppHandle, id: Uuid) -> mpsc::SyncSender<NativeEvent> {
+    let app = app.clone();
+    // 容量容纳上限 20 MiB 的一次完整分片传输。单消费者保持原生消息顺序，
+    // 并在原生回调已经返回后切换页面或销毁窗口。
+    let (sender, receiver) = mpsc::sync_channel(448);
+    tauri::async_runtime::spawn_blocking(move || {
+        while let Ok(event) = receiver.recv() {
+            let (confirmed, wait) = mpsc::channel();
+            if app
+                .run_on_main_thread(move || {
+                    dispatch(id, event);
+                    let _ = confirmed.send(());
+                })
+                .is_err()
+                || wait.recv().is_err()
+            {
+                break;
+            }
+        }
+    });
+    sender
+}
+
+fn dispatch(id: Uuid, event: NativeEvent) {
+    let outcome = SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let session = slot.as_mut().filter(|session| session.session_id == id)?;
+        Some(match event {
+            NativeEvent::Page(url) => session.page(&url),
+            NativeEvent::Message(uri, raw) => session.receive(&uri, &raw),
+            NativeEvent::NativeDownload(ok) => session.finish_native_download(ok),
+            #[cfg(target_os = "macos")]
+            NativeEvent::NetworkFailure => Err("无法加载教务页面，请检查校园网或学校 VPN".into()),
+            NativeEvent::Closed => Ok(Some((
+                TaskEnd::Interrupted,
+                json!({"message": "教务窗口已关闭"}),
+            ))),
+            NativeEvent::Timeout(token) if session.gate.token == token => Err(NETWORK_ERROR.into()),
+            NativeEvent::Timeout(_) => Ok(None),
+        })
+    });
+    match outcome {
+        Some(Ok(Some((status, event)))) => finish_current(id, status, event),
+        Some(Err(message)) => finish_current(id, TaskEnd::Failed, json!({"message": message})),
+        _ => {}
+    }
+}
+
+type Outcome = Result<Option<(TaskEnd, Value)>, String>;
+
+fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
+    let session = SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|session| session.session_id == id)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(session) = session {
+        let path = event["path"].as_str().unwrap_or_default();
+        let message = event["message"].as_str().unwrap_or_default();
+        if session
+            .task_store
+            .finish(&session.task_id, status, path, message)
+            .is_err()
+        {
+            session.emit(json!({"type": "error", "message": "无法更新本地任务记录"}));
+        } else {
+            event["type"] = json!(match status {
+                TaskEnd::Success => "success",
+                TaskEnd::Failed => "error",
+                TaskEnd::Cancelled => "cancelled",
+                TaskEnd::Interrupted => "interrupted",
+            });
+            session.emit(event);
+        }
+        let window = session.window.clone();
+        drop(session);
+        let _ = window.destroy();
+    }
+}
+
+pub fn command(event: &str, command: &str) -> Result<bool, String> {
+    let id = SESSION.with(|slot| {
+        let slot = slot.borrow();
+        let session = slot
+            .as_ref()
+            .filter(|session| session.request.metadata().2 == event)?;
+        Some(session.session_id)
+    });
+    let Some(id) = id else { return Ok(false) };
+    match command {
+        "cancel" => finish_current(id, TaskEnd::Cancelled, json!({"message": "操作已取消"})),
+        "continue" => {
+            SESSION.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let session = slot.as_mut().expect("当前任务存在");
+                if let Some(url) = session.last_page.clone() {
+                    session.page(url.as_str())?;
+                }
+                session
+                    .window
+                    .set_focus()
+                    .map_err(|error| error.to_string())
+            })?;
+        }
+        _ => return Err("不支持的任务命令".into()),
+    }
+    Ok(true)
+}
+
+pub fn credit_analysis_finished(task_id: &str, success: bool) -> Result<bool, String> {
+    let id = SESSION.with(|slot| {
+        let slot = slot.borrow();
+        slot.as_ref()
+            .filter(|session| session.task_id == task_id && session.awaiting_credit_analysis)
+            .map(|session| session.session_id)
+    });
+    let Some(id) = id else { return Ok(false) };
+    let status = if success {
+        TaskEnd::Success
+    } else {
+        TaskEnd::Failed
+    };
+    let event = SESSION.with(|slot| {
+        let slot = slot.borrow();
+        match slot.as_ref() {
+            Some(session) if success => json!({"path": session.credit_store.directory}),
+            _ => json!({"message": "未能完成学分统计"}),
+        }
+    });
+    finish_current(id, status, event);
+    Ok(true)
+}
+
+fn navigation_allowed(url: &Url) -> bool {
+    school_origin(url)
+        || (url.origin().ascii_serialization() == SSO_ORIGIN
+            && url.username().is_empty()
+            && url.password().is_none())
+}
+
+pub async fn clear_login(app: AppHandle, legacy_profiles: PathBuf) -> Result<(), String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if handle.get_window(LABEL).is_some() {
+            let _ = send.send(Err("请关闭教务窗口后再清除登录状态".into()));
+            return;
+        }
+        if let Err(error) = crate::commands::clear_directory(&legacy_profiles) {
+            let _ = send.send(Err(error.to_string()));
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let _ = send.send(Ok(()));
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::MainThreadMarker;
+            use objc2_foundation::{NSDate, NSUUID};
+            use objc2_web_kit::WKWebsiteDataStore;
+            let Some(main) = MainThreadMarker::new() else {
+                let _ = send.send(Err("无法初始化 WebKit 存储".into()));
+                return;
+            };
+            let named = mac_named_web_stores();
+            let send = std::cell::Cell::new(Some(send));
+            let complete = block2::RcBlock::new(move || {
+                if let Some(send) = send.take() {
+                    let _ = send.send(Ok(()));
+                }
+            });
+            // 低版本只将默认 WebKit 存储用于学校，主 WebView 使用非持久存储。
+            unsafe {
+                let store = if named {
+                    let id = NSUUID::from_bytes(mac_school_store(&handle.config().identifier));
+                    WKWebsiteDataStore::dataStoreForIdentifier(&id, main)
+                } else {
+                    WKWebsiteDataStore::defaultDataStore(main)
+                };
+                store.removeDataOfTypes_modifiedSince_completionHandler(
+                    &WKWebsiteDataStore::allWebsiteDataTypes(main),
+                    &NSDate::distantPast(),
+                    &complete,
+                );
+            }
+        }
+    })
+    .map_err(|err| err.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), receive)
+        .await
+        .map_err(|_| "清除登录状态超时")?
+        .map_err(|_| "未收到清理结果")?
+}
+
+#[cfg(target_os = "macos")]
+pub fn mac_named_web_stores() -> bool {
+    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+        majorVersion: 14,
+        minorVersion: 0,
+        patchVersion: 0,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn mac_school_store(identifier: &str) -> [u8; 16] {
+    let channel = match identifier {
+        "student.qlu.toolbox" => 1,
+        "student.qlu.toolbox.alpha" => 2,
+        _ => 3,
+    };
+    [
+        0x6c, 0x75, 0x6d, 0x61, 0x74, 0x69, 0x6c, 0x65, 0x83, 0x30, 0x73, 0x63, 0x68, 0x6f, 0x6f,
+        channel,
+    ]
+}
+
+impl Session {
+    fn page(&mut self, raw: &str) -> Outcome {
+        let Ok(url) = Url::parse(raw) else {
+            return Ok(None);
+        };
+        self.last_page = Some(url.clone());
+        if !school_origin(&url) {
+            return Ok(None);
+        }
+        let Some((path, _, workflow)) = self.phase.page() else {
+            self.inject("login", url.path(), "", Value::Null)?;
+            return Ok(None);
+        };
+        if url.path() != path {
+            return Ok(None);
+        }
+        let (script, config) = match &self.request {
+            Request::Grade(options) => (
+                GRADE_SCRIPT.to_string(),
+                json!({
+                    "taskId": self.task_id, "academicYear": &options.academic_year[..4], "semester": options.semester,
+                    "exportUrl": GRADE_EXPORT_PATH, "columns": EXPORT_COLUMNS, "maxFileSize": MAX_WORKBOOK_BYTES,
+                "exportSemester": match self.grade_attempt {
+                    1 => Some(options.semester.as_str()),
+                    2 if options.semester == "3" => Some("1"),
+                    2 => Some("2"),
+                    _ => None,
+                },
+                }),
+            ),
+            Request::Schedule => (
+                format!("{SCHEDULE_EXPORT};\n{SCHEDULE_SCRIPT};"),
+                Value::Null,
+            ),
+            Request::Credit => (CREDIT_SCRIPT.to_string(), Value::Null),
+        };
+        self.inject(workflow, path, &script, config)?;
+        Ok(None)
+    }
+
+    fn inject(
+        &self,
+        workflow: &str,
+        page: &str,
+        script: &str,
+        config: Value,
+    ) -> Result<(), String> {
+        let args = json!({"taskToken": self.gate.token, "page": page, "workflow": workflow, "config": config});
+        self.view
+            .evaluate_script(&format!("{TRANSPORT}({args}, () => {{\n{script}\n}});"))
+            .map_err(|_| "无法初始化教务采集脚本".into())
+    }
+
+    fn receive(&mut self, uri: &str, raw: &str) -> Outcome {
+        let Some((source, message)) = self.gate.accept(uri, raw) else {
+            return Ok(None);
+        };
+        if self
+            .last_page
+            .as_ref()
+            .is_none_or(|page| source.origin() != page.origin() || source.path() != page.path())
+        {
+            return Ok(None);
+        }
+        if let Some((expected, _, _)) = self.phase.page() {
+            if source.path() != expected {
+                return Ok(None);
+            }
+        }
+        match message {
+            Message::LoggedIn if self.phase == Phase::Login => {
+                self.navigate(match self.request {
+                    Request::Schedule => Phase::Schedule,
+                    Request::Grade(_) => Phase::Grade,
+                    Request::Credit => Phase::Plan,
+                })?;
+            }
+            Message::Ready if self.phase == Phase::Schedule => self.status(
+                "query",
+                "查询课表后，点击教务窗口内的导入按钮或使用“输出EXCEL”",
+            ),
+            Message::DirectUnavailable if self.phase == Phase::Schedule => {
+                self.status("query", "网页读取未完成，请使用教务页面的“输出EXCEL”");
+            }
+            Message::CaptureFailed => return Err("未能读取完整教务数据，请重新登录后再试".into()),
+            Message::Begin { kind, size, sha256 } if self.phase.accepts(kind) => {
+                if self.native_download.is_some() {
+                    return Ok(None);
+                }
+                self.gate.begin(kind, size, sha256)?;
+            }
+            Message::Chunk { offset, data } if self.gate.transferring() => {
+                self.gate.chunk(offset, data)?
+            }
+            Message::End if self.gate.transferring() => {
+                let (kind, bytes) = self.gate.end()?;
+                return self.complete(kind, &bytes);
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn navigate(&mut self, phase: Phase) -> Result<(), String> {
+        let (path, module, _) = phase.page().expect("采集阶段应具有页面");
+        self.phase = phase;
+        self.last_page = None;
+        self.gate = Gate::new(Instant::now() + Duration::from_secs(15 * 60));
+        self.arm_timeout();
+        let (stage, status) = match phase {
+            Phase::Schedule => ("query", "正在打开个人课表"),
+            Phase::Grade => ("query", "正在查询所选学期的成绩"),
+            Phase::Plan => ("plan", "正在读取培养方案"),
+            Phase::Credit => ("grades", "正在读取全部学期的成绩"),
+            Phase::Login => unreachable!(),
+        };
+        self.status(stage, status);
+        self.view
+            .load_url(&format!(
+                "{}{path}?gnmkdm={module}&layout=default",
+                transfer::ACADEMIC_ORIGIN
+            ))
+            .map_err(|_| NETWORK_ERROR.into())
+    }
+
+    fn arm_timeout(&self) {
+        let app = self.window.app_handle().clone();
+        let id = self.session_id;
+        let token = self.gate.token;
+        let duration = self.gate.deadline.saturating_duration_since(Instant::now());
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(duration).await;
+            let _ = app.run_on_main_thread(move || dispatch(id, NativeEvent::Timeout(token)));
+        });
+    }
+
+    fn emit(&self, event: Value) {
+        let _ = self.window.emit_to(
+            tauri::EventTarget::webview_window("main"),
+            self.request.metadata().2,
+            json!({"taskId": self.task_id, "event": event}),
+        );
+        #[cfg(debug_assertions)]
+        if std::env::args().any(|arg| arg == "--school-rehearsal") {
+            if let Some(task_type) = event["type"].as_str() {
+                eprintln!(
+                    "{}：{} {}",
+                    self.request.metadata().1,
+                    task_type,
+                    event["message"].as_str().unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    fn status(&self, stage: &str, message: &str) {
+        let _ = self.window.set_title(&format!("学校教务系统 · {message}"));
+        self.emit(json!({"type": "status", "stage": stage, "message": message}));
+    }
+
+    fn download_kind(&self, raw: &str) -> Option<PayloadKind> {
+        let url = Url::parse(raw).ok()?;
+        let page = self.last_page.as_ref()?;
+        if !school_origin(&url) || !school_origin(page) || Instant::now() >= self.gate.deadline {
+            return None;
+        }
+        match (self.phase, page.path(), url.path()) {
+            (Phase::Schedule, SCHEDULE_PATH, SCHEDULE_EXPORT_PATH) => {
+                Some(PayloadKind::ScheduleFile)
+            }
+            (Phase::Grade, SCORE_PATH, GRADE_EXPORT_PATH) => Some(PayloadKind::GradeFile),
+            _ => None,
+        }
+    }
+
+    fn begin_download(&mut self, raw: &str, destination: &mut PathBuf) -> bool {
+        let Some(kind) = self.download_kind(raw) else {
+            return false;
+        };
+        if self.gate.transferring() || self.native_download.is_some() {
+            return false;
+        }
+        let path = self
+            .temp
+            .path()
+            .join(format!("{}-{}", self.gate.token, Uuid::new_v4()));
+        self.native_download = Some((self.gate.token, path.clone(), kind));
+        *destination = path;
+        true
+    }
+
+    fn finish_native_download(&mut self, ok: bool) -> Outcome {
+        let Some((token, path, kind)) = self.native_download.take() else {
+            return Ok(None);
+        };
+        if token != self.gate.token {
+            return Ok(None);
+        }
+        if !ok {
+            return Err("教务下载未完成".into());
+        }
+        // 原生下载的数据来自 WebView 校验过的 HTTPS 响应，只允许读取本任务私有路径。
+        // SHA-256 由跨 WebView 消息传输通道提供并校验。
+        let bytes = read_download(&path)?;
+        self.gate.deadline = Instant::now();
+        self.complete(kind, &bytes)
+    }
+
+    fn complete(&mut self, kind: PayloadKind, bytes: &[u8]) -> Outcome {
+        let event = match kind {
+            PayloadKind::ScheduleDom => {
+                let dom: Value = serde_json::from_slice(bytes).map_err(|_| "网页课表格式无效")?;
+                if !dom["records"]
+                    .as_array()
+                    .is_some_and(|records| !records.is_empty())
+                {
+                    return Err("没有找到完整的网页课表".into());
+                }
+                json!({"kind": "qlu-dom", "fileName": "教务网页课表", "dom": dom})
+            }
+            PayloadKind::ScheduleFile => {
+                let extension = workbook::export_extension(bytes).map_err(|err| err.to_string())?;
+                serde_json::to_value(
+                    workbook::read_schedule_bytes(format!("教务课表.{extension}"), bytes)
+                        .map_err(|err| err.to_string())?,
+                )
+                .map_err(|_| "课表数据无效")?
+            }
+            PayloadKind::GradeFile => {
+                let Request::Grade(options) = &self.request else {
+                    return Ok(None);
+                };
+                self.status("validate", "正在校验成绩文件");
+                let extension = workbook::export_extension(bytes).map_err(|err| err.to_string())?;
+                let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
+                let term = if options.semester == "3" { 1 } else { 2 };
+                let file = options.output_dir.join(format!(
+                    "齐鲁工业大学分项成绩_{}_第{term}学期_{stamp}.{extension}",
+                    options.academic_year
+                ));
+                match workbook::save_grade_export(&file, bytes, term) {
+                    Ok(()) => {}
+                    Err(workbook::GradeExportError::SemesterMismatch) if self.grade_attempt < 2 => {
+                        self.grade_attempt += 1;
+                        self.navigate(Phase::Grade)?;
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+                json!({"path": file})
+            }
+            PayloadKind::CreditPlan => {
+                self.credit_plan =
+                    Some(serde_json::from_slice(bytes).map_err(|_| "培养方案格式无效")?);
+                self.navigate(Phase::Credit)?;
+                return Ok(None);
+            }
+            PayloadKind::CreditGrades => {
+                let mut result: CreditCapture =
+                    serde_json::from_slice(bytes).map_err(|_| "学分数据格式无效")?;
+                if result.items.is_empty() {
+                    return Err("没有读取到任何成绩记录".into());
+                }
+                let plan = self.credit_plan.take().ok_or("培养方案阶段未完成")?;
+                result.warnings.extend(plan.warnings);
+                let directory = &self.credit_store.directory;
+                crate::storage::atomic_json(
+                    &directory.join("plan_snapshot.json"),
+                    &json!({"html": plan.html, "course_map": plan.course_map, "items": plan.items}),
+                )
+                .map_err(|err| err.to_string())?;
+                crate::storage::atomic_json(&directory.join("grades_snapshot.json"), &result.items)
+                    .map_err(|err| err.to_string())?;
+                let capture = json!({"html": plan.html, "course_map": plan.course_map, "items": result.items, "warnings": result.warnings});
+                #[cfg(debug_assertions)]
+                if std::env::args().any(|arg| arg == "--school-rehearsal") {
+                    return Ok(Some((
+                        TaskEnd::Success,
+                        json!({"message": "已接收并校验两阶段学分数据"}),
+                    )));
+                }
+                self.awaiting_credit_analysis = true;
+                self.gate = Gate::new(Instant::now() + Duration::from_secs(60));
+                self.arm_timeout();
+                self.emit(json!({"type": "captured", "capture": capture, "path": directory}));
+                return Ok(None);
+            }
+        };
+        Ok(Some((TaskEnd::Success, event)))
+    }
+}
+
+fn read_download(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| "教务下载文件不可用")?;
+    if !metadata.is_file() || metadata.len() > MAX_WORKBOOK_BYTES as u64 {
+        return Err("教务下载超过 20 MB 或格式无效".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| "无法打开教务下载文件")?
+        .take(MAX_WORKBOOK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取教务下载文件")?;
+    if bytes.len() > MAX_WORKBOOK_BYTES {
+        return Err("教务下载超过 20 MB 限制".into());
+    }
+    Ok(bytes)
+}

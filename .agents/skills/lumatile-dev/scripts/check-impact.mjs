@@ -171,6 +171,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
 
   // 2. 桌面端（Vue / Electron / Python）
   const touchedDesktopVue = starts('apps/desktop/src/') || files.includes('apps/desktop/index.html') || files.includes('apps/desktop/vite.config.ts')
+  const touchedDesktopTauri = starts('apps/desktop/src-tauri/') || files.includes('scripts/desktop-tauri.mjs')
   const touchedDesktopElectron = starts('apps/desktop/electron/')
   const touchedDesktopPython = starts('apps/desktop/python/')
   const touchedPythonTests = files.filter(file => /^tests\/test_[^/]+\.py$/.test(file))
@@ -180,6 +181,10 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
   if (touchedDesktopVue || touchedDesktopElectron || touchedDesktopShared) {
     if (touchedDesktopVue) addUnique(areas, 'desktop-vue')
     addUnique(commands, 'npm run typecheck')
+  }
+  if (touchedDesktopTauri) {
+    addUnique(areas, 'desktop-tauri')
+    addUnique(commands, 'cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml')
   }
   if (touchedDesktopElectron || touchedDesktopNodeTests || touchedContracts || touchedReleaseContract) {
     if (touchedDesktopElectron) addUnique(areas, 'desktop-electron')
@@ -318,6 +323,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
   // 9. 高危区判定（用于决定是否在提交前调用只读 research 子代理做第二双眼睛复核）
   const securityMatches = files.filter(file =>
     /^apps\/desktop\/electron\/(main\.ts|preload\.cts|bridge\.ts)$/.test(file)
+    || /^apps\/desktop\/src-tauri\/(build\.rs|tauri\.conf\.json|capabilities\/|src\/(commands|main|school_window)\.rs|src\/school_window\/)/.test(file)
     || /^apps\/mobile\/android\/.*(Security|Activity|Plugin)\.kt$/.test(file)
     || /^apps\/mobile\/android\/.*\/AndroidManifest\.xml$/.test(file)
     || /^backend\/portal\/(auth_api|console_api|middleware)\.py$/.test(file)
@@ -328,6 +334,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
 
   const storageMatches = files.filter(file =>
     /^apps\/desktop\/python\/lumatile\/core\/(paths|schedules|settings)\.py$/.test(file)
+    || /^apps\/desktop\/src-tauri\/src\/(identity|storage|workbook)\.rs$/.test(file)
     || /^apps\/mobile\/android\/.*(Database|Repository)\.kt$/.test(file)
     || file === 'backend/portal/models.py'
     || file.startsWith('backend/portal/migrations/'))
@@ -342,6 +349,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     || /^\.github\/workflows\/release-.*\.yml$/.test(file)
     || /^scripts\/.*(release|signing|manifest).*\.mjs$/.test(file)
     || file === 'apps/desktop/electron/updates.ts'
+    || /^apps\/desktop\/src-tauri\/(tauri\.conf\.json|src\/(identity|network)\.rs)$/.test(file)
     || file.startsWith('apps/mobile/src/update/')
     || /^apps\/mobile\/android\/.*AppUpdatePlugin\.kt$/.test(file))
   if (releaseRiskMatches.length > 0) {
