@@ -47,7 +47,6 @@ WebView renderer/完整进程回收测试、已保存 URI 失效处理和多设�
 
 ```bash
 npx vitest run packages/academic-core/src/credit.test.ts apps/mobile/src/creditCapture.test.ts
-uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -p test_credit_report.py -v
 ```
 
 ## 构建

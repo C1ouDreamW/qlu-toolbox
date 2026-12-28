@@ -22,9 +22,6 @@ jobs:
     timeout-minutes: 45
     outputs:
       artifact: ${{ steps.bundle.outputs.name }}
-    env:
-      PYTHONUTF8: '1'
-      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -40,48 +37,25 @@ jobs:
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           node scripts/validate-release.mjs windows "$GITHUB_REF_NAME"
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        with:
-          python-version: '3.12'
+      - name: Set up native Rust toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
       - name: Install locked dependencies
-        shell: bash
-        run: |
-          npm ci
-          uv sync --locked
-          uv lock --check
+        run: npm ci
       - name: Prepare and verify Windows version
-        shell: bash
         run: |
-          node scripts/prepare-release.mjs --platform windows
-          node scripts/prepare-release.mjs --platform windows --verify
+          node scripts/prepare-release.mjs --platform windows --tag $env:GITHUB_REF_NAME
+          node scripts/prepare-release.mjs --platform windows --tag $env:GITHUB_REF_NAME --verify
       - name: Test and build Windows application
-        shell: bash
         run: |
-          uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v
           npm run test:release
-          npm run build:backend
-          npm run build
           npm run test:desktop
-          npx electron-builder --win dir nsis --x64 --publish never
-      - name: Verify packaged executable, Electron and Python versions
-        run: node scripts/verify-release-build.mjs windows $env:GITHUB_REF_NAME release/win-unpacked verification.json
-      - name: Prepare installer and portable ZIP
-        shell: pwsh
-        run: |
-          $info = Get-Content apps/desktop/python/lumatile/build-info.json -Raw | ConvertFrom-Json
-          $version = $info.version
-          $prefix = if ($info.channel -eq 'alpha') { 'LumaTile-Alpha' } else { 'LumaTile' }
-          $productName = $info.productName
-          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
-          Copy-Item "release/${prefix}_v${version}_x64_Setup.exe" "artifacts/${prefix}-Windows-v${version}-x64-Setup.exe"
-          $ws = New-Object -ComObject WScript.Shell
-          $lnk = $ws.CreateShortcut("$PWD\release\win-unpacked\${productName}.lnk")
-          $lnk.TargetPath = ".\${productName}.exe"
-          $lnk.Save()
-          Rename-Item release/win-unpacked $prefix
-          Compress-Archive -Path "release/$prefix" -DestinationPath "artifacts/${prefix}-Windows-v${version}-x64.zip"
+          npm run dist:installer -- --tag $env:GITHUB_REF_NAME
+      - name: Verify NSIS installer and portable executable versions
+        run: node scripts/verify-release-build.mjs windows $env:GITHUB_REF_NAME release verification.json
       - name: Build Windows-only update source bundle
-        run: node scripts/build-release-bundle.mjs windows $env:GITHUB_REF_NAME artifacts verification.json update-source
+        run: node scripts/build-release-bundle.mjs windows $env:GITHUB_REF_NAME release verification.json update-source
       - name: Name verified release bundle
         id: bundle
         shell: pwsh
@@ -100,10 +74,6 @@ jobs:
     timeout-minutes: 45
     outputs:
       artifact: ${{ steps.bundle.outputs.name }}
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      PYTHONUTF8: '1'
-      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -118,43 +88,26 @@ jobs:
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           node scripts/validate-release.mjs macos "$GITHUB_REF_NAME"
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        with:
-          python-version: '3.12'
-      - name: Install locked dependencies
-        run: |
-          npm ci
-          uv sync --locked
-          uv lock --check
-      - name: Prepare and verify macOS version
+      - name: Set up native Rust toolchain
         run: |
           test "$(uname -m)" = arm64
-          node scripts/prepare-release.mjs --platform macos
-          node scripts/prepare-release.mjs --platform macos --verify
+          rustup toolchain install stable-aarch64-apple-darwin --profile minimal
+          rustup default stable-aarch64-apple-darwin
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Prepare and verify macOS version
+        run: |
+          node scripts/prepare-release.mjs --platform macos --tag "$GITHUB_REF_NAME"
+          node scripts/prepare-release.mjs --platform macos --tag "$GITHUB_REF_NAME" --verify
       - name: Test and build macOS application
         run: |
-          uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v
           npm run test:release
-          npm run build:backend
-          npm run build
           npm run test:desktop
-          npx electron-builder --mac dmg --arm64 --publish never
+          npm run dist:mac -- --tag "$GITHUB_REF_NAME"
       - name: Verify mounted DMG, signature, architecture and runtime versions
-        run: |
-          version=$(node -p "require('./apps/desktop/python/lumatile/build-info.json').version")
-          product_name=$(node -p "require('./apps/desktop/python/lumatile/build-info.json').productName")
-          prefix=LumaTile
-          if [ "$LUMATILE_BUILD_CHANNEL" = alpha ]; then prefix=LumaTile-Alpha; fi
-          mount_dir=$(mktemp -d)
-          trap 'bash scripts/detach-dmg.sh "$mount_dir" >/dev/null 2>&1 || true' EXIT
-          hdiutil attach "release/${prefix}_v${version}_arm64.dmg" -nobrowse -mountpoint "$mount_dir"
-          node scripts/verify-release-build.mjs macos "$GITHUB_REF_NAME" "$mount_dir/$product_name.app" verification.json
-          bash scripts/detach-dmg.sh "$mount_dir"
-          trap - EXIT
-          mkdir artifacts
-          cp "release/${prefix}_v${version}_arm64.dmg" "artifacts/${prefix}-macOS-v${version}-arm64.dmg"
+        run: node scripts/verify-release-build.mjs macos "$GITHUB_REF_NAME" release verification.json
       - name: Build macOS-only update source bundle
-        run: node scripts/build-release-bundle.mjs macos "$GITHUB_REF_NAME" artifacts verification.json update-source
+        run: node scripts/build-release-bundle.mjs macos "$GITHUB_REF_NAME" release verification.json update-source
       - name: Name verified release bundle
         id: bundle
         run: echo "name=release-macos-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"

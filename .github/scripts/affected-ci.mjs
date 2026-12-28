@@ -5,16 +5,16 @@ import { fileURLToPath } from 'node:url'
 const clientBuildInputs = [
   '.github/workflows/ci.yml', '.gitattributes', 'package.json', 'package-lock.json',
   'packages/', 'config/release-versions.json', 'config/release-migration.json',
-  'scripts/doctor.mjs', 'scripts/prepare-release.mjs', 'scripts/set-python-version.mjs',
+  'scripts/doctor.mjs', 'scripts/prepare-release.mjs',
   'scripts/release-config.mjs', 'scripts/verify-release-build.mjs',
   'scripts/rehearse-release.mjs', 'scripts/release-artifacts.mjs',
   'scripts/generate-desktop-update-manifest.mjs',
 ]
 const windowsInputs = [
-  'apps/desktop/scripts/', 'apps/desktop/assets/lumatile.ico', 'apps/desktop/installer-assets/',
+  'apps/desktop/scripts/', 'apps/desktop/assets/lumatile.ico', 'apps/desktop/assets/lumatile-alpha.ico', 'apps/desktop/installer-assets/',
 ]
 const macosInputs = [
-  'apps/desktop/assets/lumatile.icns', 'apps/desktop/installer-assets/entitlements.mac.plist',
+  'apps/desktop/assets/lumatile.icns', 'apps/desktop/assets/lumatile-alpha.icns',
   'scripts/detach-dmg.mjs', 'scripts/detach-dmg.sh',
 ]
 
@@ -28,9 +28,8 @@ export function affectedChecks(paths) {
   const changed = (...inputs) => files.some(file => inputs.some(input => matches(file, input)))
   const windowsOnly = file => !macosInputs.includes(file) && windowsInputs.some(input => matches(file, input))
   const clients = changed(...clientBuildInputs)
-  const desktop = clients || changed('.python-version', 'pyproject.toml', 'uv.lock', 'tests/desktop.test.mjs', 'tests/updates.test.mjs')
-    || files.some(file => /^tests\/[^/]+\.py$/.test(file)
-      || (file.startsWith('apps/desktop/') && !windowsOnly(file) && !macosInputs.includes(file)))
+  const desktop = clients || changed('scripts/desktop-tauri.mjs', 'tests/desktop.test.mjs')
+    || files.some(file => file.startsWith('apps/desktop/') && !windowsOnly(file) && !macosInputs.includes(file))
   const androidHelpers = changed('scripts/build-mobile.ps1', 'scripts/build-and-install-android.ps1')
   return {
     windows: desktop || files.some(windowsOnly),
@@ -42,9 +41,8 @@ export function affectedChecks(paths) {
     release: changed(
       '.github/workflows/', 'package.json', 'package-lock.json', 'packages/release-contract/',
       'config/release-versions.json', 'config/release-migration.json', 'apps/mobile/package.json',
-      'apps/desktop/python/lumatile/__init__.py',
     ) || files.some(file => (/^scripts\/.+\.mjs$/.test(file) && !['scripts/doctor.mjs', 'scripts/workflow-powershell.mjs'].includes(file))
-      || (/^tests\/.+\.test\.mjs$/.test(file) && !['tests/desktop.test.mjs', 'tests/updates.test.mjs'].includes(file))),
+      || (/^tests\/.+\.test\.mjs$/.test(file) && file !== 'tests/desktop.test.mjs')),
     legacy: changed('deploy/update-source/', 'scripts/check-update-source.sh', '.github/workflows/ci.yml'),
   }
 }

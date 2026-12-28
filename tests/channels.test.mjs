@@ -119,7 +119,7 @@ test('Tauri preparation preserves channel identity and native versions without r
   const paths = ['build-info.json', 'tauri.generated.conf.json', 'Info.generated.plist'].map(name => `apps/desktop/src-tauri/${name}`)
   for (const platform of ['windows', 'macos']) {
     for (const channel of ['debug', 'alpha', 'stable']) {
-      const options = { root, platform, channel, tauri: true }
+      const options = { root, platform, channel }
       const release = await prepareRelease(options)
       assert.deepEqual(release.files.slice(0, 2), paths.slice(0, 2))
       assert.ok(release.files.every(file => paths.includes(file)))
@@ -127,10 +127,16 @@ test('Tauri preparation preserves channel identity and native versions without r
       validateBuildInformation(metadata)
       assert.equal(config.identifier, metadata.applicationId)
       assert.equal(config.productName, metadata.productName)
+      assert.equal(config.mainBinaryName, metadata.productName.replace(' ', '-'))
       assert.equal(config.version, platform === 'windows' ? `${metadata.version}+${metadata.buildNumber}` : metadata.version)
       assert.equal(config.bundle.macOS.bundleVersion, String(metadata.buildNumber))
       assert.ok((await readFile(join(root, paths[2]), 'utf8')).includes(`<string>${metadata.baseVersion}</string>`))
       assert.equal(config.bundle.icon[0].endsWith('lumatile-alpha.png'), channel === 'alpha')
+      const { installerIcon, headerImage, sidebarImage } = config.bundle.windows.nsis
+      assert.equal(installerIcon, config.bundle.icon[2])
+      for (const path of [...config.bundle.icon, headerImage, sidebarImage]) {
+        assert.ok((await readFile(new URL(`../apps/desktop/src-tauri/${path}`, import.meta.url))).length > 0, path)
+      }
       assert.deepEqual((await prepareRelease({ ...options, verify: true })).files, [])
     }
   }

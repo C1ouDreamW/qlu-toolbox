@@ -32,13 +32,13 @@ description: >-
    - 如本次任务已包含若干本地提交，可传入 `--base <基准提交或分支>`（例如 `--base main` 或 `--base HEAD~2`）覆盖整批改动。
    - 完整命令对照也可随时查阅 [验证命令与排雷矩阵](./references/check-matrix.md)。
 2. **执行脚本列出的受影响验证命令**：
-   - 新增或修复的非平凡行为缺少测试覆盖时，就近补小型回归测试（客户端 Python 放 `tests/`，移动和共享包放源码同级 `*.test.ts`，服务端放 `backend/portal/` 或 `backend/tests/`）。
+   - 新增或修复的非平凡行为缺少测试覆盖时，就近补小型回归测试（桌面 Rust 就近放置，移动和共享包放源码同级 `*.test.ts`，服务端放 `backend/portal/` 或 `backend/tests/`）。
    - 相关检查全部通过且无新风险，不重复运行或扩大到无关平台构建。
 3. **提交前 5 项必排雷**：
-   - **版本注入脏 diff 检查**：若因执行 `npm run dev` / `mobile:build` 等触发了 `scripts/prepare-release.mjs`，仔细检查 `package.json`、`package-lock.json`、`apps/mobile/package.json`、`apps/desktop/python/lumatile/__init__.py` 的 diff——只清理本次注入产生的无关改动，**严禁使用 `git reset --hard` 或覆盖真实依赖修改**。
+   - **版本注入脏 diff 检查**：桌面配置与构建元数据由 Tauri 打包入口生成并被 Git 忽略。执行 `npm run mobile:build` 后检查 `apps/mobile/package.json` 和 `package-lock.json` 中的移动版本字段，只清理本次注入产生的无关改动。
    - **Android 资源同步顺序**：修改了 `apps/mobile/src/`、`apps/mobile/webview-scripts/` 或相关 `packages/*` 且要跑 Android Gradle 验证时，必须先 `npm run mobile:build` 再 `npm run mobile:sync`，然后才跑 `./gradlew`。
    - **契约与类型同步**：修改 `backend/openapi.yaml` 后必须运行 `npm run build --workspace @lumatile/console`（会自动触发 `generate:api` 并做类型检查）。
-   - **协议与安全净空**：确认 Python Worker 未往 `stdout` 打印普通日志（诊断只写 `stderr`）；确认无账号、密码、Cookie、真实成绩、`build-info.json`、数据库、签名材料或未脱敏日志进入待提交改动。
+   - **协议与安全净空**：确认教务 WebView 的隔离和消息边界保持有效。账号、密码、Cookie、真实成绩、`build-info.json`、数据库、签名材料和未脱敏日志均不进入待提交改动。
    - **最小必要文档同步**：仅当改了接口契约（`backend/openapi.yaml`）或实际目录/命令/运维发布流程（`AGENTS.md`、`deploy/server/README.md`、`docs/releasing.md`、`config/README.md`）时顺手更新；不额外创建总结报告或验收清单文档。
 
 ## 三、高危改动轻量复核（替代手动第 3 会话）

@@ -9,7 +9,6 @@ export const VERSION_CARRIER_FILES = new Set([
   'package.json',
   'package-lock.json',
   'apps/mobile/package.json',
-  'apps/desktop/python/lumatile/__init__.py',
 ])
 
 const RELEASE_BOUNDARY_FILES = new Set([
@@ -21,7 +20,7 @@ const RELEASE_BOUNDARY_FILES = new Set([
 const DEBUG_INJECTION_PATTERNS = [
   /-debug\.\d+/,
   /LumaTile Debug/,
-  /LumaTile-Debug_v/,
+  /LumaTile-Debug-/,
   /student\.qlu\.toolbox\.debug/,
 ]
 
@@ -85,7 +84,8 @@ export function detectDebugInjectionMarkers(files, { cwd = repositoryRoot, base 
     } catch {
       continue
     }
-    if (DEBUG_INJECTION_PATTERNS.some(pattern => pattern.test(diffText))) {
+    const addedLines = diffText.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++'))
+    if (DEBUG_INJECTION_PATTERNS.some(pattern => addedLines.some(line => pattern.test(line)))) {
       suspected.push(file)
     }
   }
@@ -144,7 +144,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
   if (touchedAcademicCore) {
     addUnique(areas, 'packages/academic-core')
     addUnique(commands, 'npm test --workspace @lumatile/academic-core')
-    addUnique(reminders, '双端语义核对：改了 packages/academic-core，请确认 apps/desktop/python/lumatile/modules/ 对应规则与合成样本是否需要同步')
+    addUnique(reminders, '双端语义核对：确认桌面与 Android 消费方使用一致的字段和合成测试样本')
   }
   if (touchedScheduleUi) {
     addUnique(areas, 'packages/schedule-ui')
@@ -159,7 +159,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
   }
   if (touchedSchoolWeb) {
     addUnique(areas, 'packages/school-web')
-    addUnique(reminders, '双端教务脚本核对：改了 packages/school-web，请同时确认桌面 schedule_import 与移动 apps/mobile/webview-scripts/ 的调用兼容')
+    addUnique(reminders, '双端教务脚本核对：确认 Tauri school_window 与 Android WebView 资源构建的调用兼容')
   }
   if (touchedReleaseContract) {
     addUnique(areas, 'packages/release-contract')
@@ -169,46 +169,22 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     addUnique(reminders, '品牌素材核对：改了 packages/branding，请确认各端衍生图标/展示资源是否需要同步生成（scripts/generate-branding.py）')
   }
 
-  // 2. 桌面端（Vue / Electron / Python）
+  // 2. 桌面端（Vue / Tauri）
   const touchedDesktopVue = starts('apps/desktop/src/') || files.includes('apps/desktop/index.html') || files.includes('apps/desktop/vite.config.ts')
   const touchedDesktopTauri = starts('apps/desktop/src-tauri/') || files.includes('scripts/desktop-tauri.mjs')
-  const touchedDesktopElectron = starts('apps/desktop/electron/')
-  const touchedDesktopPython = starts('apps/desktop/python/')
-  const touchedPythonTests = files.filter(file => /^tests\/test_[^/]+\.py$/.test(file))
-  const touchedDesktopNodeTests = files.includes('tests/desktop.test.mjs') || files.includes('tests/updates.test.mjs')
+  const touchedDesktopNodeTests = files.includes('tests/desktop.test.mjs')
   const touchedDesktopShared = touchedAcademicCore || touchedScheduleUi || touchedUpdateNotes || touchedContracts
 
-  if (touchedDesktopVue || touchedDesktopElectron || touchedDesktopShared) {
+  if (touchedDesktopVue || touchedDesktopShared) {
     if (touchedDesktopVue) addUnique(areas, 'desktop-vue')
     addUnique(commands, 'npm run typecheck')
   }
-  if (touchedDesktopTauri) {
-    addUnique(areas, 'desktop-tauri')
-    addUnique(commands, 'cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml')
-  }
-  if (touchedDesktopElectron || touchedDesktopNodeTests || touchedContracts || touchedReleaseContract) {
-    if (touchedDesktopElectron) addUnique(areas, 'desktop-electron')
+  if (touchedDesktopTauri || touchedSchoolWeb || touchedDesktopNodeTests || touchedContracts || touchedReleaseContract) {
+    if (touchedDesktopTauri) addUnique(areas, 'desktop-tauri')
     addUnique(commands, 'npm run test:desktop')
   }
-  if (touchedDesktopElectron) {
-    addUnique(reminders, 'IPC 链路核对：改了 apps/desktop/electron/，请确认 preload.cts、apps/desktop/src/types.ts、store.ts 与 Python bridge.py 同步；本地运行开发态前需重新 npm run build:electron')
-  }
-  if (touchedDesktopPython || touchedPythonTests.length > 0 || touchedSchoolWeb) {
-    if (touchedDesktopPython || touchedPythonTests.length > 0) addUnique(areas, 'desktop-python')
-    if (!touchedDesktopPython && !touchedSchoolWeb && touchedPythonTests.length === 1) {
-      const testFile = touchedPythonTests[0].slice('tests/'.length)
-      addUnique(commands, `uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -p '${testFile}' -v`)
-    } else if (!touchedDesktopPython && touchedSchoolWeb && touchedPythonTests.length === 0) {
-      addUnique(commands, "uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -p 'test_schedule_*.py' -v")
-    } else {
-      addUnique(commands, 'uv run --locked --directory apps/desktop/python python -B -m unittest discover -s ../../../tests -v')
-    }
-    if (touchedDesktopPython) {
-      addUnique(reminders, 'Python Bridge 协议：stdout 仅用于逐行 JSON 协议，诊断日志必须输出到 stderr；本地测试请使用临时目录与合成数据')
-    }
-    if (matches(/^apps\/desktop\/python\/lumatile\/modules\/(schedule_import|grade_export|credit_report)\/(service|worker)\.py$/)) {
-      addUnique(reminders, '教务采集联动：改了桌面教务模块，请确认移动端 apps/mobile/webview-scripts/ 或 Kotlin 插件是否需要同步')
-    }
+  if (starts('apps/desktop/src-tauri/src/commands.rs', 'apps/desktop/src-tauri/capabilities/', 'apps/desktop/src/bridge.ts')) {
+    addUnique(reminders, 'IPC 链路核对：同步检查 bridge.ts、types.ts、Rust 命令与 main capability')
   }
 
   // 3. 移动端（Vue / WebView / Android Kotlin）
@@ -228,11 +204,12 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
   if (touchedMobileWeb || touchedMobileShared) {
     addUnique(reminders, 'Android 构建顺序：若本次需要测原生 Android，必须先执行 npm run mobile:build && npm run mobile:sync，再执行 Gradle；注意 mobile:build 会触发 Debug 版本注入')
   }
-  if (starts('apps/mobile/webview-scripts/')) {
-    addUnique(reminders, '教务采集联动：改了 apps/mobile/webview-scripts/，请确认 packages/school-web/ 与桌面 Playwright 侧是否需要同步')
+  if (matches(/^tests\/test_(android_schedule_capture|mobile_update_dialog_ui)\.py$/)) {
+    addUnique(commands, "uv run --locked --group tooling python -B -m unittest discover -s tests -v")
   }
-  if (touchedMobileAndroid) {
+  if (touchedMobileAndroid || touchedSchoolWeb) {
     addUnique(areas, 'mobile-android')
+    if (touchedSchoolWeb) addUnique(commands, 'npm run mobile:build && npm run mobile:sync')
     addUnique(commands, 'cd apps/mobile/android && ./gradlew lintDebug testDebugUnitTest assembleDebug')
     addUnique(reminders, 'Android 渠道边界：Windows 使用 ./gradlew.bat；遇 Debug 签名冲突只处理 Debug 应用，严禁卸载 Stable')
   }
@@ -298,7 +275,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     || matches(/^scripts\/.+\.mjs$/, /^tests\/.+\.test\.mjs$/)
       && files.some(file =>
         (/^scripts\/.+\.mjs$/.test(file) && !['scripts/doctor.mjs', 'scripts/workflow-powershell.mjs'].includes(file))
-        || (/^tests\/.+\.test\.mjs$/.test(file) && !['tests/desktop.test.mjs', 'tests/updates.test.mjs'].includes(file)))
+        || (/^tests\/.+\.test\.mjs$/.test(file) && file !== 'tests/desktop.test.mjs'))
   if (touchedReleaseTools) {
     addUnique(areas, 'release')
     addUnique(commands, 'npm run test:release')
@@ -322,8 +299,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
 
   // 9. 高危区判定（用于决定是否在提交前调用只读 research 子代理做第二双眼睛复核）
   const securityMatches = files.filter(file =>
-    /^apps\/desktop\/electron\/(main\.ts|preload\.cts|bridge\.ts)$/.test(file)
-    || /^apps\/desktop\/src-tauri\/(build\.rs|tauri\.conf\.json|capabilities\/|src\/(commands|main|school_window)\.rs|src\/school_window\/)/.test(file)
+    /^apps\/desktop\/src-tauri\/(build\.rs|tauri\.conf\.json|capabilities\/|src\/(commands|main|school_window)\.rs|src\/school_window\/)/.test(file)
     || /^apps\/mobile\/android\/.*(Security|Activity|Plugin)\.kt$/.test(file)
     || /^apps\/mobile\/android\/.*\/AndroidManifest\.xml$/.test(file)
     || /^backend\/portal\/(auth_api|console_api|middleware)\.py$/.test(file)
@@ -333,8 +309,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
   }
 
   const storageMatches = files.filter(file =>
-    /^apps\/desktop\/python\/lumatile\/core\/(paths|schedules|settings)\.py$/.test(file)
-    || /^apps\/desktop\/src-tauri\/src\/(identity|storage|workbook)\.rs$/.test(file)
+    /^apps\/desktop\/src-tauri\/src\/(identity|storage|workbook)\.rs$/.test(file)
     || /^apps\/mobile\/android\/.*(Database|Repository)\.kt$/.test(file)
     || file === 'backend/portal/models.py'
     || file.startsWith('backend/portal/migrations/'))
@@ -348,7 +323,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     || file.startsWith('updates/')
     || /^\.github\/workflows\/release-.*\.yml$/.test(file)
     || /^scripts\/.*(release|signing|manifest).*\.mjs$/.test(file)
-    || file === 'apps/desktop/electron/updates.ts'
+    || file === 'scripts/desktop-tauri.mjs'
     || /^apps\/desktop\/src-tauri\/(tauri\.conf\.json|src\/(identity|network)\.rs)$/.test(file)
     || file.startsWith('apps/mobile/src/update/')
     || /^apps\/mobile\/android\/.*AppUpdatePlugin\.kt$/.test(file))

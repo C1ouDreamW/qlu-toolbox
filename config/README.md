@@ -16,7 +16,7 @@
 
 ## 构建身份
 
-`prepare-release.mjs` 统一注入版本、原生构建号和渠道身份；桌面同步 package / lock / Python 版本，移动端同步 workspace / lock 和原生包所读元数据。Debug 和 Alpha 使用独立名称、应用 ID、私有数据目录；Stable 保留原身份和数据路径。
+`prepare-release.mjs` 统一生成版本、原生构建号和渠道身份。桌面生成 Tauri 配置与原生构建元数据，移动端同步 workspace / lock 和原生包所需的元数据。Debug 和 Alpha 使用独立名称、应用 ID、私有数据目录。Stable 沿用原身份和数据路径。
 
 ```bash
 # 只读检查
@@ -25,9 +25,9 @@ npm run release:prepare -- --platform windows --channel debug --check
 npm run release:prepare -- --platform windows --channel debug
 ```
 
-日常 `npm run dev`、桌面打包命令、`npm run mobile:build` 默认 Debug。生成的元数据分别位于 `apps/desktop/python/lumatile/build-info.json` 和 `apps/mobile/build-info.json`，均被 Git 忽略。提交前检查版本注入产生的 package、lock 和 Python 版本文件改动，保留实际的源码和依赖变更。
+日常 `npm run dev`、桌面打包命令、`npm run mobile:build` 默认 Debug。生成的 `build-info.json` 分别位于 `apps/desktop/src-tauri/` 和 `apps/mobile/`，均被 Git 忽略。提交前检查移动构建注入的 package 和 lock 版本字段，保留实际的源码和依赖变更。
 
-Alpha 的应用内标志、系统图标和安装启动素材来自紫色 [Alpha SVG 原稿](../assets/logo-alpha.svg)。Stable 和 Debug 使用蓝色 [SVG 原稿](../assets/logo.svg)。更新原稿后，在仓库根目录运行 `uv run --locked --with pillow python scripts/generate-branding.py` 重新生成两套素材，需要先安装 Playwright Chromium。
+Alpha 的应用内标志、系统图标和安装启动素材来自紫色 [Alpha SVG 原稿](../assets/logo-alpha.svg)。Stable 和 Debug 使用蓝色 [SVG 原稿](../assets/logo.svg)。更新原稿后，运行 `uv run --locked --group tooling python -m playwright install chromium` 准备素材渲染环境，再运行 `uv run --locked --group tooling --with pillow python scripts/generate-branding.py`。
 
 Debug 不检查在线更新；Alpha / Debug 不发送匿名统计。Alpha 和 Stable 各自读取本平台渠道清单及对应 GitHub prerelease / release，Android 覆盖安装时仍校验包名、版本号、证书和摘要。
 

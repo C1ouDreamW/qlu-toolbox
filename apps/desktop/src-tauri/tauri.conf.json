@@ -5,7 +5,7 @@
   "build": {
     "beforeDevCommand": "npm exec -- vite --config apps/desktop/vite.config.ts --host 127.0.0.1 --port 5173 --strictPort",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "npm run build:renderer",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../../../dist-renderer"
   },
   "app": {

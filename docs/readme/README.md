@@ -43,14 +43,14 @@ cd ../..
 仅更新 Logo GIF 时，在生成 MP4 后执行：
 
 ```shell
-uv run --locked --with pillow python docs/readme/capture.py --logo-only
+uv run --locked --group tooling --with pillow python docs/readme/capture.py --logo-only
 ```
 
 在根目录执行素材生成；Pillow 仅作为临时工具依赖，不修改项目依赖文件：
 
 ```powershell
-uv run --locked python -m playwright install chromium
-uv run --locked --with pillow python docs/readme/capture.py
+uv run --locked --group tooling python -m playwright install chromium
+uv run --locked --group tooling --with pillow python docs/readme/capture.py
 ```
 
 脚本内置检查：课程数量与统计结果有效、实际 GPA 随勾选变化且恢复、浏览器无页面异常。原始 PNG 与临时帧在忽略的 `tmp/readme-capture/` 下；发布用文件直接更新到本目录。

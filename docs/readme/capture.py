@@ -7,34 +7,24 @@ import json
 import os
 from pathlib import Path
 import platform
-import runpy
 import shutil
 import subprocess
 import sys
-import tempfile
 
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
-sys.path.insert(0, str(ROOT / "apps/desktop/python"))
-from lumatile.modules.gpa_calculator.domain import parse_grade_xlsx
-from lumatile.modules.credit_report.domain import CourseRecord, default_rules, rules_to_dict, summarize
 
 
 def synthetic_data():
     names = [("界面构成基础", "3", "92"), ("数据叙事工作坊", "2", "86"),
              ("交互系统实验", "2", "89"), ("原型设计实践", "2", "78"), ("跨学科创新项目", "3", "94")]
-    rows = []
+    rows = [["课程名称", "学年", "学期", "开课学院", "课程代码", "教学班", "学分", "成绩", "成绩分项"]]
     for index, (name, credit, score) in enumerate(names):
         for value, component in [("90", "平时成绩(30%)"), (score, "总评")]:
             rows.append([name, "2026-2027", "1", "虚拟学院", f"DEMO-{index + 1:04}",
                          "虚拟展示班", credit, value, component])
-    with tempfile.TemporaryDirectory() as temporary:
-        path = Path(temporary) / "虚拟展示成绩.xlsx"
-        runpy.run_path(str(ROOT / "tests/test_gpa_calculator.py"))["create_workbook"](path, rows)
-        workbook = parse_grade_xlsx(path)
-    workbook["filePath"] = "虚拟展示成绩.xlsx"
     items = [
         {"kch": f"DEMO-C{index}", "kcmc": name, "xf": "1", "zcjmc": score,
          "kclbmc": "公共选修课", "kcxzmc": "选修", "xnm": "2026", "xqm": "3"}
@@ -44,9 +34,10 @@ def synthetic_data():
             ("科学与未来", "92"), ("经济管理入门", "86"), ("英语文化交流", "89"),
         ])
     ]
-    report = summarize([CourseRecord.from_item(item) for item in items], default_rules())
-    assert len(workbook["courses"]) == 5 and report["total_earned"] > 0
-    return {"workbook": workbook, "report": report, "rules": rules_to_dict(default_rules())}
+    return {
+        "workbook": {"fileName": "虚拟展示成绩.xlsx", "rows": rows},
+        "credit": {"items": items, "html": "", "course_map": {}, "warnings": []},
+    }
 
 
 def capture(desktop_url: str, mobile_url: str, output: Path, media: Path):
@@ -65,9 +56,9 @@ def capture(desktop_url: str, mobile_url: str, output: Path, media: Path):
         "version": VERSION, "tasks": [], "schedules": [], "tools": tools, "tool": tools[1],
         "defaultAcademicYear": "2026", "semesters": {"3": "第一学期", "12": "第二学期"},
         "settings": {"schema_version": 1, "welcome_accepted": True, "default_output_dir": "演示文件",
-                     "preferred_browser": "auto", "keep_login_state": False, "theme": "light",
+                     "keep_login_state": False, "theme": "light",
                      "check_updates": False, "anonymous_stats": False, "start_page": "schedule"},
-        "browserComponent": {"installed": False, "installing": False}, "paths": {}, "metadata": {},
+        "paths": {}, "metadata": {},
     }
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -83,7 +74,7 @@ def capture(desktop_url: str, mobile_url: str, output: Path, media: Path):
             platform: 'win32', syncTheme() {}, windowAction() {},
             onEvent(callback) { listener = callback; return () => {}; },
             selectFile: async () => '虚拟展示成绩.xlsx', fetchAnnouncement: async () => null,
-            async invoke(method) {
+            async invoke(method, params) {
               if (method === 'bootstrap') {
                 const core = await import('/@fs/""" + ROOT.as_posix() + """/packages/academic-core/src/index.ts');
                 const schedule = core.createShowcaseSchedule(new Date());
@@ -95,10 +86,14 @@ def capture(desktop_url: str, mobile_url: str, output: Path, media: Path):
               if (method === 'listTasks') return [];
               if (method === 'listSchedules') return boot.schedules;
               if (method === 'parseGradeWorkbook') return structuredClone(fixture.workbook);
-              if (method === 'getCreditRules') return fixture.rules;
+              if (method === 'getCreditRules') return {};
               if (method === 'startCreditReport') {
-                setTimeout(() => listener('creditReport', {taskId: 'readme-demo', event: {type: 'success', report: fixture.report}}), 100);
+                setTimeout(() => listener('creditReport', {taskId: 'readme-demo', event: {type: 'captured', capture: fixture.credit}}), 100);
                 return {taskId: 'readme-demo'};
+              }
+              if (method === 'finishCreditAnalysis') {
+                setTimeout(() => listener('creditReport', {taskId: params.taskId, event: {type: params.success ? 'success' : 'error'}}), 0);
+                return params.success;
               }
               throw Error('README 未提供的 IPC: ' + method);
             }
@@ -135,6 +130,7 @@ def capture(desktop_url: str, mobile_url: str, output: Path, media: Path):
         page.locator(".tool-card").filter(has=page.get_by_role("heading", name="绩点计算器", exact=True)).click()
         page.get_by_role("button", name="选择 XLSX 文件", exact=True).click()
         page.locator(".gpa-course").first.wait_for()
+        assert page.locator(".gpa-course").count() == 5
         # 提示条自动消失后录制，保证主画面干净。
         page.wait_for_timeout(3600)
         screenshot(page, "gpa.png")

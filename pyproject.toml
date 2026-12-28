@@ -7,14 +7,12 @@ requires-python = ">=3.12,<3.13"
 authors = [
     { name = "C1ouDreamW", email = "cloud_aaa@163.com" },
 ]
-dependencies = [
-    "playwright==1.55.0",
-    "xlrd==2.0.2",
-]
+dependencies = []
 
 [dependency-groups]
-dev = [
-    "pyinstaller==6.15.0",
+dev = []
+tooling = [
+    "playwright==1.55.0",
 ]
 
 [project.urls]
