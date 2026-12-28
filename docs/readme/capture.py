@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 from pathlib import Path
+import platform
 import runpy
 import shutil
 import subprocess
@@ -47,7 +49,7 @@ def synthetic_data():
     return {"workbook": workbook, "report": report, "rules": rules_to_dict(default_rules())}
 
 
-def capture(desktop_url: str, mobile_url: str, output: Path):
+def capture(desktop_url: str, mobile_url: str, output: Path, media: Path):
     output.mkdir(parents=True, exist_ok=True)
     fixture = synthetic_data()
     tools = [
@@ -168,7 +170,6 @@ def capture(desktop_url: str, mobile_url: str, output: Path):
         mobile.wait_for_timeout(300)
         screenshot(mobile, "mobile-schedule.png")
         assert not errors, errors
-        media = Path(__file__).resolve().parent
         from PIL import Image
         for name in ["desktop-home", "desktop-schedule", "mobile-schedule"]:
             Image.open(output / (name + ".png")).save(media / (name + ".webp"), lossless=True, method=6)
@@ -177,14 +178,13 @@ def capture(desktop_url: str, mobile_url: str, output: Path):
         layout = browser.new_page()
         for view, width, height in [("hero", 1600, 1120), ("credit", 1280, 940)]:
             layout.set_viewport_size({"width": width, "height": height})
-            layout.goto((media / "showcase.html").as_uri())
+            layout.goto(Path(__file__).with_name("showcase.html").as_uri())
             layout.evaluate("([view, folder]) => {document.body.dataset.view = view; for(const image of document.querySelectorAll('img[data-asset]')) image.src = folder + '/' + image.dataset.asset}", [view, output.resolve().as_uri()])
             layout.locator(".version").evaluate("(element, version) => element.textContent = 'v' + version", VERSION)
             layout.wait_for_function("[...document.images].every(image => image.complete && image.naturalWidth > 0)")
             raw = layout.screenshot()
             Image.open(io.BytesIO(raw)).save(media / (view + ".webp"), lossless=True, method=6)
         browser.close()
-    export_logo(output)
     print("真实页面截图及交互核验完成：", output)
 
 
@@ -196,19 +196,28 @@ def save_gif(frames, path: Path, width: int):
     images[0].save(path, save_all=True, append_images=images[1:], duration=[duration for _, duration in frames], loop=0, optimize=True)
 
 
-def export_logo(output: Path):
+def export_logo(output: Path, media: Path):
     from PIL import Image
-    ffmpeg = ROOT / "tools/logo-animation/node_modules/@remotion/compositor-win32-x64-msvc/ffmpeg.exe"
+    animation = ROOT / "tools/logo-animation"
+    ffmpeg = shutil.which("ffmpeg")
+    env = None
+    if not ffmpeg:
+        mac_arm64 = sys.platform == "darwin" and platform.machine() == "arm64"
+        compositor = "compositor-darwin-arm64" if mac_arm64 else "compositor-win32-x64-msvc"
+        executable = "ffmpeg" if mac_arm64 else "ffmpeg.exe"
+        ffmpeg = animation / "node_modules/@remotion" / compositor / executable
+        if mac_arm64:
+            env = dict(os.environ, DYLD_LIBRARY_PATH=str(ffmpeg.parent))
     folder = output / "logo-frames"
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i",
-                    str(ROOT / "tools/logo-animation/out/logo-reveal.mp4"), "-vf", "scale=192:192", "-r", "15",
-                    str(folder / "%03d.png")], check=True)
+                    str(animation / "out/logo-reveal.mp4"), "-vf", "scale=192:192", "-r", "15", "-frames:v", "45",
+                    str(folder / "%03d.png")], check=True, env=env)
     # 固定读取 3 秒 / 15 FPS 的帧，避免上次生成的多余文件影响编码。
     frames = [Image.open(folder / f"{index:03d}.png").convert("RGB") for index in range(1, 46)]
     durations = [70, 60, 70] * 15
     durations[-1] += 2000
-    frames[0].save(Path(__file__).resolve().parent / "logo-reveal.gif", save_all=True,
+    frames[0].save(media / "logo-reveal.gif", save_all=True,
                    append_images=frames[1:], duration=durations, loop=0, optimize=True)
 
 
@@ -217,5 +226,10 @@ if __name__ == "__main__":
     parser.add_argument("--desktop", default="http://127.0.0.1:5179")
     parser.add_argument("--mobile", default="http://127.0.0.1:5180")
     parser.add_argument("--output", type=Path, default=ROOT / "tmp/readme-capture")
+    parser.add_argument("--media-dir", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--logo-only", action="store_true", help="仅从 Remotion 视频生成 Logo GIF")
     args = parser.parse_args()
-    capture(args.desktop.rstrip("/"), args.mobile.rstrip("/"), args.output)
+    args.media_dir.mkdir(parents=True, exist_ok=True)
+    if not args.logo_only:
+        capture(args.desktop.rstrip("/"), args.mobile.rstrip("/"), args.output, args.media_dir)
+    export_logo(args.output, args.media_dir)

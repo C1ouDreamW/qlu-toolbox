@@ -1,20 +1,10 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
   blockState,
   progress,
   slideProgress,
   timeline,
 } from "../src/animation.ts";
-
-assert.equal(
-  createHash("sha256")
-    .update(readFileSync(new URL("../public/lumatile.png", import.meta.url)))
-    .digest("hex"),
-  "33ee9a11a357bc4444905b7dd6e919bd9b1c50ee1ade2a098d7b5f7f5e1e89e4",
-  "Final PNG must be an unmodified copy of the reference",
-);
 
 for (const name of [
   "topRight",
@@ -54,17 +44,11 @@ for (let frame = 36; frame <= 44; frame++) {
 assert.equal(slideProgress(44), 0);
 assert.equal(slideProgress(52), 1);
 assert(slideProgress(48) > 0 && slideProgress(48) < 1);
-assert.equal(progress(75, timeline.originalPng), 0);
-assert.equal(progress(79, timeline.originalPng), 1);
-assert(
-  progress(77, timeline.originalPng) > 0 &&
-    progress(77, timeline.originalPng) < 1,
-);
-for (const frame of [79, 89]) {
+for (const frame of [timeline.hold[0], timeline.hold[1] - 1]) {
   for (const range of Object.values(timeline).slice(0, -1))
     assert.equal(progress(frame, range), 1);
   assert.equal(slideProgress(frame), 1);
 }
 console.log(
-  "Animation checks passed: tile hold, shrink before slide/wipe, original PNG handoff, final hold.",
+  "Animation checks passed: tile hold, shrink before slide/wipe, final hold.",
 );

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect id="upper-left-tile" x="36" y="72" width="164" height="178" rx="26" fill="#0671ed" />
+  <rect id="upper-right-tile" x="212" y="72" width="164" height="178" rx="26" fill="#3fa3fa" />
+  <rect id="lower-left-tile" x="36" y="262" width="164" height="178" rx="26" fill="#74bdfe" />
+  <rect id="lower-right-tile" x="304" y="262" width="172" height="136" rx="26" fill="#fbc12d" />
+  <g id="connecting-bars" fill="#0671ed">
+    <rect x="228" y="283" width="62" height="18" rx="9" />
+    <rect x="214" y="321" width="76" height="18" rx="9" />
+    <rect x="228" y="359" width="62" height="18" rx="9" />
+  </g>
+  <path id="base-bar" fill="#0671ed" d="M222 410H366A10 10 0 0 1 376 420A20 20 0 0 1 356 440H232A20 20 0 0 1 212 420A10 10 0 0 1 222 410Z" />
+</svg>

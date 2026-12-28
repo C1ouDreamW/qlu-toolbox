@@ -44,7 +44,7 @@ void initialize()
   <div v-else class="console-shell">
     <header class="sidebar">
       <RouterLink class="brand" :to="{ name: 'overview' }">
-        <img class="brand-icon" src="/logo.png" width="36" height="36" alt="">
+        <img class="brand-icon" src="/logo.svg" width="36" height="36" alt="">
         <div>LumaTile <small>运营控制台</small></div>
       </RouterLink>
       <nav class="console-nav" aria-label="控制台导航">

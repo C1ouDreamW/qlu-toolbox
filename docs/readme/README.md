@@ -22,7 +22,7 @@
 - 截图浏览器独立运行，仅允许访问本机开发服务器；桌面 IPC 使用合成返回值，不连接真实教务、更新源、统计服务或个人数据目录。
 - WebP 使用无损编码保留文字；两张功能 GIF 展示实际界面状态变化，Logo GIF 为白底、15 FPS。
 
-## 重新生成（Windows）
+## 重新生成
 
 先安装项目现有依赖，在两个终端中分别启动桌面和移动 Web 界面：
 
@@ -38,6 +38,12 @@ cd tools/logo-animation
 npm ci
 npm run render:mp4
 cd ../..
+```
+
+仅更新 Logo GIF 时，在生成 MP4 后执行：
+
+```shell
+uv run --locked --with pillow python docs/readme/capture.py --logo-only
 ```
 
 在根目录执行素材生成；Pillow 仅作为临时工具依赖，不修改项目依赖文件：
