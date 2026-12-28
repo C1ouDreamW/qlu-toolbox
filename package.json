@@ -70,6 +70,7 @@
       "config/release-migration.json",
       "apps/desktop/assets/**/*",
       "packages/branding/lumatile.png",
+      "packages/branding/lumatile-alpha.png",
       {
         "from": "apps/desktop/python/lumatile",
         "to": "lumatile",

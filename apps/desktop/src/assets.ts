@@ -1,3 +1,3 @@
-import logoUrl from '../../../packages/branding/lumatile.svg'
+import logoUrl from '@branding/logo.svg'
 
 export { logoUrl }

@@ -173,6 +173,17 @@ test('preparation keeps Alpha and Debug installer identities, executables and wo
     assert.equal(pkg.build.mac.bundleVersion, info.nativeBuildVersion)
     assert.equal(pkg.build.mac.extendInfo.CFBundleShortVersionString, info.baseVersion)
     assert.equal(pkg.build.nsis.shortcutName, info.productName)
+    const suffix = channel === 'alpha' ? '-alpha' : ''
+    assert.equal(pkg.build.win.icon, `apps/desktop/assets/lumatile${suffix}.ico`)
+    assert.equal(pkg.build.mac.icon, `apps/desktop/assets/lumatile${suffix}.icns`)
+    assert.equal(pkg.build.nsis.installerIcon, pkg.build.win.icon)
+    assert.equal(pkg.build.nsis.uninstallerIcon, pkg.build.win.icon)
+    assert.equal(pkg.build.nsis.installerHeader, `apps/desktop/installer-assets/installerHeader${suffix}.bmp`)
+    assert.equal(pkg.build.nsis.installerSidebar, `apps/desktop/installer-assets/installerSidebar${suffix}.bmp`)
+    assert.equal(pkg.build.nsis.uninstallerSidebar, pkg.build.nsis.installerSidebar)
+    for (const path of [pkg.build.win.icon, pkg.build.mac.icon, pkg.build.nsis.installerHeader, pkg.build.nsis.installerSidebar]) {
+      assert.ok((await readFile(join(root, path))).length > 0, path)
+    }
     assert.equal(info.channel, channel)
     assert.equal(info.dataNamespace, channel === 'stable' ? 'QLUToolbox' : `LumaTile-${channel === 'alpha' ? 'Alpha' : 'Debug'}`)
     assert.deepEqual((await prepareRelease({ root: dir, platform: 'macos', channel, verify: true })).files, [])
