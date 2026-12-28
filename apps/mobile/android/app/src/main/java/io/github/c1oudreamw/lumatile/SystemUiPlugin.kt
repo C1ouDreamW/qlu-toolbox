@@ -79,13 +79,14 @@ class SystemUiPlugin : Plugin() {
             call.reject("Missing required boolean parameter: dark")
             return
         }
+        val followSystem = call.getBoolean("followSystem", false) == true
         val host = activity ?: run {
             call.resolve()
             return
         }
         host.runOnUiThread {
             if (host is MainActivity) {
-                host.applySystemBarAppearance(dark, fromWeb = true)
+                host.applySystemBarAppearance(dark, followSystem = followSystem)
             }
             call.resolve()
         }

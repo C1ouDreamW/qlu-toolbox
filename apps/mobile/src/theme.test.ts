@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const setSystemBarAppearance = vi.fn(async (_dark: boolean) => {})
+const setSystemBarAppearance = vi.fn(async (_dark: boolean, _followSystem?: boolean) => {})
 
 vi.mock('./systemUi', () => ({
   systemUi: {
     getSystemBarInsets: vi.fn(async () => null),
-    setSystemBarAppearance: (dark: boolean) => setSystemBarAppearance(dark),
+    setSystemBarAppearance: (dark: boolean, followSystem?: boolean) => setSystemBarAppearance(dark, followSystem),
   },
 }))
 
@@ -91,18 +91,19 @@ describe('theme runtime and storage', () => {
     expect(resolvedTheme.value).toBe('dark')
     expect(datasetTheme).toBe('dark')
     expect(metaContent).toBe(DARK_THEME_COLOR)
-    expect(setSystemBarAppearance).toHaveBeenLastCalledWith(true)
+    expect(setSystemBarAppearance).toHaveBeenLastCalledWith(true, true)
 
     prefersDark = false
     for (const listener of changeListeners) listener()
     expect(resolvedTheme.value).toBe('light')
     expect(datasetTheme).toBe('light')
     expect(metaContent).toBe(LIGHT_THEME_COLOR)
-    expect(setSystemBarAppearance).toHaveBeenLastCalledWith(false)
+    expect(setSystemBarAppearance).toHaveBeenLastCalledWith(false, true)
 
     setThemeMode('dark')
     expect(storage.get('lumatile:theme')).toBe('dark')
     expect(datasetTheme).toBe('dark')
+    expect(setSystemBarAppearance).toHaveBeenLastCalledWith(true, false)
     prefersDark = false
     for (const listener of changeListeners) listener()
     expect(datasetTheme).toBe('dark')
