@@ -2,7 +2,7 @@
   const config = window.__LUMATILE_GRADE_EXPORT_CONFIG__;
   if (!config) return false;
   delete window.__LUMATILE_GRADE_EXPORT_CONFIG__;
-  const { taskId, academicYear, semester, exportUrl, columns, maxFileSize } = config;
+  const { taskId, academicYear, semester, exportUrl, columns, maxFileSize, exportSemester } = config;
   const root = window.__LUMATILE_GRADE_EXPORT__ || (window.__LUMATILE_GRADE_EXPORT__ = {});
   root[taskId] = { result: null, base64: null };
   (async () => {
@@ -54,7 +54,7 @@
       const body = new URLSearchParams();
       body.append('gnmkdmKey', 'N305005');
       body.append('xnm', selectedYear);
-      body.append('xqm', selectedTerm);
+      body.append('xqm', exportSemester || selectedTerm);
       body.append('dcclbh', 'JW_N305005_GLY');
       for (const column of columns) body.append('exportModel.selectCol', column);
       body.append('exportModel.exportWjgs', 'xls');
