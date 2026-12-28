@@ -3,8 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#164532" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f3f6fb" />
     <title>一格有光 · LumaTile</title>
+    <script>
+      // 在首帧渲染前恢复外观偏好，避免深色模式下冷启动闪白。
+      try {
+        var mode = localStorage.getItem('lumatile:theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var resolved = mode === 'dark' ? 'dark' : mode === 'light' ? 'light' : (prefersDark ? 'dark' : 'light');
+        document.documentElement.dataset.theme = resolved;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', resolved === 'dark' ? '#0f1420' : '#f3f6fb');
+      } catch (error) {}
+    </script>
   </head>
   <body>
     <div id="app"></div>
