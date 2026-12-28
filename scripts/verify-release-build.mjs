@@ -90,15 +90,18 @@ async function verifyWindowsPackages(directory, names) {
   try {
     const info = identity.information
     const binary = join(temp, `${info.productName.replace(' ', '-')}.exe`)
+    // Windows PowerShell must resolve its own modules when Node is launched from PowerShell 7.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PSMODULEPATH'))
     const versions = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsAssetMetadata], {
       encoding: 'utf8', timeout: 60_000, windowsHide: true,
-      env: { ...process.env, LUMATILE_VERIFY_ZIP: join(directory, names.portable), LUMATILE_VERIFY_SETUP: join(directory, names.installer), LUMATILE_VERIFY_EXE: binary },
+      env: { ...env, LUMATILE_VERIFY_ZIP: join(directory, names.portable), LUMATILE_VERIFY_SETUP: join(directory, names.installer), LUMATILE_VERIFY_EXE: binary },
     }))
     assertWindowsX64(await readFile(binary))
-    for (const entry of [versions.portable, versions.installer]) {
+    for (const role of ['portable', 'installer']) {
+      const entry = versions[role]
       assertWindowsFileVersion(entry.parts, info.nativeBuildVersion)
       if (entry.productName !== info.productName || entry.productVersion !== `${info.version}+${info.buildNumber}`) {
-        throw new Error('Windows resource product identity mismatch')
+        throw new Error(`Windows ${role} product identity mismatch: ${entry.productName} ${entry.productVersion}`)
       }
     }
     const metadata = join(temp, 'build-info.json')
