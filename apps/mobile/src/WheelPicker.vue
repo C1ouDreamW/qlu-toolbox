@@ -199,21 +199,17 @@ syncFromModel(false)
 .wheel-track{will-change:transform}
 .wheel-track.settling{transition:transform .22s cubic-bezier(.2,.75,.3,1)}
 .wheel-item{display:flex;height:44px;flex-direction:column;align-items:center;justify-content:center;gap:1px}
-.wheel-item .wheel-label{font-size:15px;font-weight:700;color:#557087}
-.wheel-item .wheel-sub{font-size:10px;font-weight:600;color:#8ba0b2}
-.wheel-item.active .wheel-label{color:#0b76e8}
-.wheel-band{position:absolute;top:50%;right:14px;left:14px;height:44px;transform:translateY(-50%);border-top:1px solid #e3edf5;border-bottom:1px solid #e3edf5;border-radius:10px;background:rgba(11,118,232,.05);pointer-events:none}
+.wheel-item .wheel-label{font-size:15px;font-weight:700;color:var(--muted)}
+.wheel-item .wheel-sub{font-size:10px;font-weight:600;color:var(--faint)}
+.wheel-item.active .wheel-label{color:var(--primary)}
+.wheel-band{position:absolute;top:50%;right:14px;left:14px;height:44px;transform:translateY(-50%);border-top:1px solid var(--line);border-bottom:1px solid var(--line);border-radius:10px;background:rgba(53,106,230,.06);pointer-events:none}
 .wheel-mask{position:absolute;right:0;left:0;height:74px;pointer-events:none}
-.wheel-mask-top{top:0;background:linear-gradient(180deg,#fff 12%,rgba(255,255,255,0))}
-.wheel-mask-bottom{bottom:0;background:linear-gradient(0deg,#fff 12%,rgba(255,255,255,0))}
+.wheel-mask-top{top:0;background:linear-gradient(180deg,#ffffff 12%,rgba(255,255,255,0))}
+.wheel-mask-bottom{bottom:0;background:linear-gradient(0deg,#ffffff 12%,rgba(255,255,255,0))}
 .wheel-disabled{opacity:.35;pointer-events:none}
-.wheel:focus-visible .wheel-band{outline:3px solid rgba(11,118,232,.28);outline-offset:2px}
+.wheel:focus-visible .wheel-band{outline:2px solid var(--focus-ring);outline-offset:2px}
+:root[data-theme="dark"] .wheel-band{background:rgba(125,165,255,.1)}
+:root[data-theme="dark"] .wheel-mask-top{background:linear-gradient(180deg,#181f2d 12%,rgba(24,31,45,0))}
+:root[data-theme="dark"] .wheel-mask-bottom{background:linear-gradient(0deg,#181f2d 12%,rgba(24,31,45,0))}
 @media(prefers-reduced-motion:reduce){.wheel-track.settling{transition:none}}
-@media(prefers-color-scheme:dark){
-  .wheel-item .wheel-label{color:#8ba0b2}.wheel-item .wheel-sub{color:#6d8496}
-  .wheel-item.active .wheel-label{color:#62b5ff}
-  .wheel-band{border-color:#324c63;background:rgba(52,153,241,.08)}
-  .wheel-mask-top{background:linear-gradient(180deg,#142231 12%,rgba(20,34,49,0))}
-  .wheel-mask-bottom{background:linear-gradient(0deg,#142231 12%,rgba(20,34,49,0))}
-}
 </style>

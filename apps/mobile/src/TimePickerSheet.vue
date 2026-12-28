@@ -76,21 +76,14 @@ function save() {
 </template>
 
 <style scoped>
-.pending-toggle{display:flex;width:100%;align-items:center;gap:11px;padding:8px 2px;border:0;background:none;color:#55708e;font-size:13px;font-weight:700;text-align:left}
-.pending-switch{position:relative;flex:none;width:42px;height:24px;border-radius:99px;background:#c3d4e2;transition:background .18s}
+.pending-toggle{display:flex;width:100%;align-items:center;gap:11px;padding:8px 2px;border:0;background:none;color:var(--muted);font-size:13px;font-weight:700;text-align:left}
+.pending-switch{position:relative;flex:none;width:42px;height:24px;border-radius:99px;background:var(--switch-off);transition:background .18s}
 .pending-switch::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(9,35,59,.25);transition:transform .18s}
-.pending-switch.on{background:#0b76e8}
+.pending-switch.on{background:var(--primary-btn)}
 .pending-switch.on::after{transform:translateX(18px)}
 .time-wheels{display:grid;grid-template-columns:1fr 1.2fr auto 1.2fr;align-items:center;gap:6px;margin-top:6px;transition:opacity .18s}
 .time-wheels.dimmed{opacity:.35;pointer-events:none}
-.wheel-dash{color:#9fb4c4;font-weight:700}
-.time-hint{min-height:18px;margin:8px 2px 0;color:#667d93;font-size:12px;text-align:center}
+.wheel-dash{color:var(--faint);font-weight:700}
+.time-hint{min-height:18px;margin:8px 2px 0;color:var(--muted);font-size:12px;text-align:center}
 @media(prefers-reduced-motion:reduce){.pending-switch,.time-wheels{transition:none}}
-@media(prefers-color-scheme:dark){
-  .pending-toggle{color:#8ba0b2}
-  .pending-switch{background:#3b5870}
-  .pending-switch.on{background:#168cf4}
-  .wheel-dash{color:#6d8496}
-  .time-hint{color:#8ba0b2}
-}
 </style>
