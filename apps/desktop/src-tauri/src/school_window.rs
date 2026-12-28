@@ -46,6 +46,8 @@ const CREDIT_SCRIPT: &str = include_str!("../../../../packages/school-web/credit
 const PLAN_OBSERVER: &str = include_str!("../../../../packages/school-web/credit-plan-observer.js");
 const TRANSPORT: &str = include_str!("school_window/transport.js");
 const NETWORK_ERROR: &str = "访问教务超时，请检查校园网或学校 VPN 后重试";
+const DOWNLOAD_FAILED: &str = "教务下载未完成";
+const DOWNLOAD_SIZE_ERROR: &str = "教务下载为空或超过 20 MB 限制";
 const EXPORT_COLUMNS: [&str; 9] = [
     "kcmc@课程名称",
     "xnmmc@学年",
@@ -180,7 +182,7 @@ enum NativeEvent {
     #[cfg(target_os = "macos")]
     MacPage(String, u64),
     Message(String, String),
-    NativeDownload(bool),
+    NativeDownload(Result<(), &'static str>),
     #[cfg(target_os = "macos")]
     NetworkFailure,
     #[cfg(target_os = "macos")]
@@ -387,7 +389,7 @@ fn dispatch(id: Uuid, event: NativeEvent) {
             #[cfg(target_os = "macos")]
             NativeEvent::MacPage(_, _) => Ok(None),
             NativeEvent::Message(uri, raw) => session.receive(&uri, &raw),
-            NativeEvent::NativeDownload(ok) => session.finish_native_download(ok),
+            NativeEvent::NativeDownload(result) => session.finish_native_download(result),
             #[cfg(target_os = "macos")]
             NativeEvent::NetworkFailure => Err("无法加载教务页面，请检查校园网或学校 VPN".into()),
             #[cfg(target_os = "macos")]
@@ -446,6 +448,18 @@ fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
             session.emit(event);
         }
         let window = session.window.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let Session {
+                view,
+                navigation,
+                temp,
+                ..
+            } = session;
+            navigation.cancel_download(temp);
+            drop(view);
+        }
+        #[cfg(target_os = "windows")]
         drop(session);
         let _ = window.destroy();
     }
@@ -772,32 +786,27 @@ impl Session {
         }
     }
 
-    fn begin_download(&mut self, raw: &str, destination: &mut PathBuf) -> bool {
-        let Some(kind) = self.download_kind(raw) else {
-            return false;
-        };
+    fn begin_download(&mut self, raw: &str) -> Option<PathBuf> {
+        let kind = self.download_kind(raw)?;
         if self.gate.transferring() || self.native_download.is_some() {
-            return false;
+            return None;
         }
         let path = self
             .temp
             .path()
             .join(format!("{}-{}", self.gate.token, Uuid::new_v4()));
         self.native_download = Some((self.gate.token, path.clone(), kind));
-        *destination = path;
-        true
+        Some(path)
     }
 
-    fn finish_native_download(&mut self, ok: bool) -> Outcome {
+    fn finish_native_download(&mut self, result: Result<(), &'static str>) -> Outcome {
         let Some((token, path, kind)) = self.native_download.take() else {
             return Ok(None);
         };
         if token != self.gate.token {
             return Ok(None);
         }
-        if !ok {
-            return Err("教务下载未完成".into());
-        }
+        result?;
         // 原生下载的数据来自 WebView 校验过的 HTTPS 响应，只允许读取本任务私有路径。
         // SHA-256 由跨 WebView 消息传输通道提供并校验。
         let bytes = read_download(&path)?;
@@ -889,10 +898,18 @@ impl Session {
     }
 }
 
+fn valid_download_length(length: i64) -> bool {
+    // 两个原生 WebView 都用 -1 表示响应没有声明长度。
+    length == -1 || (1..=MAX_WORKBOOK_BYTES as i64).contains(&length)
+}
+
 fn read_download(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "教务下载文件不可用")?;
-    if !metadata.is_file() || metadata.len() > MAX_WORKBOOK_BYTES as u64 {
-        return Err("教务下载超过 20 MB 或格式无效".into());
+    if !metadata.is_file() {
+        return Err("教务下载文件格式无效".into());
+    }
+    if metadata.len() == 0 || metadata.len() > MAX_WORKBOOK_BYTES as u64 {
+        return Err(DOWNLOAD_SIZE_ERROR.into());
     }
     let mut bytes = Vec::new();
     File::open(path)
@@ -900,8 +917,36 @@ fn read_download(path: &Path) -> Result<Vec<u8>, String> {
         .take(MAX_WORKBOOK_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "无法读取教务下载文件")?;
-    if bytes.len() > MAX_WORKBOOK_BYTES {
-        return Err("教务下载超过 20 MB 限制".into());
+    if bytes.is_empty() || bytes.len() > MAX_WORKBOOK_BYTES {
+        return Err(DOWNLOAD_SIZE_ERROR.into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_unknown_length_but_rejects_empty_and_oversized_responses() {
+        for length in [-1, 1, MAX_WORKBOOK_BYTES as i64] {
+            assert!(valid_download_length(length));
+        }
+        for length in [-2, 0, MAX_WORKBOOK_BYTES as i64 + 1] {
+            assert!(!valid_download_length(length));
+        }
+    }
+
+    #[test]
+    fn validates_actual_bytes_when_response_length_was_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-download");
+        fs::write(&path, b"synthetic workbook").unwrap();
+        assert_eq!(read_download(&path).unwrap(), b"synthetic workbook");
+
+        let file = File::create(&path).unwrap();
+        assert_eq!(read_download(&path).unwrap_err(), DOWNLOAD_SIZE_ERROR);
+        file.set_len(MAX_WORKBOOK_BYTES as u64 + 1).unwrap();
+        assert_eq!(read_download(&path).unwrap_err(), DOWNLOAD_SIZE_ERROR);
+    }
 }
