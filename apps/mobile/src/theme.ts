@@ -58,7 +58,7 @@ function applyResolvedTheme(next: ResolvedTheme): void {
       meta.setAttribute('content', next === 'dark' ? DARK_THEME_COLOR : LIGHT_THEME_COLOR)
     }
   }
-  void systemUi.setSystemBarAppearance(next === 'dark')
+  void systemUi.setSystemBarAppearance(next === 'dark', themeMode.value === 'system')
 }
 
 function bindSystemListener(): void {

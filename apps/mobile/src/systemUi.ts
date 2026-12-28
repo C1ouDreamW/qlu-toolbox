@@ -7,7 +7,7 @@ export interface SystemBarInsets {
 
 interface NativeSystemUiPlugin {
   getSystemBarInsets(): Promise<SystemBarInsets>
-  setSystemBarAppearance(options: { dark: boolean }): Promise<void>
+  setSystemBarAppearance(options: { dark: boolean; followSystem?: boolean }): Promise<void>
 }
 
 const nativePlugin = registerPlugin<NativeSystemUiPlugin>('SystemUi')
@@ -33,10 +33,10 @@ export const systemUi = {
     }
   },
 
-  async setSystemBarAppearance(dark: boolean): Promise<void> {
+  async setSystemBarAppearance(dark: boolean, followSystem = false): Promise<void> {
     if (!isNativeAndroid()) return
     try {
-      await nativePlugin.setSystemBarAppearance({ dark })
+      await nativePlugin.setSystemBarAppearance({ dark, followSystem })
     } catch {
       // 浏览器预览或旧版原生壳下静默降级，不阻断主题切换。
     }

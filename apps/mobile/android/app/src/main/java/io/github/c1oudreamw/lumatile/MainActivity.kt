@@ -45,15 +45,13 @@ class MainActivity : BridgeActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (explicitDarkAppearance == null) {
-            applySystemBarAppearance(isNightUiMode(newConfig.uiMode), fromWeb = false)
+            applySystemBarAppearance(isNightUiMode(newConfig.uiMode), followSystem = true)
         }
         (bridge?.webView?.parent as? View)?.let(ViewCompat::requestApplyInsets)
     }
 
-    fun applySystemBarAppearance(dark: Boolean, fromWeb: Boolean = true) {
-        if (fromWeb) {
-            explicitDarkAppearance = dark
-        }
+    fun applySystemBarAppearance(dark: Boolean, followSystem: Boolean = false) {
+        explicitDarkAppearance = if (followSystem) null else dark
         val appearance = resolveSystemBarAppearance(dark)
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.isAppearanceLightStatusBars = appearance.lightStatusBars
@@ -144,7 +142,7 @@ class MainActivity : BridgeActivity() {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
-        applySystemBarAppearance(isNightUiMode(resources.configuration.uiMode), fromWeb = false)
+        applySystemBarAppearance(isNightUiMode(resources.configuration.uiMode), followSystem = true)
     }
 
     private fun injectSafeAreaInsets(webView: WebView, topCssPx: Int, bottomCssPx: Int) {
