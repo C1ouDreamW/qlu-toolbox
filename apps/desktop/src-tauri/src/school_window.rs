@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod macos;
 mod transfer;
+#[cfg(target_os = "macos")]
+mod webkit_eval;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -141,7 +143,7 @@ impl Phase {
 struct Session {
     view: WebView,
     #[cfg(target_os = "macos")]
-    _navigation: objc2::rc::Retained<macos::NavigationHandler>,
+    navigation: objc2::rc::Retained<macos::NavigationHandler>,
     window: Window,
     request: Request,
     phase: Phase,
@@ -173,11 +175,16 @@ struct CreditCourse {
 }
 
 enum NativeEvent {
+    #[cfg(target_os = "windows")]
     Page(String),
+    #[cfg(target_os = "macos")]
+    MacPage(String, u64),
     Message(String, String),
     NativeDownload(bool),
     #[cfg(target_os = "macos")]
     NetworkFailure,
+    #[cfg(target_os = "macos")]
+    ScriptFailure(Uuid, u64),
     Closed,
     Timeout(Uuid),
 }
@@ -305,7 +312,7 @@ pub fn start(
     let session = Session {
         view,
         #[cfg(target_os = "macos")]
-        _navigation: navigation,
+        navigation,
         window,
         request,
         phase: Phase::Login,
@@ -369,11 +376,28 @@ fn dispatch(id: Uuid, event: NativeEvent) {
         let mut slot = slot.borrow_mut();
         let session = slot.as_mut().filter(|session| session.session_id == id)?;
         Some(match event {
+            #[cfg(target_os = "windows")]
             NativeEvent::Page(url) => session.page(&url),
+            #[cfg(target_os = "macos")]
+            NativeEvent::MacPage(url, generation)
+                if session.navigation.generation() == generation =>
+            {
+                session.page(&url)
+            }
+            #[cfg(target_os = "macos")]
+            NativeEvent::MacPage(_, _) => Ok(None),
             NativeEvent::Message(uri, raw) => session.receive(&uri, &raw),
             NativeEvent::NativeDownload(ok) => session.finish_native_download(ok),
             #[cfg(target_os = "macos")]
             NativeEvent::NetworkFailure => Err("无法加载教务页面，请检查校园网或学校 VPN".into()),
+            #[cfg(target_os = "macos")]
+            NativeEvent::ScriptFailure(token, generation)
+                if session.gate.token == token && session.navigation.generation() == generation =>
+            {
+                Err("无法执行教务采集脚本，请重新打开教务任务".into())
+            }
+            #[cfg(target_os = "macos")]
+            NativeEvent::ScriptFailure(_, _) => Ok(None),
             NativeEvent::Closed => Ok(Some((
                 TaskEnd::Interrupted,
                 json!({"message": "教务窗口已关闭"}),
@@ -611,9 +635,19 @@ impl Session {
         config: Value,
     ) -> Result<(), String> {
         let args = json!({"taskToken": self.gate.token, "page": page, "workflow": workflow, "config": config});
-        self.view
-            .evaluate_script(&format!("{TRANSPORT}({args}, () => {{\n{script}\n}});"))
-            .map_err(|_| "无法初始化教务采集脚本".into())
+        let script = format!("{TRANSPORT}({args}, () => {{\n{script}\n}});");
+        #[cfg(target_os = "macos")]
+        {
+            self.navigation
+                .evaluate(&self.view, self.gate.token, &script);
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.view
+                .evaluate_script(&script)
+                .map_err(|_| "无法初始化教务采集脚本".into())
+        }
     }
 
     fn receive(&mut self, uri: &str, raw: &str) -> Outcome {
