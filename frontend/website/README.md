@@ -44,6 +44,6 @@ node --check frontend/website/public/app.mjs
 
 ## 品牌与素材
 
-官网直接使用 `public/assets/` 中的静态副本。标志原图和使用合成数据的界面素材分别见[品牌素材](../../packages/branding/lumatile.png)和 [README 演示素材](../../docs/readme/)。
+官网直接使用 `public/assets/` 中的静态副本。标志由 [SVG 原稿](../../assets/logo.svg)生成，界面截图使用合成数据。参见[品牌素材](../../packages/branding/)和 [README 演示素材](../../docs/readme/)。
 
 网页文案遵循根 README 的支持平台、隐私和非商业使用边界；源码公开不等同于无限制的商业许可。

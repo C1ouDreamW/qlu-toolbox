@@ -12,8 +12,7 @@ export const timeline = {
   lineMiddle: [58, 64],
   lineBottom: [64, 70],
   bottomBar: [70, 75],
-  originalPng: [75, 79],
-  hold: [79, 90],
+  hold: [75, 90],
 } as const;
 
 export const progress = (frame: number, range: readonly [number, number]) =>

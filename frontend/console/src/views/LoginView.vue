@@ -31,7 +31,7 @@ async function signIn() {
   <div class="login">
     <main id="main" class="login-shell" tabindex="-1">
       <div class="login-brand">
-        <img class="brand-icon" src="/logo.png" width="64" height="64" alt="">
+        <img class="brand-icon" src="/logo.svg" width="64" height="64" alt="">
         <p class="login-brand-name">LumaTile</p>
         <p class="login-brand-product">运营控制台</p>
         <a href="https://lumatile.cn/">访问官网<ArrowUpRight :size="15" aria-hidden="true" /></a>
