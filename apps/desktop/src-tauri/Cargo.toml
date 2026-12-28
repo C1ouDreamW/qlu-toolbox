@@ -1,0 +1,53 @@
+[package]
+name = "lumatile-desktop"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+arboard = { version = "3", default-features = false }
+base64 = "0.23"
+calamine = { version = "0.41", features = ["dates"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+open = "5"
+os_info = { version = "3", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rfd = { version = "0.17", default-features = false }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-single-instance = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wry = "0.58"
+zip = { version = "9.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSDate", "NSError", "NSProcessInfo", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSUUID"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["WKDownload", "WKDownloadDelegate", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKScriptMessage", "WKScriptMessageHandler", "WKSecurityOrigin", "WKUserContentController", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "block2", "objc2-app-kit"] }
+
+[dev-dependencies]
+cfb = "0.14"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = "0.62"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"

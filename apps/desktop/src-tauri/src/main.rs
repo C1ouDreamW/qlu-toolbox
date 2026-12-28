@@ -1,0 +1,145 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod identity;
+mod network;
+mod school_window;
+mod storage;
+mod workbook;
+
+use identity::{AppPaths, BuildInfo, Channel};
+use tauri::{webview::NewWindowResponse, Manager, Url, WebviewWindowBuilder};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("LumaTile 启动失败：{error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let info = BuildInfo::load()?;
+    let _policy = identity::bridge_version(identity::MIGRATION_POLICY)?;
+    let context = tauri::generate_context!();
+    if info.application_id != context.config().identifier
+        || Some(&info.product_name) != context.config().product_name.as_ref()
+        || info.bundle_version() != context.package_info().version.to_string()
+        || (tauri::is_dev() && info.channel != Channel::Debug)
+    {
+        return Err("原生应用包与桌面构建元数据不一致".into());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--build-info") {
+        println!("{}", identity::PREPARED_BUILD);
+        return Ok(());
+    }
+
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            commands::desktop_invoke,
+            commands::clear_school_login,
+            commands::desktop_network
+        ])
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.unminimize();
+                let _ = main.set_focus();
+            }
+        }))
+        .setup(move |app| {
+            #[cfg(debug_assertions)]
+            if let Some((mode, args)) = parse_school_rehearsal() {
+                start_school_rehearsal(app, &mode, &args)?;
+                return Ok(());
+            }
+            let ui_rehearsal =
+                cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--ui-rehearsal");
+            #[cfg(debug_assertions)]
+            let paths = if ui_rehearsal {
+                let temp = tempfile::Builder::new().prefix("lumatile-ui-").tempdir()?;
+                let paths = AppPaths::from_roots(temp.path().into(), temp.path().into(), "test");
+                app.manage(temp);
+                paths
+            } else {
+                AppPaths::discover(&info)?
+            };
+            #[cfg(not(debug_assertions))]
+            let paths = AppPaths::discover(&info)?;
+            let state = commands::Desktop::new(paths, info, ui_rehearsal)?;
+            let webview_data = state.paths.data_dir.join("webview");
+            let title = state.info.product_name.clone();
+            app.manage(state);
+            let config = &app.config().app.windows[0];
+            let dev_url = app.config().build.dev_url.clone();
+            let window = WebviewWindowBuilder::from_config(app, config)?
+                .title(&title)
+                .data_directory(webview_data)
+                .incognito(ui_rehearsal)
+                .on_navigation(move |url| main_navigation_allowed(url, dev_url.as_ref()))
+                .on_new_window(|_, _| NewWindowResponse::Deny);
+            #[cfg(target_os = "macos")]
+            let window = window
+                .incognito(ui_rehearsal || !school_window::mac_named_web_stores())
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(14.0, 12.0));
+            #[cfg(target_os = "windows")]
+            let window = window.decorations(false);
+            window.build()?;
+            Ok(())
+        })
+        .run(context)?;
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn parse_school_rehearsal() -> Option<(String, Vec<String>)> {
+    let mut args = std::env::args()
+        .skip(1)
+        .skip_while(|arg| arg != "--school-rehearsal");
+    args.next()?;
+    Some((args.next().unwrap_or_default(), args.collect()))
+}
+
+#[cfg(debug_assertions)]
+fn start_school_rehearsal(
+    app: &tauri::App,
+    mode: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::Builder::new()
+        .prefix("lumatile-rehearsal-")
+        .tempdir()?;
+    let paths = AppPaths::from_roots(temp.path().into(), temp.path().into(), "test");
+    let request = match (mode, args) {
+        ("schedule", []) => school_window::Request::Schedule,
+        ("credit", []) => school_window::Request::Credit,
+        ("grade", [academic_year, semester]) => {
+            school_window::Request::Grade(school_window::GradeOptions {
+                academic_year: academic_year.clone(),
+                semester: semester.clone(),
+                output_dir: temp.path().into(),
+            })
+        }
+        _ => {
+            return Err(
+                "用法：--school-rehearsal schedule | credit | grade <学年> <3 或 12>".into(),
+            )
+        }
+    };
+    let task_store = storage::TaskStore::open(&paths)?;
+    school_window::start(app.handle(), &paths, task_store, request, false)?;
+    app.manage(temp);
+    Ok(())
+}
+
+fn main_navigation_allowed(url: &Url, dev_url: Option<&Url>) -> bool {
+    if tauri::is_dev() {
+        return dev_url.is_some_and(|dev| url.origin() == dev.origin());
+    }
+    #[cfg(target_os = "windows")]
+    return url.scheme() == "http"
+        && url.host_str() == Some("tauri.localhost")
+        && url.port().is_none();
+    #[cfg(not(target_os = "windows"))]
+    return url.scheme() == "tauri" && url.host_str() == Some("localhost") && url.port().is_none();
+}

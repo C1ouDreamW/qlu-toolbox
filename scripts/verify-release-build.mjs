@@ -12,15 +12,35 @@ import { validateMigrationPolicy } from '../packages/release-contract/update-con
 import { assertAndroidApkIdentity } from './android-apk-verification.mjs'
 import { validateBuildInformation } from '../packages/release-contract/channel-contract.mjs'
 
-const { values, positionals } = parseArgs({ options: { rehearsal: { type: 'boolean' } }, allowPositionals: true })
+const { values, positionals } = parseArgs({ options: { rehearsal: { type: 'boolean' }, tauri: { type: 'boolean' } }, allowPositionals: true })
 const [platform, ...args] = positionals
 const untagged = values.rehearsal
 const [tag, input, output] = untagged ? [null, ...args] : args
 if (!platform || !input || !output || (!untagged && !tag)) throw new Error('Usage: node scripts/verify-release-build.mjs [--rehearsal] <platform> [tag] <app-or-apk> <output.json>')
+if (values.tauri && (!untagged || platform !== 'macos')) throw new Error('--tauri currently verifies only macOS Debug rehearsals')
 const identity = values.rehearsal ? rehearsalIdentity(repositoryRoot, platform) : taggedRelease(repositoryRoot, platform, tag)
 const location = resolve(input)
 const checks = {}
-if (platform === 'android') {
+if (values.tauri) {
+  const plist = join(location, 'Contents', 'Info.plist')
+  const plistValue = key => execFileSync('plutil', ['-extract', key, 'raw', '-o', '-', plist], { encoding: 'utf8' }).trim()
+  const executable = identity.information.productName.replace(' ', '-')
+  if (plistValue('CFBundleExecutable') !== executable) throw new Error('Tauri macOS executable name mismatch')
+  const binary = join(location, 'Contents', 'MacOS', executable)
+  if (execFileSync('lipo', ['-archs', binary], { encoding: 'utf8' }).trim() !== 'arm64') throw new Error('Expected a native arm64 macOS executable')
+  execFileSync('codesign', ['--verify', '--deep', '--strict', location])
+  const information = validateBuildInformation(JSON.parse(execFileSync(binary, ['--build-info'], { encoding: 'utf8', timeout: 10_000 })))
+  for (const [key, expected] of Object.entries(identity.information)) {
+    if (information[key] !== expected) throw new Error(`Tauri embedded build identity mismatch: ${key}`)
+  }
+  if (plistValue('CFBundleShortVersionString') !== information.baseVersion ||
+      plistValue('CFBundleVersion') !== information.nativeBuildVersion ||
+      plistValue('CFBundleIdentifier') !== information.applicationId) throw new Error('Tauri macOS bundle identity mismatch')
+  Object.assign(checks, {
+    runtime: 'tauri', signing: 'ad-hoc', channel: information.channel,
+    applicationId: information.applicationId, nativeBuildVersion: information.nativeBuildVersion,
+  })
+} else if (platform === 'android') {
   const tools = join(process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '', 'build-tools', '36.0.0')
   const badging = execFileSync(join(tools, 'aapt'), ['dump', 'badging', location], { encoding: 'utf8' })
   const signature = execFileSync(join(tools, 'apksigner'), ['verify', '--verbose', '--print-certs', location], { encoding: 'utf8' })

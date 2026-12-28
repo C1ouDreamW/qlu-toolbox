@@ -1,6 +1,7 @@
 import { computed, reactive, watch } from 'vue'
+import { normalizeCreditRules, parseCreditPlan, summarizeCredits } from '@lumatile/academic-core'
 import type {
-  BootstrapData, BrowserComponentEvent, BrowserComponentStatus,
+  BootstrapData,
   CreditEvent, CreditReport, GradeEvent, PageName, ScheduleImportEvent, ScheduleImportSource,
   Settings, StoredSchedule, TaskRecord,
 } from './types'
@@ -20,13 +21,6 @@ const state = reactive({
     resultPath: '',
     failed: false,
   },
-  browser: {
-    required: false,
-    installing: false,
-    progress: 0,
-    message: '',
-    error: '',
-  },
   scheduleImport: {
     running: false,
     taskId: '',
@@ -41,6 +35,7 @@ const state = reactive({
     stage: 'environment',
     status: '准备就绪',
     logs: [] as string[],
+    warnings: [] as string[],
     report: null as CreditReport | null,
     failed: false,
   },
@@ -58,6 +53,7 @@ function applyTheme(theme: Settings['theme']) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
   try {
     localStorage.setItem('lumatile:theme', dark ? 'dark' : 'light')
+    window.lumatile.saveUiState?.()
   } catch (error) {}
   window.lumatile.syncTheme?.(theme)
 }
@@ -83,40 +79,14 @@ async function initialize() {
   try {
     state.boot = await window.lumatile.invoke<BootstrapData>('bootstrap')
     applyTheme(state.boot.settings.theme)
-    window.lumatile.onEvent((name, payload) => {
-      if (name === 'browserComponent') {
-        const event = (payload as { event: BrowserComponentEvent }).event
-        if (event.type === 'progress') {
-          state.browser.installing = true
-          state.browser.progress = event.progress ?? state.browser.progress
-          state.browser.message = event.message || '正在下载浏览器组件…'
-          state.browser.error = ''
-        } else if (event.type === 'success') {
-          state.browser.installing = false
-          state.browser.progress = 100
-          state.browser.message = event.message || '浏览器组件安装完成'
-          state.browser.error = ''
-          state.browser.required = false
-          if (event.status && state.boot) state.boot.browserComponent = event.status
-          notify('浏览器组件安装完成', 'success')
-        } else if (event.type === 'error' || event.type === 'cancelled') {
-          state.browser.installing = false
-          state.browser.error = event.message || '浏览器组件下载未完成'
-          if (event.status && state.boot) state.boot.browserComponent = event.status
-        }
-        return
-      }
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (state.boot?.settings.theme === 'system') applyTheme('system')
+    })
+    await window.lumatile.onEvent((name, payload) => {
       if (name === 'scheduleImport') {
         const event = (payload as { event: ScheduleImportEvent }).event
         if (event.type === 'status' || event.type === 'log') {
           state.scheduleImport.stage = event.stage || state.scheduleImport.stage
-          state.scheduleImport.status = event.message || state.scheduleImport.status
-        } else if (event.type === 'browser_required') {
-          state.browser.required = true
-          state.browser.installing = false
-          state.browser.progress = 0
-          state.browser.message = '下载完成后将自动继续当前任务。'
-          state.browser.error = ''
           state.scheduleImport.status = event.message || state.scheduleImport.status
         } else if (event.type === 'success') {
           state.scheduleImport.running = false
@@ -128,9 +98,10 @@ async function initialize() {
           }
           notify('已获取教务课表，请确认导入预览', 'success')
           void refreshTasks()
-        } else if (event.type === 'cancelled') {
+        } else if (event.type === 'cancelled' || event.type === 'interrupted') {
           state.scheduleImport.running = false
-          notify('课表导入已取消', 'info')
+          state.scheduleImport.stage = event.type
+          notify(event.message || '课表导入已取消', 'info')
           void refreshTasks()
         } else if (event.type === 'error') {
           state.scheduleImport.running = false
@@ -148,42 +119,24 @@ async function initialize() {
           state.credit.status = event.message || '正在处理…'
         } else if (event.type === 'log') {
           state.credit.logs.push(event.message || '')
-        } else if (event.type === 'browser_required') {
-          state.credit.stage = 'browser'
-          state.credit.status = event.message || '需要下载备用浏览器组件'
-          state.browser.required = true
-          state.browser.installing = false
-          state.browser.progress = 0
-          state.browser.message = '下载完成后将自动继续当前任务。'
-          state.browser.error = ''
+        } else if (event.type === 'captured') {
+          void finishCreditReport(message.taskId, event)
         } else if (event.type === 'success') {
           state.credit.running = false
-          if (event.report) {
-            const report = { ...event.report }
-            if (!report.recommendations) report.recommendations = []
-            if (!report.extra_elective) report.extra_elective = []
-            if (!report.unmatched) report.unmatched = []
-            state.credit.report = report
-          } else {
-            state.credit.report = null
-          }
           state.credit.status = '统计完成'
           state.credit.stage = 'success'
-          state.browser.required = false
           notify('学分修读情况统计完成', 'success')
           void refreshTasks()
-        } else if (event.type === 'cancelled') {
+        } else if (event.type === 'cancelled' || event.type === 'interrupted') {
           state.credit.running = false
           state.credit.status = event.message || '操作已取消'
-          state.credit.stage = 'cancelled'
-          state.browser.required = false
+          state.credit.stage = event.type
           void refreshTasks()
         } else if (event.type === 'error') {
           state.credit.running = false
           state.credit.failed = true
           state.credit.status = event.message || '统计失败'
           state.credit.stage = 'error'
-          state.browser.required = false
           notify(state.credit.status, 'error')
           void refreshTasks()
         }
@@ -197,34 +150,23 @@ async function initialize() {
         state.grade.status = event.message || '正在处理…'
       } else if (event.type === 'log') {
         state.grade.logs.push(event.message || '')
-      } else if (event.type === 'browser_required') {
-        state.grade.stage = 'browser'
-        state.grade.status = event.message || '需要下载备用浏览器组件'
-        state.browser.required = true
-        state.browser.installing = false
-        state.browser.progress = 0
-        state.browser.message = '下载完成后将自动继续当前任务。'
-        state.browser.error = ''
       } else if (event.type === 'success') {
         state.grade.running = false
         state.grade.resultPath = event.path || ''
         state.grade.status = '导出完成'
         state.grade.stage = 'success'
-        state.browser.required = false
         notify('成绩文件已成功导出', 'success')
         void refreshTasks()
-      } else if (event.type === 'cancelled') {
+      } else if (event.type === 'cancelled' || event.type === 'interrupted') {
         state.grade.running = false
         state.grade.status = event.message || '操作已取消'
-        state.grade.stage = 'cancelled'
-        state.browser.required = false
+        state.grade.stage = event.type
         void refreshTasks()
       } else if (event.type === 'error') {
         state.grade.running = false
         state.grade.failed = true
         state.grade.status = event.message || '导出失败'
         state.grade.stage = 'error'
-        state.browser.required = false
         notify(state.grade.status, 'error')
         void refreshTasks()
       }
@@ -236,43 +178,50 @@ async function initialize() {
   }
 }
 
-async function installBrowserComponent() {
-  state.browser.installing = true
-  state.browser.progress = 0
-  state.browser.message = '正在准备下载…'
-  state.browser.error = ''
+async function finishCreditReport(taskId: string, event: CreditEvent) {
+  state.credit.stage = 'analyze'
   try {
-    const status = await window.lumatile.invoke<BrowserComponentStatus>('startBrowserInstall')
-    state.browser.installing = status.installing
-    if (status.installed) {
-      if (state.boot) state.boot.browserComponent = status
-      state.browser.required = false
+    const capture = event.capture
+    if (!capture?.items.length) throw Error('没有读取到完整的学分数据')
+    const rules = normalizeCreditRules(await window.lumatile.invoke('getCreditRules'))
+    const plan = parseCreditPlan(capture.html)
+    if (plan) {
+      plan.course_map = Object.fromEntries(Object.entries(plan.node_ids).map(([key, id]) => {
+        const courses = capture.course_map[id] || []
+        if (!Array.isArray(courses) || courses.some(course => typeof course?.code !== 'string' || typeof course?.name !== 'string')) {
+          throw Error('官方课程映射格式无效')
+        }
+        return [key, courses]
+      }))
+    }
+    const report = summarizeCredits(capture.items, rules, plan)
+    if (await window.lumatile.invoke<boolean>('finishCreditAnalysis', { taskId, success: true })) {
+      state.credit.warnings = capture.warnings
+      state.credit.report = { ...report, snapshotDir: event.path }
     }
   } catch (error) {
-    state.browser.installing = false
-    state.browser.error = error instanceof Error ? error.message : String(error)
+    try { await window.lumatile.invoke('finishCreditAnalysis', { taskId, success: false }) } catch { /* 已关闭任务时直接显示本地错误。 */ }
+    state.credit.failed = true
+    state.credit.stage = 'error'
+    state.credit.status = error instanceof Error ? error.message : String(error)
+    notify(state.credit.status, 'error')
+    state.credit.running = false
   }
 }
 
-async function cancelBrowserComponentInstall() {
-  await window.lumatile.invoke('cancelBrowserInstall')
-  state.browser.message = '正在取消下载…'
-}
-
-async function declineBrowserComponent() {
-  if (state.browser.installing) await cancelBrowserComponentInstall()
-  await window.lumatile.invoke('gradeCommand', { command: 'cancel' })
-  state.browser.required = false
-}
-
 async function startScheduleImport() {
-  const response = await window.lumatile.invoke<{ taskId: string }>('startScheduleImport')
   state.scheduleImport.running = true
-  state.scheduleImport.taskId = response.taskId
-  state.scheduleImport.stage = 'browser'
-  state.scheduleImport.status = '正在启动浏览器…'
+  state.scheduleImport.stage = 'login'
+  state.scheduleImport.status = '正在打开教务窗口…'
   state.scheduleImport.failed = false
   state.scheduleImport.result = null
+  try {
+    const response = await window.lumatile.invoke<{ taskId: string }>('startScheduleImport')
+    state.scheduleImport.taskId = response.taskId
+  } catch (error) {
+    state.scheduleImport.running = false
+    throw error
+  }
 }
 
 function cancelScheduleImport() {
@@ -292,9 +241,6 @@ export const appStore = {
   refreshTasks,
   refreshSchedules,
   saveSettings,
-  installBrowserComponent,
-  cancelBrowserComponentInstall,
-  declineBrowserComponent,
   startScheduleImport,
   cancelScheduleImport,
   navigate(page: PageName) { state.page = page },

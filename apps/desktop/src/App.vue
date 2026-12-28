@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import {
-  CheckCircle2, AlertCircle, Info, Download, HardDrive, ShieldCheck, XCircle,
-} from 'lucide-vue-next'
+import { CheckCircle2, AlertCircle, Info } from 'lucide-vue-next'
 import TitleBar from '@/components/TitleBar.vue'
 import Sidebar from '@/components/Sidebar.vue'
 import BaseModal from '@/components/BaseModal.vue'
@@ -30,11 +28,10 @@ const checkingUpdate = ref(false)
 const feedbackOpen = ref(false)
 const boot = appStore.boot
 const pageComponent = computed(() => ({ schedule: SchedulePage, home: HomePage, tools: ToolsPage, tasks: TasksPage, settings: SettingsPage, about: AboutPage, grade: GradeExportPage, gpa: GPACalculatorPage, credit: CreditReportPage }[appStore.state.page]))
-const browser = appStore.state.browser
 
 function navigate(page: PageName) {
   appStore.navigate(page)
-  try { localStorage.setItem('lastPage', page) } catch { /* localStorage 不可用时忽略 */ }
+  try { localStorage.setItem('lastPage', page); api.saveUiState?.() } catch { /* localStorage 不可用时忽略 */ }
 }
 
 function applyStartPage() {
@@ -77,7 +74,7 @@ async function showAnnouncement() {
 
 function dismissAnnouncement() {
   if (announcement.value) {
-    try { localStorage.setItem('lastAnnouncementId', announcement.value.id) } catch { /* 忽略 */ }
+    try { localStorage.setItem('lastAnnouncementId', announcement.value.id); api.saveUiState?.() } catch { /* 忽略 */ }
   }
   announcement.value = null
 }
@@ -118,31 +115,5 @@ onMounted(async () => {
     <BaseModal v-if="update" title="发现新版本" dismissible @close="update = null"><span class="update-version">{{ update.version }}</span><p class="modal-lead">{{ update.name || '一格有光更新' }}</p><MarkdownNotes class="update-notes" :text="update.notes || '本次发布暂无详细说明。'" /><div class="modal-actions"><button class="secondary-button" @click="update = null">稍后再说</button><button class="primary-button" @click="api.openExternal(update!.url)">查看新版本</button></div></BaseModal>
     <BaseModal v-if="announcement" :title="announcement.level === 'warning' ? '重要通知' : '公告'" dismissible @close="dismissAnnouncement"><span class="update-version">{{ announcement.title }}</span><p class="modal-lead announcement-body">{{ announcement.body }}</p><div class="modal-actions"><button v-if="announcement.url" class="secondary-button" @click="api.openExternal(announcement.url!)">查看详情</button><button class="primary-button" @click="dismissAnnouncement">知道了</button></div></BaseModal>
     <FeedbackModal v-if="boot && feedbackOpen" :version="boot.version" @close="feedbackOpen = false" />
-    <BaseModal v-if="browser.required" :title="browser.error ? '浏览器组件下载未完成' : browser.installing ? '正在准备备用浏览器' : '需要备用浏览器组件'">
-      <div class="browser-download-mark" :data-state="browser.error ? 'error' : browser.installing ? 'loading' : 'ready'">
-        <XCircle v-if="browser.error" :size="28" />
-        <Download v-else :size="28" />
-      </div>
-      <p class="modal-lead browser-download-lead">
-        {{ browser.error || (browser.installing ? browser.message : '没有可用的 Edge 或 Chrome。下载一次后，今后可直接使用备用 Chromium。') }}
-      </p>
-      <div class="browser-download-facts">
-        <div><Download :size="17" /><span><strong>约 {{ boot?.browserComponent.downloadSizeMiB || 180 }} MiB</strong><small>本次下载</small></span></div>
-        <div><HardDrive :size="17" /><span><strong>约 {{ boot?.browserComponent.installedSizeMiB || 350 }} MiB</strong><small>安装后占用</small></span></div>
-        <div><ShieldCheck :size="17" /><span><strong>仅保存在本机</strong><small>可随时在设置中删除</small></span></div>
-      </div>
-      <div v-if="browser.installing" class="browser-download-progress">
-        <div><span>下载与安装进度</span><strong>{{ browser.progress }}%</strong></div>
-        <div class="progress-track"><i :style="{ width: `${browser.progress}%` }" /></div>
-        <p>请保持网络连接，完成后当前导出任务会自动继续。</p>
-      </div>
-      <div class="modal-actions browser-download-actions">
-        <button v-if="browser.installing" class="secondary-button" @click="appStore.cancelBrowserComponentInstall">取消下载</button>
-        <template v-else>
-          <button class="secondary-button" @click="appStore.declineBrowserComponent">暂不下载</button>
-          <button class="primary-button" @click="appStore.installBrowserComponent"><Download :size="16" /> {{ browser.error ? '重新下载' : '下载并继续' }}</button>
-        </template>
-      </div>
-    </BaseModal>
   </div>
 </template>

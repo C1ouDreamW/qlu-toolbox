@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "仅授予本地主窗口所需权限",
+  "windows": ["main"],
+  "permissions": ["allow-desktop-invoke", "allow-clear-school-login", "allow-desktop-network", "core:event:allow-listen", "core:event:allow-unlisten"]
+}

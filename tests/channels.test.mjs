@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { assertChannelVersion, buildInformation, channelIdentity, compareChannelVersions, validateBuildInformation } from '../packages/release-contract/channel-contract.mjs'
 import { parseReleaseTag, readReleaseConfig, releaseVersion, resolveRelease, validateReleaseConfig } from '../scripts/release-config.mjs'
+import { prepareRelease } from '../scripts/prepare-release.mjs'
 
 function versions() {
   return { schemaVersion: 2,
@@ -105,4 +109,29 @@ test('generated build information binds channel, native versions, source and imm
   const windows = buildInformation(resolveRelease(versions(), { platform: 'windows', channel: 'debug' }))
   assert.equal(windows.nativeBuildVersion, '2.1.0.2')
   assert.equal(windows.updatesEnabled, false)
+})
+
+test('Tauri preparation preserves channel identity and native versions without rewriting JS version carriers', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lumatile-tauri-channels-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, 'config'))
+  await writeFile(join(root, 'config/release-versions.json'), JSON.stringify(versions()))
+  const paths = ['build-info.json', 'tauri.generated.conf.json', 'Info.generated.plist'].map(name => `apps/desktop/src-tauri/${name}`)
+  for (const platform of ['windows', 'macos']) {
+    for (const channel of ['debug', 'alpha', 'stable']) {
+      const options = { root, platform, channel, tauri: true }
+      const release = await prepareRelease(options)
+      assert.deepEqual(release.files.slice(0, 2), paths.slice(0, 2))
+      assert.ok(release.files.every(file => paths.includes(file)))
+      const [metadata, config] = await Promise.all(paths.slice(0, 2).map(async file => JSON.parse(await readFile(join(root, file), 'utf8'))))
+      validateBuildInformation(metadata)
+      assert.equal(config.identifier, metadata.applicationId)
+      assert.equal(config.productName, metadata.productName)
+      assert.equal(config.version, platform === 'windows' ? `${metadata.version}+${metadata.buildNumber}` : metadata.version)
+      assert.equal(config.bundle.macOS.bundleVersion, String(metadata.buildNumber))
+      assert.ok((await readFile(join(root, paths[2]), 'utf8')).includes(`<string>${metadata.baseVersion}</string>`))
+      assert.equal(config.bundle.icon[0].endsWith('lumatile-alpha.png'), channel === 'alpha')
+      assert.deepEqual((await prepareRelease({ ...options, verify: true })).files, [])
+    }
+  }
 })

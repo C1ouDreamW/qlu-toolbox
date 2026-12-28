@@ -61,6 +61,14 @@ npm run build:electron
 npm run dev
 ```
 
+Tauri 改造分支使用原生 Rust stable 工具链。`--ui-rehearsal` 使用临时应用数据和无痕主窗口，适合验证设置、课表和教务采集。
+
+```shell
+npm run doctor -- --tauri
+npm run dev:tauri -- --ui-rehearsal
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+```
+
 移动端 Web 开发使用 `npm run mobile:dev`；原生 Debug 构建步骤见 [`apps/mobile/README.md`](apps/mobile/README.md)。两个开发入口均默认 Debug，使用独立名称、包名和私有数据目录，关闭在线更新与匿名统计。不要用正式 key 给 Debug 签名。不同机器的 Android Debug key 不同，无法直接覆盖时只卸载 Debug 应用并保留所需 Debug 测试数据；不要卸载 Stable 解决开发安装冲突。
 
 针对修改范围验证：

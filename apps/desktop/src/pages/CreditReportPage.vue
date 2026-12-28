@@ -6,7 +6,8 @@ import {
   Save, GraduationCap, Compass,
 } from 'lucide-vue-next'
 import { appStore } from '@/store'
-import type { BootstrapData, CreditModuleStat, CreditRules, PageName } from '@/types'
+import { normalizeCreditRules, type CreditRules } from '@lumatile/academic-core'
+import type { BootstrapData, CreditModuleStat, PageName } from '@/types'
 
 defineProps<{ data: BootstrapData }>()
 const api = window.lumatile
@@ -20,7 +21,7 @@ const rules = ref<CreditRules | null>(null)
 
 const stages = [
   { id: 'environment', label: '检查环境' },
-  { id: 'browser', label: '启动浏览器' },
+  { id: 'browser', label: '打开教务窗口' },
   { id: 'login', label: '登录教务系统' },
   { id: 'plan', label: '读取培养方案' },
   { id: 'grades', label: '读取全部成绩' },
@@ -56,7 +57,7 @@ const display = (value: number) => Number(value.toFixed(2)).toString()
 
 onMounted(async () => {
   try {
-    rules.value = await api.invoke<CreditRules>('getCreditRules')
+    rules.value = normalizeCreditRules(await api.invoke('getCreditRules'))
   } catch {
     rules.value = null
   }
@@ -74,8 +75,8 @@ async function saveRules(notify = true) {
   if (!rules.value) return false
   try {
     // Vue 的 reactive 代理无法通过 IPC 结构化克隆，必须先转成纯对象。
-    const plain = JSON.parse(JSON.stringify(rules.value)) as unknown as Record<string, unknown>
-    rules.value = await api.invoke<CreditRules>('saveCreditRules', plain)
+    const plain = normalizeCreditRules(rules.value)
+    rules.value = normalizeCreditRules(await api.invoke('saveCreditRules', plain))
     if (notify) appStore.notify('学分要求已保存', 'success')
     return true
   } catch (error) {
@@ -87,7 +88,7 @@ async function saveRules(notify = true) {
 async function resetRules() {
   if (credit.running) return
   try {
-    rules.value = await api.invoke<CreditRules>('resetCreditRules')
+    rules.value = normalizeCreditRules(await api.invoke('resetCreditRules'))
     appStore.notify('已恢复默认学分要求', 'success')
   } catch (error) {
     appStore.notify(error instanceof Error ? error.message : String(error), 'error')
@@ -98,6 +99,7 @@ async function start() {
   credit.running = true
   credit.failed = false
   credit.logs = []
+  credit.warnings = []
   credit.report = null
   credit.stage = 'environment'
   credit.status = '正在启动任务…'
@@ -113,13 +115,15 @@ async function start() {
 }
 
 async function command(commandName: 'continue' | 'cancel') {
-  await api.invoke('creditCommand', { command: commandName })
+  try { await api.invoke('creditCommand', { command: commandName }) }
+  catch (error) { appStore.notify(error instanceof Error ? error.message : String(error), 'error') }
 }
 
 function reset() {
   credit.running = false
   credit.failed = false
   credit.logs = []
+  credit.warnings = []
   credit.report = null
   credit.stage = 'environment'
   credit.status = '准备就绪'
@@ -190,6 +194,9 @@ function moduleWidth(module: CreditModuleStat) {
         <button v-if="credit.running && credit.stage === 'login'" class="login-button" @click="command('continue')"><LogIn :size="18" /> 我已完成登录，继续</button>
 
         <template v-if="report">
+          <section v-if="credit.warnings.length" class="credit-gaps">
+            <p v-for="warning in credit.warnings" :key="warning">{{ warning }}</p>
+          </section>
           <section class="credit-overview">
             <div class="credit-ring" :data-state="report.total_gap <= 0 ? 'done' : 'pending'" :style="{ '--pct': progressPercent }">
               <strong>{{ progressPercent }}%</strong><span>已修 {{ display(report.total_earned) }} / {{ display(report.total_required) }}<br />学分</span>
