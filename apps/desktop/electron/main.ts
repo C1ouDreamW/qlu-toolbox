@@ -107,6 +107,7 @@ function windowBackgroundColor() {
 
 function createWindow() {
   const isMac = process.platform === 'darwin'
+  const brand = information.channel === 'alpha' ? 'lumatile-alpha' : 'lumatile'
   mainWindow = new BrowserWindow({
     title: information.productName,
     width: 1220,
@@ -122,7 +123,7 @@ function createWindow() {
     backgroundColor: windowBackgroundColor(),
     icon: path.join(
       app.getAppPath(),
-      process.platform === 'win32' ? 'apps/desktop/assets/lumatile.ico' : 'packages/branding/lumatile.png',
+      process.platform === 'win32' ? `apps/desktop/assets/${brand}.ico` : `packages/branding/${brand}.png`,
     ),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

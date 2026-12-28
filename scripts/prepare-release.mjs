@@ -40,6 +40,14 @@ export async function prepareRelease({ root = repositoryRoot, platform, tag, cha
       value.build.mac.executableName = information.productName
       value.build.mac.bundleVersion = information.nativeBuildVersion
       value.build.mac.extendInfo = { ...value.build.mac.extendInfo, CFBundleShortVersionString: information.baseVersion }
+      const iconSuffix = information.channel === 'alpha' ? '-alpha' : ''
+      value.build.win.icon = `apps/desktop/assets/lumatile${iconSuffix}.ico`
+      value.build.mac.icon = `apps/desktop/assets/lumatile${iconSuffix}.icns`
+      value.build.nsis.installerIcon = value.build.win.icon
+      value.build.nsis.uninstallerIcon = value.build.win.icon
+      value.build.nsis.installerHeader = `apps/desktop/installer-assets/installerHeader${iconSuffix}.bmp`
+      value.build.nsis.installerSidebar = `apps/desktop/installer-assets/installerSidebar${iconSuffix}.bmp`
+      value.build.nsis.uninstallerSidebar = value.build.nsis.installerSidebar
       // Stable retains old filenames for the one-time bridge; all other channels are explicit.
       const prefix = release.channel === 'stable' ? 'LumaTile' : information.productName.replace(' ', '-')
       value.build.win.artifactName = `${prefix}_v\${version}_\${arch}.\${ext}`

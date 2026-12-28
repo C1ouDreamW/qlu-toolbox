@@ -27,6 +27,8 @@ npm run release:prepare -- --platform windows --channel debug
 
 日常 `npm run dev`、桌面打包命令、`npm run mobile:build` 默认 Debug。生成的元数据分别位于 `apps/desktop/python/lumatile/build-info.json` 和 `apps/mobile/build-info.json`，均被 Git 忽略。提交前检查版本注入产生的 package、lock 和 Python 版本文件改动，保留实际的源码和依赖变更。
 
+Alpha 的应用内标志、系统图标和安装启动素材来自紫色 [Alpha SVG 原稿](../assets/logo-alpha.svg)。Stable 和 Debug 使用蓝色 [SVG 原稿](../assets/logo.svg)。更新原稿后，在仓库根目录运行 `uv run --locked --with pillow python scripts/generate-branding.py` 重新生成两套素材，需要先安装 Playwright Chromium。
+
 Debug 不检查在线更新；Alpha / Debug 不发送匿名统计。Alpha 和 Stable 各自读取本平台渠道清单及对应 GitHub prerelease / release，Android 覆盖安装时仍校验包名、版本号、证书和摘要。
 
 ## 发布配置

@@ -101,6 +101,9 @@ android {
     sourceSets {
         main.assets.srcDirs += generatedWebViewAssetsDir
         androidTest.assets.srcDirs += files("$projectDir/schemas")
+        if (buildChannel == 'alpha') {
+            release.res.srcDir 'src/alpha/res'
+        }
     }
     signingConfigs {
         debug {
