@@ -4,9 +4,12 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -109,10 +112,21 @@ class GradeExportActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val darkMode = isNightUiMode(resources.configuration.uiMode)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = false
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !darkMode
+            isAppearanceLightNavigationBars = !darkMode
+        }
         val id = intent.getStringExtra(EXTRA_TASK_ID)
         val year = intent.getStringExtra(EXTRA_ACADEMIC_YEAR)
         val term = intent.getStringExtra(EXTRA_SEMESTER)
@@ -158,27 +172,48 @@ class GradeExportActivity : AppCompatActivity() {
     }
 
     private fun buildUi() {
+        val darkMode = isNightUiMode(resources.configuration.uiMode)
+        val bgColor = if (darkMode) Color.rgb(15, 20, 32) else Color.rgb(243, 246, 251)
+        val toolbarBg = if (darkMode) Color.rgb(24, 31, 45) else Color.WHITE
+        val dividerColor = if (darkMode) Color.rgb(41, 51, 71) else Color.rgb(230, 235, 242)
+        val titleColor = if (darkMode) Color.rgb(237, 242, 251) else Color.rgb(23, 32, 51)
+        val actionTextColor = if (darkMode) Color.rgb(125, 165, 255) else Color.rgb(53, 106, 230)
+        val statusBg = if (darkMode) Color.rgb(20, 27, 40) else Color.rgb(248, 250, 252)
+        val statusTextColor = if (darkMode) Color.rgb(174, 185, 201) else Color.rgb(82, 97, 118)
+        val primaryColor = if (darkMode) Color.rgb(63, 114, 235) else Color.rgb(53, 106, 230)
+        val progressTint = if (darkMode) Color.rgb(125, 165, 255) else Color.rgb(53, 106, 230)
         val padding = dp(14)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(244, 248, 252)) }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bgColor) }
         val toolbarTopPadding = dp(8)
         val toolbarEndPadding = dp(8)
         val toolbarBottomPadding = dp(8)
         val toolbar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(padding, toolbarTopPadding, toolbarEndPadding, toolbarBottomPadding)
-            setBackgroundColor(Color.rgb(7, 88, 184))
+            setBackgroundColor(toolbarBg)
         }
-        toolbar.addView(TextView(this).apply { text = "学校教务系统 · 安全登录"; setTextColor(Color.WHITE); textSize = 16f; setTypeface(null, android.graphics.Typeface.BOLD) }, LinearLayout.LayoutParams(0, dp(48), 1f))
-        toolbar.addView(Button(this).apply { text = "关闭"; setTextColor(Color.WHITE); setBackgroundColor(Color.TRANSPARENT); setOnClickListener { closeScreen() } }, LinearLayout.LayoutParams(dp(72), dp(48)))
+        toolbar.addView(TextView(this).apply { text = "学校教务系统 · 安全登录"; setTextColor(titleColor); textSize = 16f; setTypeface(null, android.graphics.Typeface.BOLD) }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        toolbar.addView(Button(this).apply { text = "关闭"; setTextColor(actionTextColor); setBackgroundColor(Color.TRANSPARENT); setOnClickListener { closeScreen() } }, LinearLayout.LayoutParams(dp(72), dp(48)))
         root.addView(toolbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        statusView = TextView(this).apply { setPadding(padding, dp(10), padding, dp(10)); setTextColor(Color.rgb(73, 103, 127)); textSize = 13f }
+        root.addView(View(this).apply { setBackgroundColor(dividerColor) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1))))
+        statusView = TextView(this).apply { setPadding(padding, dp(10), padding, dp(10)); setBackgroundColor(statusBg); setTextColor(statusTextColor); textSize = 13f }
         root.addView(statusView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true }
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(progressTint)
+            progressTintList = ColorStateList.valueOf(progressTint)
+        }
         root.addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
         webView = WebView(this)
         root.addView(webView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         actionButton = Button(this).apply {
-            text = "我已完成登录，继续"; isAllCaps = false; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(11, 118, 232)); visibility = View.GONE
+            text = "我已完成登录，继续"; isAllCaps = false; setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(primaryColor)
+            }
+            visibility = View.GONE
             setOnClickListener { verifyLoginAndContinue(manual = true) }
         }
         root.addView(actionButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)).apply { setMargins(padding, dp(8), padding, dp(12)) })
