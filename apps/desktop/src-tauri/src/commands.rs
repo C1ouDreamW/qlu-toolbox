@@ -313,19 +313,56 @@ fn native_path(params: &Value) -> Result<PathBuf, String> {
 
 fn reveal(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut c = std::process::Command::new("/usr/bin/open");
-        c.arg("-R");
-        c
-    };
+    std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .spawn()?;
+
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = std::process::Command::new("explorer.exe");
-        c.arg("/select,");
-        c
-    };
-    command.arg(path).spawn()?;
+    {
+        use std::os::windows::process::CommandExt;
+
+        std::process::Command::new("explorer.exe")
+            .raw_arg(explorer_select_arg(path)?)
+            .spawn()?;
+    }
     Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn explorer_select_arg(path: &Path) -> io::Result<std::ffi::OsString> {
+    let path = path.as_os_str();
+    if path
+        .as_encoded_bytes()
+        .iter()
+        .any(|&byte| byte == b'"' || byte < b' ')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "文件路径包含无效字符",
+        ));
+    }
+    // Explorer expects its /select, switch and quoted path to be adjacent.
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    arg.push(path);
+    arg.push("\"");
+    Ok(arg)
+}
+
+#[cfg(test)]
+#[test]
+fn explorer_selection_preserves_a_path_with_spaces_and_rejects_quotes() {
+    let path = Path::new(r"C:\Users\My Name\Downloads\分项 成绩.xlsx");
+    assert_eq!(
+        explorer_select_arg(path).unwrap(),
+        r#"/select,"C:\Users\My Name\Downloads\分项 成绩.xlsx""#
+    );
+    for invalid in ["C:\\test\".xlsx", "C:\\test\0.xlsx"] {
+        assert_eq!(
+            explorer_select_arg(Path::new(invalid)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }
 
 pub fn external_url(input: &str) -> Result<Url, String> {
