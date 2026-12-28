@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Download, Eraser, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi } from 'lucide-vue-next'
 import { calculateGpa, defaultAcademicYear, semesterName } from '@lumatile/academic-core'
@@ -295,6 +295,10 @@ async function selectPage(next: Page) {
   if (next === 'tasks') await refreshTasks()
   if (['schedule', 'home', 'settings'].includes(next)) localStorage.setItem('lastPrimaryPage', next)
 }
+
+watch(page, () => {
+  window.scrollTo(0, 0)
+}, { flush: 'post' })
 
 function clearExitHint() {
   lastBackPressedAt = 0
