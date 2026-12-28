@@ -17,12 +17,13 @@ class AndroidScheduleCaptureTests(ScheduleCaptureEndToEndTests):
         self.assertIn('SOURCE_QLU_DOM', activity)
         self.assertIn('SOURCE_QLU_DOM', plugin)
         self.assertIn('buildWebViewAssets', gradle)
-        self.assertIn('packages/school-web/qlu-schedule-dom.js', gradle)
-        self.assertIn('packages/school-web/qlu-schedule-dom.js', build_script)
+        self.assertIn('packages/school-web', gradle)
+        self.assertIn('packages/school-web', build_script)
+        self.assertIn('qlu-schedule-dom.js', build_script)
 
     def test_android_script_captures_native_ajax_and_frames(self):
         from playwright.sync_api import sync_playwright
-        script = (MOBILE / 'webview-scripts/schedule-export-interceptor.js').read_text(encoding='utf-8')
+        script = (MOBILE.parent.parent / 'packages/school-web/schedule-export-interceptor.js').read_text(encoding='utf-8')
         PAGES['/xhr'] = '''<script>setTimeout(()=>{const x=new XMLHttpRequest();x.open('POST','/jwglxt/kbcx/xskbcx_cxDcExcelXskb.html');x.responseType='arraybuffer';x.send('xnm=2026');},600)</script>'''
         PAGES['/request-submit'] = '''<form method="post" action="/jwglxt/kbcx/xskbcx_cxDcExcelXskb.html"></form><script>setTimeout(()=>document.querySelector('form').requestSubmit(),600)</script>'''
         with sync_playwright() as pw:
