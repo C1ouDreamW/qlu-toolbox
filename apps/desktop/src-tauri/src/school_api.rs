@@ -591,6 +591,11 @@ fn edge_trim(value: &str) -> &str {
     value.trim_start_matches('\u{feff}').trim()
 }
 
+fn parse_json_bytes(bytes: &[u8]) -> serde_json::Result<Value> {
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    serde_json::from_slice(stripped)
+}
+
 fn value_as_trimmed_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => edge_trim(s).to_string(),
@@ -685,7 +690,7 @@ async fn fetch_schedule(
             .await
         {
             Ok(resp) => {
-                if let Ok(json_val) = serde_json::from_slice::<Value>(&resp.body) {
+                if let Ok(json_val) = parse_json_bytes(&resp.body) {
                     let probe_xnm = value_as_trimmed_string(json_val.get("xnm"));
                     let probe_xqm = value_as_trimmed_string(json_val.get("xqm"));
                     if xnm.is_none() && probe_xnm.len() == 4 && probe_xnm.bytes().all(|b| b.is_ascii_digit()) {
@@ -750,7 +755,7 @@ async fn fetch_schedule(
         step: 3,
         total_steps,
     });
-    let raw: Value = serde_json::from_slice(&resp.body)
+    let raw: Value = parse_json_bytes(&resp.body)
         .map_err(|_| RequestError::Protocol("课表接口返回非 JSON 数据".into()))?;
     let kb_list = raw
         .get("kbList")
@@ -908,7 +913,8 @@ async fn fetch_credit_report(
         ("pkey", ""),
         ("_search", "false"),
         ("nd", &nd),
-        ("queryModel.sortName", "+"),
+        // application/x-www-form-urlencoded 中 '+' 表示空格，不能传字面 "+" 以免被编码成 %2B。
+        ("queryModel.sortName", " "),
         ("queryModel.sortOrder", "asc"),
         ("time", "0"),
     ]);
@@ -993,7 +999,7 @@ async fn fetch_credit_report(
                         .await
                     {
                         Ok(course_resp) => {
-                            if let Ok(Value::Array(list)) = serde_json::from_slice::<Value>(&course_resp.body) {
+                            if let Ok(Value::Array(list)) = parse_json_bytes(&course_resp.body) {
                                 let mapped: Vec<Value> = list
                                     .into_iter()
                                     .filter_map(|entry| {
@@ -1183,7 +1189,7 @@ async fn resolve_student_plan_id(
     let resp = session
         .request_with_renew(Method::POST, &plan_url, Some(&form), true, MAX_JSON_BYTES, on_progress, step, total_steps)
         .await?;
-    let Ok(data) = serde_json::from_slice::<Value>(&resp.body) else {
+    let Ok(data) = parse_json_bytes(&resp.body) else {
         return Ok(None);
     };
     let Some(list) = data.get("items").and_then(Value::as_array) else {
@@ -1227,7 +1233,7 @@ async fn query_paginated(
         let resp = session
             .request_with_renew(Method::POST, url, Some(&body), true, MAX_JSON_BYTES, on_progress, step, total_steps)
             .await?;
-        let data: Value = serde_json::from_slice(&resp.body)
+        let data: Value = parse_json_bytes(&resp.body)
             .map_err(|_| RequestError::Protocol("教务查询返回非 JSON 数据".into()))?;
         let total_result = data.get("totalResult");
         let total_page = data.get("totalPage");
@@ -1931,11 +1937,10 @@ mod tests {
         let plan_html_clone = plan_html.clone();
         let server = MockServer::start(move |req| {
             if req.target.contains("cjcx_cxXsgrcj.html") {
+                assert!(req.body.contains("queryModel.sortName=+&"));
+                assert!(!req.body.contains("queryModel.sortName=%2B"));
                 return MockResponse::json(
-                    r#"{"totalResult":2,"totalPage":1,"items":[
-                        {"kch":"G001","kcmc":"党史学习","xf":"1","cj":"90","cjsfzf":"否","xnm":"2025","xqm":"3","jg_id":"J1","njdm_id":"2024","zyh_id":"Z1","xh":"202400001","xm":"保密姓名"},
-                        {"kch":"G002","kcmc":"作废课程","xf":"1","cj":"0","cjsfzf":"是","xnm":"2025","xqm":"3"}
-                    ]}"#,
+                    "\u{feff}{\"totalResult\":2,\"totalPage\":1,\"items\":[{\"kch\":\"G001\",\"kcmc\":\"党史学习\",\"xf\":\"1\",\"cj\":\"90\",\"cjsfzf\":\"否\",\"xnm\":\"2025\",\"xqm\":\"3\",\"jg_id\":\"J1\",\"njdm_id\":\"2024\",\"zyh_id\":\"Z1\",\"xh\":\"202400001\",\"xm\":\"保密姓名\"},{\"kch\":\"G002\",\"kcmc\":\"作废课程\",\"xf\":\"1\",\"cj\":\"0\",\"cjsfzf\":\"是\",\"xnm\":\"2025\",\"xqm\":\"3\"}]}",
                 );
             }
             if req.target.contains("jxzxjhck_cxJxzxjhckIndex.html") {
