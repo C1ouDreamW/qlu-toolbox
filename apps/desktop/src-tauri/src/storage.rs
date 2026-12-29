@@ -399,6 +399,18 @@ pub fn sanitize_academic_progress_capture(value: &Value) -> Result<Value, String
     if nodes.is_empty() {
         return Err("未解析到有效的培养方案节点".into());
     }
+    // 清理指向未知/外部容器节点（如 ul<xh_id>start）的悬空 parentId，防止学号标识落盘。
+    for node in &mut nodes {
+        if let Some(obj) = node.as_object_mut() {
+            let dangling = obj
+                .get("parentId")
+                .and_then(Value::as_str)
+                .is_some_and(|pid| !seen_ids.contains(pid));
+            if dangling {
+                obj.insert("parentId".into(), Value::Null);
+            }
+        }
+    }
     // 校验 parentId 不存在循环引用，防止坏快照落盘后每次打开页面静默失败。
     let parent_map: std::collections::HashMap<String, Option<String>> = nodes
         .iter()
@@ -1198,6 +1210,18 @@ mod tests {
                 {"id": "B", "parentId": "A", "label": "B"}
             ]
         })).is_err());
+
+        // 悬空 parentId（如 ul<xh_id>start 容器 ID）会被强制归零为 null 且不得落盘
+        let dangling = store
+            .save_progress_snapshot(&json!({
+                "schemaVersion": 2,
+                "nodes": [
+                    {"id": "ROOT1", "parentId": "2024000001start", "label": "主修"}
+                ]
+            }))
+            .unwrap();
+        assert_eq!(dangling["nodes"][0]["parentId"], Value::Null);
+        assert!(!dangling.to_string().contains("2024000001start"));
 
         // 清除快照同时移除遗留快照与 .broken 备份文件
         store.save_progress_snapshot(&capture).unwrap();

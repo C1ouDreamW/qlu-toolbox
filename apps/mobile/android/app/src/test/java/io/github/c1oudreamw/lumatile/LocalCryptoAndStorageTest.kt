@@ -265,6 +265,19 @@ class LocalCryptoAndStorageTest {
                 )
             }
 
+            // 悬空 parentId（如 ul<xh_id>start 容器 ID）会被强制归零为 null 且不得落盘
+            val dangling = store.save(
+                linkedMapOf(
+                    "schemaVersion" to 2,
+                    "nodes" to listOf(
+                        linkedMapOf("id" to "ROOT1", "parentId" to "2024000001start", "label" to "主修"),
+                    ),
+                ),
+            )
+            val savedRoot = JsonCodec.asMap(JsonCodec.asList(dangling["nodes"])!![0])!!
+            assertNull(savedRoot["parentId"])
+            assertFalse(JsonCodec.stringify(dangling).contains("2024000001start"))
+
             // clear 同时移除快照文件及 .broken 备份
             store.save(raw)
             store.clear()

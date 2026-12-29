@@ -157,14 +157,62 @@
     return edgeTrim(text) || '未命名模块';
   }
 
+  function collectNonTableText(node, chunks) {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const val = edgeTrim(node.nodeValue || '');
+      if (val) chunks.push(val);
+      return;
+    }
+    if (node.nodeType === 1) {
+      const tag = node.tagName ? String(node.tagName).toUpperCase() : '';
+      if (tag === 'TABLE') return;
+      if (node.childNodes && node.childNodes.length) {
+        for (let i = 0; i < node.childNodes.length; i++) {
+          collectNonTableText(node.childNodes[i], chunks);
+        }
+        return;
+      }
+      const hasTable = node.querySelector ? Boolean(node.querySelector('table')) : false;
+      if (!hasTable) {
+        const val = edgeTrim(node.textContent || node.innerText || '');
+        if (val) chunks.push(val);
+      }
+    }
+  }
+
   function extractCourseGroups(id) {
     const groups = [];
     const el = document.getElementById ? document.getElementById('kcxx' + id) : null;
     if (!el) return groups;
-    const text = String(el.textContent || el.innerText || '');
+    const chunks = [];
+    if (el.childNodes && el.childNodes.length) {
+      for (let i = 0; i < el.childNodes.length; i++) {
+        collectNonTableText(el.childNodes[i], chunks);
+      }
+    }
+    let text = chunks.join('\n');
+    if (!/课程组\s*[:：]/.test(text) && el.querySelectorAll) {
+      const trs = el.querySelectorAll('tr');
+      const bareRows = [];
+      for (let i = 0; i < trs.length; i++) {
+        const tr = trs[i];
+        if (!tr) continue;
+        const hasCell = tr.querySelector ? Boolean(tr.querySelector('th, td')) : false;
+        if (!hasCell) {
+          const rowText = edgeTrim(tr.textContent || tr.innerText || '');
+          if (rowText) bareRows.push(rowText);
+        }
+      }
+      if (bareRows.length) text = bareRows.join('\n');
+    }
+    if (!text && !(el.childNodes && el.childNodes.length)) {
+      text = String(el.textContent || el.innerText || '');
+    }
     const match = text.match(/课程组\s*[:：]\s*([^;\r\n]+)/);
     if (!match || !match[1]) return groups;
-    const parts = match[1].split(/[,，、]/);
+    const cleaned = match[1].split(/修读状态|成绩学年|课程号|课程名称/)[0];
+    const parts = cleaned.split(/[,，、]/);
     for (let i = 0; i < parts.length; i++) {
       const value = edgeTrim(parts[i]);
       if (value && !hasValue(groups, value)) groups.push(value);
@@ -176,19 +224,29 @@
     let cursor = el ? el.parentElement : null;
     while (cursor) {
       const direct = getAttr(cursor, 'xfyqjd_id');
-      if (direct && direct !== selfId && direct !== 'jxdyq' && direct !== 'qtkcxfyq' && direct !== 'cxcyqkxfyq') return direct;
+      if (direct && direct !== selfId && direct !== 'jxdyq' && direct !== 'qtkcxfyq' && direct !== 'cxcyqkxfyq' && !/start$/i.test(direct)) return direct;
       const domId = getAttr(cursor, 'id');
       if (domId && domId.indexOf('li') === 0 && domId.length > 2) {
         const candidate = domId.slice(2);
-        if (candidate && candidate !== selfId && candidate !== 'jxdyq' && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
+        if (candidate && candidate !== selfId && candidate !== 'jxdyq' && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq' && !/start$/i.test(candidate)) return candidate;
       }
       if (domId && domId.indexOf('ul') === 0 && domId.length > 2) {
         const candidate = domId.slice(2);
-        if (candidate && candidate !== selfId && candidate !== 'jxdyq' && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
+        if (candidate && candidate !== selfId && candidate !== 'jxdyq' && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq' && !/start$/i.test(candidate)) return candidate;
       }
       cursor = cursor.parentElement;
     }
     return null;
+  }
+
+  function hasInnovationEntry(el, titleEl) {
+    if (document.getElementById && document.getElementById('tbodycxcyqkxfyq')) return true;
+    const showKc = document.getElementById ? document.getElementById('showKccxcyqkxfyq') : null;
+    if (showKc && showKc.querySelector && showKc.querySelector('a.more')) return true;
+    if (titleEl && titleEl.querySelector && titleEl.querySelector('a.more')) return true;
+    if (el && el.querySelector && el.querySelector('a.more')) return true;
+    if (document.querySelector && document.querySelector('#licxcyqkxfyq a.more, [xfyqjd_id="cxcyqkxfyq"] a.more, #showKccxcyqkxfyq a.more')) return true;
+    return false;
   }
 
   function extractTree() {
@@ -211,7 +269,10 @@
       id = edgeTrim(id);
       if (!id) continue;
       if (id === 'qtkcxfyq') { hasOutside = true; continue; }
-      if (id === 'cxcyqkxfyq') { hasInnovation = true; continue; }
+      if (id === 'cxcyqkxfyq') {
+        if (hasInnovationEntry(el, titleEl)) hasInnovation = true;
+        continue;
+      }
       if (Object.prototype.hasOwnProperty.call(seen, id)) continue;
       seen[id] = true;
 
@@ -249,13 +310,20 @@
       });
     }
 
+    for (let i = 0; i < nodes.length; i++) {
+      const parentId = nodes[i].parentId;
+      if (parentId && !Object.prototype.hasOwnProperty.call(seen, parentId)) {
+        nodes[i].parentId = null;
+      }
+    }
+
     if (document.getElementById) {
       if (document.getElementById('qtkcxfyq') || document.getElementById('liqtkcxfyq') || document.getElementById('ulqtkcxfyq') || document.getElementById('kcxxqtkcxfyq') || document.getElementById('tab_qtkcxfyq')) hasOutside = true;
-      if (document.getElementById('cxcyqkxfyq') || document.getElementById('licxcyqkxfyq') || document.getElementById('ulcxcyqkxfyq') || document.getElementById('kcxxcxcyqkxfyq') || document.getElementById('tab_cxcyqkxfyq')) hasInnovation = true;
+      if (document.getElementById('tbodycxcyqkxfyq')) hasInnovation = true;
     }
     if (document.querySelector) {
       if (!hasOutside && document.querySelector('[xfyqjd_id="qtkcxfyq"]')) hasOutside = true;
-      if (!hasInnovation && document.querySelector('[xfyqjd_id="cxcyqkxfyq"]')) hasInnovation = true;
+      if (!hasInnovation && document.querySelector('#licxcyqkxfyq a.more, [xfyqjd_id="cxcyqkxfyq"] a.more, #showKccxcyqkxfyq a.more')) hasInnovation = true;
     }
 
     return { nodes, hasOutside, hasInnovation };

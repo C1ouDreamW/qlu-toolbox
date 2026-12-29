@@ -20,6 +20,16 @@ const schoolArrays = `
   String.prototype.trim = function() { return this.replace(/\\s+/ig, ""); };
 `
 
+interface FakeChildNode {
+  nodeType: number
+  nodeValue?: string
+  tagName?: string
+  textContent?: string
+  innerText?: string
+  childNodes?: FakeChildNode[]
+  querySelector?: (selector: string) => FakeElement | null
+}
+
 interface FakeElement {
   tagName?: string
   id?: string
@@ -27,11 +37,12 @@ interface FakeElement {
   textContent?: string
   innerText?: string
   attrs?: Record<string, string>
-  childNodes?: Array<{ nodeType: number; nodeValue: string }>
+  childNodes?: FakeChildNode[]
   parentElement?: FakeElement | null
   childrenMap?: Record<string, FakeElement | null>
   getAttribute: (name: string) => string | null
   querySelector: (selector: string) => FakeElement | null
+  querySelectorAll?: (selector: string) => FakeElement[]
 }
 
 function makeEl(init: Omit<FakeElement, 'getAttribute' | 'querySelector'>): FakeElement {
@@ -42,7 +53,9 @@ function makeEl(init: Omit<FakeElement, 'getAttribute' | 'querySelector'>): Fake
   }
 }
 
-function buildFakeDom(emptyTree = false) {
+function buildFakeDom(mode = '') {
+  const emptyTree = mode === 'empty-tree'
+  const noInnovationTable = mode === 'no-innovation-table'
   const byId: Record<string, FakeElement> = {
     alertBox: makeEl({
       textContent: '测试学生 张三（2024000001） 统计时间2026-12-29 10:00之前有效，计划内总课程10门，通过6，未通过1，未修2，在读1；计划外通过1，未通过1',
@@ -59,13 +72,28 @@ function buildFakeDom(emptyTree = false) {
     pROOT: makeEl({ childNodes: [{ nodeType: 3, nodeValue: '主修' }], textContent: '主修', attrs: { yqzdxf: '10', yxxf: '8', sftg: '0' } }),
     pNODE1: makeEl({ childNodes: [{ nodeType: 3, nodeValue: '公共必修课' }], textContent: '公共必修课 最低要求学分:6', attrs: { yqzdxf: '6', yxxf: '6', sftg: '1' } }),
     pNODE2: makeEl({ childNodes: [{ nodeType: 3, nodeValue: '其他模块' }], textContent: '其他模块 最低要求学分:4', attrs: { yqzdxf: '4', yxxf: '2', sftg: '0' } }),
-    kcxxNODE2: makeEl({ textContent: '课程组: 体育类，自然科学类, 人文社科类' }),
+    kcxxNODE2: makeEl({
+      childNodes: [
+        { nodeType: 3, nodeValue: '课程组: 体育类，自然科学类, 人文社科类' },
+        {
+          nodeType: 1,
+          tagName: 'TABLE',
+          textContent: '修读状态成绩学年学期课程号课程名称学时课程性质学分2024-2025B001合成课程1.0公共选修课90',
+        },
+      ],
+      textContent: '课程组: 体育类，自然科学类, 人文社科类 修读状态成绩学年学期课程号课程名称学时课程性质学分2024-2025B001合成课程1.0公共选修课90',
+    }),
     qtkcxfyq: makeEl({ id: 'qtkcxfyq' }),
     cxcyqkxfyq: makeEl({ id: 'cxcyqkxfyq' }),
+    licxcyqkxfyq: makeEl({ id: 'licxcyqkxfyq', textContent: '创新创业情况 (尚无数据信息)', attrs: { xfyqjd_id: 'cxcyqkxfyq' } }),
+  }
+  if (!noInnovationTable) {
+    byId.tbodycxcyqkxfyq = makeEl({ id: 'tbodycxcyqkxfyq' })
   }
 
+  const rootUlWrapper = makeEl({ tagName: 'UL', id: 'ul2024000001start', attrs: { id: 'ul2024000001start' } })
   const rootTitle = makeEl({ tagName: 'DIV', attrs: { xfyqjd_id: 'ROOT', sfmjd: '0', xfyqzjdgx: '1' }, childrenMap: { p: byId.pROOT } })
-  const rootLi = makeEl({ tagName: 'LI', id: 'liROOT', attrs: { fxfyqjd_id: '', xfyqjd_id: 'ROOT', sfmjd: '0' }, childrenMap: { ':scope > div.title': rootTitle, 'div.title': rootTitle } })
+  const rootLi = makeEl({ tagName: 'LI', id: 'liROOT', attrs: { fxfyqjd_id: '', xfyqjd_id: 'ROOT', sfmjd: '0' }, parentElement: rootUlWrapper, childrenMap: { ':scope > div.title': rootTitle, 'div.title': rootTitle } })
 
   const leaf1Title = makeEl({ tagName: 'DIV', attrs: { xfyqjd_id: 'NODE1', sfmjd: '1', jdkcsx: '1' }, childrenMap: { p: byId.pNODE1 } })
   const leaf1Li = makeEl({ tagName: 'LI', id: 'liNODE1', attrs: { fxfyqjd_id: 'ROOT', xfyqjd_id: 'NODE1', sfmjd: '1', jdkcsx: '1' }, parentElement: rootLi, childrenMap: { ':scope > div.title': leaf1Title, 'div.title': leaf1Title } })
@@ -73,12 +101,13 @@ function buildFakeDom(emptyTree = false) {
   const leaf2Title = makeEl({ tagName: 'DIV', attrs: { xfyqjd_id: 'NODE2', sfmjd: '1', jdkcsx: '4' }, childrenMap: { p: byId.pNODE2 } })
   const leaf2Li = makeEl({ tagName: 'LI', id: 'liNODE2', attrs: { fxfyqjd_id: 'ROOT', xfyqjd_id: 'NODE2', sfmjd: '1', jdkcsx: '4' }, parentElement: rootLi, childrenMap: { ':scope > div.title': leaf2Title, 'div.title': leaf2Title } })
 
-  const nodes = emptyTree ? [] : [rootLi, leaf1Li, leaf2Li]
+  const nodes = emptyTree ? [] : noInnovationTable ? [rootLi, leaf1Li, leaf2Li, byId.licxcyqkxfyq] : [rootLi, leaf1Li, leaf2Li]
 
   return {
     getElementById: (id: string) => byId[id] || null,
     querySelector: (selector: string) => {
       if (selector === '[xfyqjd_id="qtkcxfyq"]') return byId.qtkcxfyq
+      if (selector.includes('cxcyqkxfyq') && selector.includes('a.more')) return null
       if (selector === '[xfyqjd_id="cxcyqkxfyq"]') return byId.cxcyqkxfyq
       return null
     },
@@ -100,7 +129,7 @@ async function runCapture(mode = '', legacyArrays = false) {
       pathname,
       href: 'https://jw.qlu.edu.cn' + pathname,
     },
-    document: buildFakeDom(mode === 'empty-tree'),
+    document: buildFakeDom(mode),
     AbortController,
     setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay === 500 ? 1 : delay),
     clearTimeout,
@@ -178,7 +207,7 @@ it('captures full N105515 tree, splits Kcxx/FKcxx, posts extra params, verifies 
   expect(result.sha256).toBe(Buffer.from(await webcrypto.subtle.digest('SHA-256', bytes!)).toString('hex'))
 
   const text = bytes!.toString('utf8')
-  for (const forbidden of ['SECRET_XH_ID_999', '2024000001', '张三', '计科2401', 'JG1', 'ZY1', 'BJMC']) {
+  for (const forbidden of ['SECRET_XH_ID_999', '2024000001', '2024000001start', '张三', '计科2401', 'JG1', 'ZY1', 'BJMC']) {
     expect(text).not.toContain(forbidden)
   }
 
@@ -189,6 +218,7 @@ it('captures full N105515 tree, splits Kcxx/FKcxx, posts extra params, verifies 
     planTotal: 10, planPassed: 6, planFailed: 1, planUntaken: 2, planInProgress: 1, outsidePassed: 1, outsideFailed: 1,
   })
   expect(data.nodes.map((node: { id: string }) => node.id)).toEqual(['ROOT', 'NODE1', 'NODE2'])
+  expect(data.nodes[0].parentId).toBeNull()
   expect(data.nodes[2].courseGroups).toEqual(['体育类', '自然科学类', '人文社科类'])
   expect(data.nodes[1].courses[0].code).toBe('MATH101')
   expect(data.nodes[2].courses[0].credit).toBe(2)
@@ -234,4 +264,55 @@ it('records explicit warnings when some leaf or extra sections fail', async () =
   const warnings = JSON.parse(extra.bytes!.toString('utf8')).warnings.join('')
   expect(warnings).toContain('其他课程')
   expect(warnings).toContain('创新创业情况')
+})
+
+it('extracts course groups nested inside a wrapper element alongside a table', async () => {
+  const window: { __LUMATILE_SCHEDULE_IMPORT__?: { result: string | null; base64: string | null } } = {}
+  const baseDoc = buildFakeDom('no-innovation-table')
+  const wrapped = makeEl({
+    childNodes: [{
+      nodeType: 1,
+      tagName: 'DIV',
+      childNodes: [
+        { nodeType: 1, tagName: 'P', textContent: '课程组: 艺术类、自然科学类' },
+        { nodeType: 1, tagName: 'TABLE', textContent: '修读状态成绩学年课程号课程名称2024-2025B001干扰' },
+      ],
+    }],
+    textContent: '课程组: 艺术类、自然科学类 修读状态成绩学年课程号课程名称2024-2025B001干扰',
+  })
+  const doc = {
+    ...baseDoc,
+    getElementById: (id: string) => (id === 'kcxxNODE2' ? wrapped : baseDoc.getElementById(id)),
+  }
+  runInNewContext(script, {
+    window,
+    location: {
+      origin: 'https://jw.qlu.edu.cn',
+      pathname: '/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html',
+      href: 'https://jw.qlu.edu.cn/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html',
+    },
+    document: doc,
+    AbortController,
+    setTimeout: (cb: () => void, ms: number) => setTimeout(cb, ms === 500 ? 1 : ms),
+    clearTimeout,
+    TextEncoder,
+    crypto: webcrypto,
+    btoa,
+    fetch: async () => ({ ok: true, text: async () => '[]' }),
+  })
+  await expect.poll(() => window.__LUMATILE_SCHEDULE_IMPORT__?.result).toBeTruthy()
+  const payload = JSON.parse(Buffer.from(window.__LUMATILE_SCHEDULE_IMPORT__!.base64!, 'base64').toString('utf8'))
+  expect(payload.nodes[2].courseGroups).toEqual(['艺术类', '自然科学类'])
+})
+
+it('skips cxcyqkxfyq when no table or expand button exists and avoids leaking start container id', async () => {
+  const { result, bytes, calls } = await runCapture('no-innovation-table')
+  expect(result.ok).toBe(true)
+  const text = bytes!.toString('utf8')
+  expect(text).not.toContain('2024000001start')
+  const data = JSON.parse(text)
+  expect(data.nodes[0].parentId).toBeNull()
+  expect(data.nodes[2].courseGroups).toEqual(['体育类', '自然科学类', '人文社科类'])
+  expect(data.warnings).toEqual([])
+  expect(calls.some(call => new URLSearchParams(call.body).get('xfyqjd_id') === 'cxcyqkxfyq')).toBe(false)
 })

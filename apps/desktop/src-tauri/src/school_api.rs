@@ -1473,30 +1473,135 @@ fn extract_summary_from_alert_box(html: &str) -> (String, Map<String, Value>) {
 
 fn extract_course_groups_map(html: &str) -> BTreeMap<String, Vec<String>> {
     static DIV_RE: OnceLock<Regex> = OnceLock::new();
+    static TABLE_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_TR_RE: OnceLock<Regex> = OnceLock::new();
     static GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    static APPEND_KCXX_RE: OnceLock<Regex> = OnceLock::new();
+    static PREV_APPEND_BOUNDARY_RE: OnceLock<Regex> = OnceLock::new();
+    static TR_GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    static HEADER_CUT_RE: OnceLock<Regex> = OnceLock::new();
+
     let div_re = DIV_RE.get_or_init(|| {
         Regex::new(r#"(?is)<div\b[^>]*\bid\s*=\s*\\?['"]kcxx([0-9A-Za-z_]+)\\?['"][^>]*>(.*?)</div>"#)
             .expect("valid regex")
     });
+    let table_re =
+        TABLE_RE.get_or_init(|| Regex::new(r"(?is)<table\b.*?</table>").expect("valid regex"));
+    let bare_tr_re =
+        BARE_TR_RE.get_or_init(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").expect("valid regex"));
     let group_re =
         GROUP_RE.get_or_init(|| Regex::new(r"课程组\s*[:：]\s*([^;\r\n]+)").expect("valid regex"));
-    let mut map = BTreeMap::new();
-    for cap in div_re.captures_iter(html) {
-        let id = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
-        let text = strip_html_tags(cap.get(2).map(|m| m.as_str()).unwrap_or_default());
-        let Some(group_cap) = group_re.captures(&text) else {
-            continue;
-        };
-        let raw_groups = group_cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+    let append_kcxx_re = APPEND_KCXX_RE.get_or_init(|| {
+        Regex::new(r#"(?i)appendTo\s*\(\s*\$\s*\(\s*\\?['"]#kcxx([0-9A-Za-z_]+)\\?['"]\s*\)\s*\)"#)
+            .expect("valid regex")
+    });
+    let prev_boundary_re = PREV_APPEND_BOUNDARY_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:appendTo|\.(?:append|html))\s*\(").expect("valid regex"));
+    let tr_group_re = TR_GROUP_RE.get_or_init(|| {
+        Regex::new(r#"(?is)["']<tr>["']\s*\+\s*name\s*\+\s*["']:([^<"']*)</tr>["']"#)
+            .expect("valid regex")
+    });
+    let inline_group_re = INLINE_GROUP_RE.get_or_init(|| {
+        Regex::new(r#"课程组\s*[:：]\s*([^<;"'\r\n]+)"#).expect("valid regex")
+    });
+    let header_cut_re = HEADER_CUT_RE
+        .get_or_init(|| Regex::new(r"(?:修读状态|成绩学年|课程号|课程名称)").expect("valid regex"));
+
+    let parse_parts = |raw_groups: &str| -> Vec<String> {
+        let cut = header_cut_re
+            .find(raw_groups)
+            .map(|m| &raw_groups[..floor_char_boundary(raw_groups, m.start())])
+            .unwrap_or(raw_groups);
         let mut groups = Vec::new();
-        for part in raw_groups.split([',', '，', '、']) {
+        for part in cut.split([',', '，', '、']) {
             let clean = edge_trim(part);
             if !clean.is_empty() && !groups.iter().any(|existing: &String| existing == clean) {
                 groups.push(clean.to_string());
             }
         }
+        groups
+    };
+
+    let mut map = BTreeMap::new();
+    for cap in div_re.captures_iter(html) {
+        let id = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        if id == "qtkcxfyq" || id == "cxcyqkxfyq" {
+            continue;
+        }
+        let body = cap.get(2).map(|m| m.as_str()).unwrap_or_default();
+        let without_tables = table_re.replace_all(body, " ");
+        let text = strip_html_tags(&without_tables);
+        let mut found = group_re
+            .captures(&text)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
+        if found.is_none() {
+            for tr_cap in bare_tr_re.captures_iter(body) {
+                let inner = tr_cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+                let lower = inner.to_ascii_lowercase();
+                if lower.contains("<th") || lower.contains("<td") {
+                    continue;
+                }
+                let tr_text = strip_html_tags(inner);
+                if let Some(m) = group_re.captures(&tr_text).and_then(|c| c.get(1)) {
+                    found = Some(m.as_str().to_string());
+                    break;
+                }
+            }
+        }
+        let Some(raw_groups) = found else {
+            continue;
+        };
+        let groups = parse_parts(&raw_groups);
         if !groups.is_empty() {
             map.insert(id.to_string(), groups);
+        }
+    }
+
+    for cap in append_kcxx_re.captures_iter(html) {
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
+        let id = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        if id.is_empty() || id == "qtkcxfyq" || id == "cxcyqkxfyq" || map.contains_key(id) {
+            continue;
+        }
+        let end = floor_char_boundary(html, full_match.start());
+        let raw_start = ceil_char_boundary(html, end.saturating_sub(2500));
+        let base_window = if end > raw_start {
+            &html[raw_start..end]
+        } else {
+            continue;
+        };
+        let window_start = prev_boundary_re
+            .find_iter(base_window)
+            .last()
+            .map(|m| ceil_char_boundary(base_window, m.start()))
+            .unwrap_or(0);
+        let window = &base_window[window_start..];
+        let has_group_context = base_window.contains("getJdsxName") || base_window.contains("课程组");
+        let raw_groups = if has_group_context {
+            tr_group_re
+                .captures_iter(window)
+                .filter_map(|c| c.get(1).map(|m| edge_trim(m.as_str())))
+                .filter(|s| !s.is_empty())
+                .last()
+        } else {
+            None
+        }
+        .or_else(|| {
+            inline_group_re
+                .captures_iter(window)
+                .filter_map(|c| c.get(1).map(|m| edge_trim(m.as_str())))
+                .filter(|s| !s.is_empty())
+                .last()
+        });
+        if let Some(raw) = raw_groups {
+            let groups = parse_parts(raw);
+            if !groups.is_empty() {
+                map.insert(id.to_string(), groups);
+            }
         }
     }
     map
@@ -1504,8 +1609,16 @@ fn extract_course_groups_map(html: &str) -> BTreeMap<String, Vec<String>> {
 
 fn clean_node_label(chunk: &str, id: &str) -> String {
     static P_RE: OnceLock<Regex> = OnceLock::new();
+    static LEAD_JS_CONCAT_RE: OnceLock<Regex> = OnceLock::new();
+    static TAIL_SINGLE_QUOTE_CONCAT_RE: OnceLock<Regex> = OnceLock::new();
     static CUT_RE: OnceLock<Regex> = OnceLock::new();
     let p_re = P_RE.get_or_init(|| Regex::new(r"(?is)<p\b[^>]*>(.*?)</p>").expect("valid regex"));
+    let lead_re = LEAD_JS_CONCAT_RE.get_or_init(|| {
+        Regex::new(r#"(?s)^\s*(?:['"]\s*(?:/\*.*?\*/\s*)?\+\s*(?:/\*.*?\*/\s*)?['"])+"#)
+            .expect("valid regex")
+    });
+    let tail_sq_re = TAIL_SINGLE_QUOTE_CONCAT_RE
+        .get_or_init(|| Regex::new(r"'\s*\+").expect("valid regex"));
     let mut raw = String::new();
     for cap in p_re.captures_iter(chunk) {
         let inner = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
@@ -1518,9 +1631,15 @@ fn clean_node_label(chunk: &str, id: &str) -> String {
             }
         }
     }
-    let before_quote = raw.split('"').next().unwrap_or_default();
+    let stripped = lead_re.replace(&raw, "");
+    let stripped = stripped.trim_start_matches(['\'', '"']);
+    let before_quote = stripped.split('"').next().unwrap_or_default();
     let before_concat = before_quote.split("+$").next().unwrap_or(before_quote);
-    let trimmed = edge_trim(before_concat);
+    let before_sq_concat = tail_sq_re
+        .find(before_concat)
+        .map(|m| &before_concat[..floor_char_boundary(before_concat, m.start())])
+        .unwrap_or(before_concat);
+    let trimmed = edge_trim(before_sq_concat);
     let cut_re = CUT_RE.get_or_init(|| {
         Regex::new(r"^(.*?)(?:\s*(?:最低要求|要求学分|要求最低学分|课程总学分|已修学分|获得学分|还差|未修|通过|未通过|[:：])\s*)")
             .expect("valid regex")
@@ -1558,21 +1677,50 @@ fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
         cjztkz: extract_hidden_input(html, "cjztkz"),
         cjzt: extract_hidden_input(html, "cjzt"),
     };
-
+    let xxdm = {
+        let v = extract_hidden_input(html, "xxdm");
+        if v.is_empty() {
+            extract_hidden_input(html, "hidxxdm")
+        } else {
+            v
+        }
+    };
+    static JSP_XXDM_BRANCH_RE: OnceLock<Regex> = OnceLock::new();
     static HAS_OUTSIDE_RE: OnceLock<Regex> = OnceLock::new();
     static HAS_INNOVATION_RE: OnceLock<Regex> = OnceLock::new();
+    static HAS_INNOVATION_TBODY_RE: OnceLock<Regex> = OnceLock::new();
+    let jsp_xxdm_re = JSP_XXDM_BRANCH_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\$\(\s*['"]#xxdm['"]\s*\)\s*\.val\(\s*\)\s*===?\s*['"]10005['"]"#)
+            .expect("valid regex")
+    });
+    let is_jsp_innovation_branch = html.contains("cxcyqkxfyq")
+        && (html.contains("swsjxx") || jsp_xxdm_re.is_match(html));
     let mut has_outside = HAS_OUTSIDE_RE
         .get_or_init(|| {
             Regex::new(r#"(?i)\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?qtkcxfyq\\?['"]"#)
                 .expect("valid regex")
         })
         .is_match(html);
-    let mut has_innovation = HAS_INNOVATION_RE
+    let has_innovation_marker = HAS_INNOVATION_RE
         .get_or_init(|| {
-            Regex::new(r#"(?i)\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?cxcyqkxfyq\\?['"]"#)
-                .expect("valid regex")
+            Regex::new(
+                r#"(?i)\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?cxcyqkxfyq\\?['"]"#,
+            )
+            .expect("valid regex")
         })
         .is_match(html);
+    let has_innovation_tbody = HAS_INNOVATION_TBODY_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?i)\bid\s*=\s*\\?['"]tbodycxcyqkxfyq\\?['"]"#).expect("valid regex")
+        })
+        .is_match(html);
+    let mut has_innovation = if has_innovation_tbody {
+        true
+    } else if is_jsp_innovation_branch {
+        has_innovation_marker && matches!(xxdm.as_str(), "10005" | "10144" | "10346")
+    } else {
+        has_innovation_marker
+    };
 
     let token_re = TOKEN_RE.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>|</li>").expect("valid regex"));
     let append_re = APPEND_RE.get_or_init(|| {
@@ -1639,7 +1787,9 @@ fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
             continue;
         }
         if id == "cxcyqkxfyq" {
-            has_innovation = true;
+            if !is_jsp_innovation_branch {
+                has_innovation = true;
+            }
             stack.push(None);
             continue;
         }
@@ -1678,6 +1828,7 @@ fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
                         && s != "jxdyq"
                         && s != "qtkcxfyq"
                         && s != "cxcyqkxfyq"
+                        && !s.to_ascii_lowercase().ends_with("start")
                 })
         } else {
             None
@@ -1744,6 +1895,16 @@ fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
             course_groups,
         });
         stack.push(Some(id));
+    }
+
+    for node in &mut nodes {
+        if node
+            .parent_id
+            .as_deref()
+            .is_some_and(|pid| !seen_ids.contains(pid))
+        {
+            node.parent_id = None;
+        }
     }
 
     ParsedAcademicIndex {
@@ -2581,5 +2742,90 @@ mod tests {
             b"<html><body><input type=\"password\" name=\"mm\"></body></html>",
             &html_headers,
         ));
+    }
+
+    #[test]
+    fn credit_api_parses_jsp_concat_labels_appendto_groups_school_branches_and_strips_start_id() {
+        let jsp_template = |xxdm: &str| {
+            format!(
+                r##"
+            <html><body>
+              <input type="hidden" name="xxdm" value="{xxdm}">
+              <input type="hidden" id="xh_id" value="SECRET_XH">
+              <script>
+                $("<ul id='ul'><li id='liROOT1' fxfyqjd_id='' xfyqjd_id='ROOT1' sfmjd='0'><div class='title' xfyqjd_id='ROOT1' sfmjd='0'><p class='title1' id='pROOT1' yxxf='8.0' yqzdxf='10' sftg='0'>" +
+                  "主修&nbsp;" + $.i18n.get('yqxf') + ":10.0</p></div><div class='more_con' id='kcxxROOT1'></div></li></ul>").appendTo($("#ul2024000001start"));
+                $("<ul id='ulROOT1'><li id='liLEAF1' fxfyqjd_id='ROOT1' xfyqjd_id='LEAF1' sfmjd='1'><div class='title' xfyqjd_id='LEAF1' jdkcsx='1' sfmjd='1'><p class='title1' id='pLEAF1' yxxf='6.0' yqzdxf='6' sftg='1'>" +
+                  "公共基础必修课&nbsp;" + $.i18n.get('yqxf') + ":6.0</p></div><div class='more_con' id='kcxxLEAF1'></div></li></ul>").appendTo($("#liROOT1"));
+                $("<ul id='ulROOT1'><li id='liLEAF2' fxfyqjd_id='ROOT1' xfyqjd_id='LEAF2' sfmjd='1'><div class='title' xfyqjd_id='LEAF2' jdkcsx='4' sfmjd='1'><p class='title1' id='pLEAF2' yxxf='2.0' yqzdxf='4' sftg='0'>" +
+                  "其他模块&nbsp;" + $.i18n.get('yqxf') + ":4.0</p></div><div class='more_con' id='kcxxLEAF2'></div></li></ul>").appendTo($("#liROOT1"));
+                var name = getJdsxName('4');
+                $("<table class='table'><thead>" +
+                  "<tr>" + name + ":体育类,自然科学类,人文社科类 </tr>" +
+                  "<tr><th>修读状态</th></tr></thead><tbody id='tbodyLEAF2'></tbody></table>").appendTo($("#kcxxLEAF2"));
+                if ($("#xxdm").val() == '10005' || $("#xxdm").val() == '10144') {{
+                  $("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况</p></div></li>").appendTo($("#ul2024000001start"));
+                }} else {{
+                  $("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况" + $.i18n.get('swsjxx') + "</p></div></li>").appendTo($("#ul2024000001start"));
+                }}
+                $("<li id='liqtkcxfyq'><div class='title' xfyqjd_id='qtkcxfyq'><p id='pqtkcxfyq'>其他课程</p></div></li>").appendTo($("#ul2024000001start"));
+              </script>
+            </body></html>
+            "##
+            )
+        };
+
+        let parsed_qlu = parse_academic_progress_index_html(&jsp_template("10431"));
+        assert_eq!(parsed_qlu.nodes.len(), 3);
+        assert_eq!(parsed_qlu.nodes[0].label, "主修");
+        assert_eq!(parsed_qlu.nodes[0].parent_id, None);
+        assert_eq!(parsed_qlu.nodes[1].label, "公共基础必修课");
+        assert_eq!(parsed_qlu.nodes[1].parent_id.as_deref(), Some("ROOT1"));
+        assert_eq!(parsed_qlu.nodes[2].label, "其他模块");
+        assert_eq!(
+            parsed_qlu.nodes[2].course_groups,
+            vec!["体育类", "自然科学类", "人文社科类"]
+        );
+        assert!(parsed_qlu.has_outside);
+        assert!(!parsed_qlu.has_innovation);
+
+        let parsed_10005 = parse_academic_progress_index_html(&jsp_template("10005"));
+        assert!(parsed_10005.has_innovation);
+
+        // 确认单引号拼接胶水、孤立首引号与 ' + 尾部也能正确清洗，同时多字节边界安全
+        let single_quote_chunk = format!(
+            r#"<li id="liSQ" xfyqjd_id="SQ"><p id="pSQ">' + '安全教育模块&nbsp;' + $.i18n.get('yqxf'){}</p></li>"#,
+            "中".repeat(12)
+        );
+        assert_eq!(clean_node_label(&single_quote_chunk, "SQ"), "安全教育模块");
+        assert_eq!(
+            clean_node_label(r#"<li id="liSQ2"><p id="pSQ2">'艺术体育模块' + $.i18n.get('yqxf')</p></li>"#, "SQ2"),
+            "艺术体育模块"
+        );
+
+        // appendTo ( 带空格) 边界隔离：后一节点无课程组不得误吞前一节点；静态裸 <tr> 课程组可识别
+        let isolated_html = r##"
+            <div id="kcxxN1"></div>
+            <div id="kcxxN2"></div>
+            <div id="kcxxN3"><table><thead><tr>课程组: 艺术类、自然科学类</tr></thead></table></div>
+            <script>
+              var name = getJdsxName('4');
+              $("<tr>" + name + ":人文社科类</tr>").appendTo ($("#kcxxN1"));
+              $("<tr><th>修读状态</th></tr>").appendTo($("#kcxxN2"));
+              var name = '其他标题';
+              $("<tr>" + name + ":不应捕获</tr>").appendTo($("#kcxxN4"));
+            </script>
+        "##;
+        let groups = extract_course_groups_map(isolated_html);
+        assert_eq!(groups.get("N1"), Some(&vec!["人文社科类".to_string()]));
+        assert_eq!(groups.get("N2"), None);
+        assert_eq!(groups.get("N3"), Some(&vec!["艺术类".to_string(), "自然科学类".to_string()]));
+
+        // tbodycxcyqkxfyq 实际存在时，即使页面含“尚无数据信息”仍判定 has_innovation=true；
+        // 10005 下仅脚本字面量出现 cxcyqkxfyq 不得误判为 true。
+        let tbody_html = r#"<input type="hidden" name="xxdm" value="10431"><p>尚无数据信息</p><tbody id="tbodycxcyqkxfyq"></tbody>"#;
+        assert!(parse_academic_progress_index_html(tbody_html).has_innovation);
+        let script_only_10005 = r#"<input type="hidden" name="xxdm" value="10005"><script>var k='cxcyqkxfyq'; var s='swsjxx';</script>"#;
+        assert!(!parse_academic_progress_index_html(script_only_10005).has_innovation);
     }
 }

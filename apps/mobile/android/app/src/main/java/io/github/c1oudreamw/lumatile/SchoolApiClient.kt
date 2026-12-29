@@ -787,8 +787,43 @@ internal class SchoolApiClient(
             """<div\b[^>]*\bid\s*=\s*\\?['"]kcxx([0-9A-Za-z_]+)\\?['"][^>]*>(.*?)</div>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
+        private val TABLE_BLOCK_REGEX = Regex(
+            """<table\b.*?</table>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val BARE_TR_REGEX = Regex(
+            """<tr\b[^>]*>(.*?)</tr>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
         private val GROUP_TEXT_REGEX = Regex("""课程组\s*[:：]\s*([^;\r\n]+)""")
+        private val APPEND_KCXX_REGEX = Regex(
+            """appendTo\s*\(\s*\$\s*\(\s*\\?['"]#kcxx([0-9A-Za-z_]+)\\?['"]\s*\)\s*\)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val PREV_APPEND_BOUNDARY_REGEX = Regex(
+            """(?:appendTo|\.(?:append|html))\s*\(""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val JSP_XXDM_BRANCH_REGEX = Regex(
+            """\$\(\s*['"]#xxdm['"]\s*\)\s*\.val\(\s*\)\s*===?\s*['"]10005['"]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val INNOVATION_TBODY_REGEX = Regex(
+            """\bid\s*=\s*\\?['"]tbodycxcyqkxfyq\\?['"]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val TR_GROUP_REGEX = Regex(
+            """["']<tr>["']\s*\+\s*name\s*\+\s*["']:([^<"']*)</tr>["']""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val INLINE_GROUP_REGEX = Regex("""课程组\s*[:：]\s*([^<;"'\r\n]+)""")
+        private val HEADER_CUT_REGEX = Regex("""(?:修读状态|成绩学年|课程号|课程名称)""")
         private val P_BLOCK_REGEX = Regex("<p\\b[^>]*>(.*?)</p>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val LEAD_JS_CONCAT_REGEX = Regex(
+            """^\s*(?:['"]\s*(?:/\*.*?\*/\s*)?\+\s*(?:/\*.*?\*/\s*)?['"])+""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        )
+        private val TAIL_SINGLE_QUOTE_CONCAT_REGEX = Regex("""'\s*\+""")
         private val LABEL_CUT_REGEX = Regex("""^(.*?)(?:\s*(?:最低要求|要求学分|要求最低学分|课程总学分|已修学分|获得学分|还差|未修|通过|未通过|[:：])\s*)""")
         private val LI_TOKEN_REGEX = Regex("<li\\b[^>]*>|</li>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val APPEND_TO_REGEX = Regex(
@@ -957,18 +992,67 @@ internal class SchoolApiClient(
             return generatedAt to counts
         }
 
-        private fun extractCourseGroupsMap(html: String): Map<String, List<String>> {
-            val result = LinkedHashMap<String, List<String>>()
-            for (match in GROUP_DIV_REGEX.findAll(html)) {
-                val id = match.groupValues[1]
-                val text = stripHtmlTags(match.groupValues[2])
-                val rawGroups = GROUP_TEXT_REGEX.find(text)?.groupValues?.get(1) ?: continue
+        internal fun extractCourseGroupsMap(html: String): Map<String, List<String>> {
+            fun parseParts(rawGroups: String): List<String> {
+                val cut = HEADER_CUT_REGEX.find(rawGroups)?.range?.first?.let { rawGroups.substring(0, it) } ?: rawGroups
                 val groups = ArrayList<String>()
-                for (part in rawGroups.split(GROUP_SPLIT_REGEX)) {
+                for (part in cut.split(GROUP_SPLIT_REGEX)) {
                     val clean = part.trimStart('\uFEFF').trim()
                     if (clean.isNotEmpty() && clean !in groups) groups.add(clean)
                 }
+                return groups
+            }
+
+            val result = LinkedHashMap<String, List<String>>()
+            for (match in GROUP_DIV_REGEX.findAll(html)) {
+                val id = match.groupValues[1]
+                if (id == "qtkcxfyq" || id == "cxcyqkxfyq") continue
+                val body = match.groupValues[2]
+                val withoutTables = TABLE_BLOCK_REGEX.replace(body, " ")
+                val text = stripHtmlTags(withoutTables)
+                var rawGroups = GROUP_TEXT_REGEX.find(text)?.groupValues?.get(1)
+                if (rawGroups == null) {
+                    for (trMatch in BARE_TR_REGEX.findAll(body)) {
+                        val inner = trMatch.groupValues[1]
+                        val lower = inner.lowercase(Locale.ROOT)
+                        if (lower.contains("<th") || lower.contains("<td")) continue
+                        val trText = stripHtmlTags(inner)
+                        val found = GROUP_TEXT_REGEX.find(trText)?.groupValues?.get(1)
+                        if (found != null) {
+                            rawGroups = found
+                            break
+                        }
+                    }
+                }
+                if (rawGroups == null) continue
+                val groups = parseParts(rawGroups)
                 if (groups.isNotEmpty()) result[id] = groups
+            }
+            for (match in APPEND_KCXX_REGEX.findAll(html)) {
+                val id = match.groupValues[1]
+                if (id.isEmpty() || id == "qtkcxfyq" || id == "cxcyqkxfyq" || result.containsKey(id)) continue
+                val end = match.range.first
+                val rawStart = maxOf(0, end - 2500)
+                if (end <= rawStart) continue
+                val baseWindow = html.substring(rawStart, end)
+                val prevAppend = PREV_APPEND_BOUNDARY_REGEX.findAll(baseWindow).lastOrNull()?.range?.first ?: -1
+                val window = if (prevAppend >= 0) baseWindow.substring(prevAppend) else baseWindow
+                val hasGroupContext = baseWindow.contains("getJdsxName") || baseWindow.contains("课程组")
+                val rawGroups = (
+                    if (hasGroupContext) {
+                        TR_GROUP_REGEX.findAll(window)
+                            .map { it.groupValues[1].trimStart('\uFEFF').trim() }
+                            .lastOrNull { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+                    ) ?: INLINE_GROUP_REGEX.findAll(window)
+                    .map { it.groupValues[1].trimStart('\uFEFF').trim() }
+                    .lastOrNull { it.isNotEmpty() }
+                if (rawGroups != null) {
+                    val groups = parseParts(rawGroups)
+                    if (groups.isNotEmpty()) result[id] = groups
+                }
             }
             return result
         }
@@ -983,8 +1067,13 @@ internal class SchoolApiClient(
                     if (extractHtmlAttr(full, "id") == expectedId) break
                 }
             }
-            val beforeQuote = raw.substringBefore('"')
-            val trimmed = beforeQuote.substringBefore("+$").trimStart('\uFEFF').trim()
+            val stripped = LEAD_JS_CONCAT_REGEX.replace(raw, "").trimStart('\'', '"')
+            val beforeQuote = stripped.substringBefore('"')
+            val beforeConcat = beforeQuote.substringBefore("+$")
+            val beforeSqConcat = TAIL_SINGLE_QUOTE_CONCAT_REGEX.find(beforeConcat)?.range?.first
+                ?.let { beforeConcat.substring(0, it) }
+                ?: beforeConcat
+            val trimmed = beforeSqConcat.trimStart('\uFEFF').trim()
             val cut = LABEL_CUT_REGEX.find(trimmed)?.groupValues?.get(1)?.trimStart('\uFEFF')?.trim()
             return cut?.takeIf { it.isNotEmpty() } ?: trimmed.ifEmpty { "未命名模块" }
         }
@@ -1003,8 +1092,18 @@ internal class SchoolApiClient(
                 cjztkz = extractHiddenInput(html, "cjztkz"),
                 cjzt = extractHiddenInput(html, "cjzt"),
             )
+            val xxdm = extractHiddenInput(html, "xxdm").ifEmpty { extractHiddenInput(html, "hidxxdm") }
+            val isJspInnovationBranch = html.contains("cxcyqkxfyq") && (
+                html.contains("swsjxx") || JSP_XXDM_BRANCH_REGEX.containsMatchIn(html)
+                )
             var hasOutside = OUTSIDE_MARKER_REGEX.containsMatchIn(html)
-            var hasInnovation = INNOVATION_MARKER_REGEX.containsMatchIn(html)
+            val hasInnovationMarker = INNOVATION_MARKER_REGEX.containsMatchIn(html)
+            val hasInnovationTbody = INNOVATION_TBODY_REGEX.containsMatchIn(html)
+            var hasInnovation = when {
+                hasInnovationTbody -> true
+                isJspInnovationBranch -> hasInnovationMarker && (xxdm == "10005" || xxdm == "10144" || xxdm == "10346")
+                else -> hasInnovationMarker
+            }
 
             val tokens = LI_TOKEN_REGEX.findAll(html).toList()
             val nodes = ArrayList<ParsedAcademicNode>()
@@ -1045,7 +1144,7 @@ internal class SchoolApiClient(
                     continue
                 }
                 if (id == "cxcyqkxfyq") {
-                    hasInnovation = true
+                    if (!isJspInnovationBranch) hasInnovation = true
                     stack.add(null)
                     continue
                 }
@@ -1068,7 +1167,12 @@ internal class SchoolApiClient(
                     )
                     val window = if (limit > afterClose) html.substring(afterClose, limit) else ""
                     APPEND_TO_REGEX.find(window)?.groupValues?.get(1)?.takeIf {
-                        it.isNotEmpty() && it != id && it != "jxdyq" && it != "qtkcxfyq" && it != "cxcyqkxfyq"
+                        it.isNotEmpty() &&
+                            it != id &&
+                            it != "jxdyq" &&
+                            it != "qtkcxfyq" &&
+                            it != "cxcyqkxfyq" &&
+                            !it.endsWith("start", ignoreCase = true)
                     }
                 } else {
                     null
@@ -1122,10 +1226,29 @@ internal class SchoolApiClient(
                 stack.add(id)
             }
 
+            val sanitizedNodes = nodes.map { node ->
+                if (node.parentId != null && node.parentId !in seenIds) {
+                    ParsedAcademicNode(
+                        id = node.id,
+                        parentId = null,
+                        label = node.label,
+                        relationCode = node.relationCode,
+                        courseAttr = node.courseAttr,
+                        isLeaf = node.isLeaf,
+                        requiredCredits = node.requiredCredits,
+                        earnedCredits = node.earnedCredits,
+                        passedFlag = node.passedFlag,
+                        courseGroups = node.courseGroups,
+                    )
+                } else {
+                    node
+                }
+            }
+
             return ParsedAcademicIndex(
                 generatedAt = generatedAt,
                 summaryCounts = summaryCounts,
-                nodes = nodes,
+                nodes = sanitizedNodes,
                 hasOutside = hasOutside,
                 hasInnovation = hasInnovation,
                 hidden = hidden,

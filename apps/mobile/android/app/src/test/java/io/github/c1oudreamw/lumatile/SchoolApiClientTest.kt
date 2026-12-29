@@ -483,6 +483,75 @@ class SchoolApiClientTest {
     }
 
     @Test
+    fun creditApiParsesJspConcatLabelsAppendToGroupsSchoolBranchesAndStripsStartId() {
+        fun jspTemplate(xxdm: String): String = """
+            <html><body>
+              <input type="hidden" name="xxdm" value="$xxdm">
+              <input type="hidden" id="xh_id" value="SECRET_XH">
+              <script>
+                ${'$'}("<ul id='ul'><li id='liROOT1' fxfyqjd_id='' xfyqjd_id='ROOT1' sfmjd='0'><div class='title' xfyqjd_id='ROOT1' sfmjd='0'><p class='title1' id='pROOT1' yxxf='8.0' yqzdxf='10' sftg='0'>" +
+                  "主修&nbsp;" + ${'$'}.i18n.get('yqxf') + ":10.0</p></div><div class='more_con' id='kcxxROOT1'></div></li></ul>").appendTo(${'$'}("#ul2024000001start"));
+                ${'$'}("<ul id='ulROOT1'><li id='liLEAF1' fxfyqjd_id='ROOT1' xfyqjd_id='LEAF1' sfmjd='1'><div class='title' xfyqjd_id='LEAF1' jdkcsx='1' sfmjd='1'><p class='title1' id='pLEAF1' yxxf='6.0' yqzdxf='6' sftg='1'>" +
+                  "公共基础必修课&nbsp;" + ${'$'}.i18n.get('yqxf') + ":6.0</p></div><div class='more_con' id='kcxxLEAF1'></div></li></ul>").appendTo(${'$'}("#liROOT1"));
+                ${'$'}("<ul id='ulROOT1'><li id='liLEAF2' fxfyqjd_id='ROOT1' xfyqjd_id='LEAF2' sfmjd='1'><div class='title' xfyqjd_id='LEAF2' jdkcsx='4' sfmjd='1'><p class='title1' id='pLEAF2' yxxf='2.0' yqzdxf='4' sftg='0'>" +
+                  "其他模块&nbsp;" + ${'$'}.i18n.get('yqxf') + ":4.0</p></div><div class='more_con' id='kcxxLEAF2'></div></li></ul>").appendTo(${'$'}("#liROOT1"));
+                var name = getJdsxName('4');
+                ${'$'}("<table class='table'><thead>" +
+                  "<tr>" + name + ":体育类,自然科学类,人文社科类 </tr>" +
+                  "<tr><th>修读状态</th></tr></thead><tbody id='tbodyLEAF2'></tbody></table>").appendTo(${'$'}("#kcxxLEAF2"));
+                if (${'$'}("#xxdm").val() == '10005' || ${'$'}("#xxdm").val() == '10144') {
+                  ${'$'}("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况</p></div></li>").appendTo(${'$'}("#ul2024000001start"));
+                } else {
+                  ${'$'}("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况" + ${'$'}.i18n.get('swsjxx') + "</p></div></li>").appendTo(${'$'}("#ul2024000001start"));
+                }
+                ${'$'}("<li id='liqtkcxfyq'><div class='title' xfyqjd_id='qtkcxfyq'><p id='pqtkcxfyq'>其他课程</p></div></li>").appendTo(${'$'}("#ul2024000001start"));
+              </script>
+            </body></html>
+        """.trimIndent()
+
+        val parsedQlu = SchoolApiClient.parseAcademicProgressIndexHtml(jspTemplate("10431"))
+        assertEquals(3, parsedQlu.nodes.size)
+        assertEquals("主修", parsedQlu.nodes[0].label)
+        assertEquals(null, parsedQlu.nodes[0].parentId)
+        assertEquals("公共基础必修课", parsedQlu.nodes[1].label)
+        assertEquals("ROOT1", parsedQlu.nodes[1].parentId)
+        assertEquals("其他模块", parsedQlu.nodes[2].label)
+        assertEquals(listOf("体育类", "自然科学类", "人文社科类"), parsedQlu.nodes[2].courseGroups)
+        assertTrue(parsedQlu.hasOutside)
+        assertFalse(parsedQlu.hasInnovation)
+
+        val parsed10005 = SchoolApiClient.parseAcademicProgressIndexHtml(jspTemplate("10005"))
+        assertTrue(parsed10005.hasInnovation)
+
+        val singleQuoteHtml = """<li id="liSQ" xfyqjd_id="SQ"><p id="pSQ">' + '安全教育模块&nbsp;' + ${'$'}.i18n.get('yqxf')</p></li>"""
+        assertEquals("安全教育模块", SchoolApiClient.parseAcademicProgressIndexHtml(singleQuoteHtml).nodes[0].label)
+        val bareQuoteHtml = """<li id="liSQ2" xfyqjd_id="SQ2"><p id="pSQ2">'艺术体育模块' + ${'$'}.i18n.get('yqxf')</p></li>"""
+        assertEquals("艺术体育模块", SchoolApiClient.parseAcademicProgressIndexHtml(bareQuoteHtml).nodes[0].label)
+
+        val isolatedHtml = """
+            <div id="kcxxN1"></div>
+            <div id="kcxxN2"></div>
+            <div id="kcxxN3"><table><thead><tr>课程组: 艺术类、自然科学类</tr></thead></table></div>
+            <script>
+              var name = getJdsxName('4');
+              ${'$'}("<tr>" + name + ":人文社科类</tr>").appendTo (${'$'}("#kcxxN1"));
+              ${'$'}("<tr><th>修读状态</th></tr>").appendTo(${'$'}("#kcxxN2"));
+              var name = '其他标题';
+              ${'$'}("<tr>" + name + ":不应捕获</tr>").appendTo(${'$'}("#kcxxN4"));
+            </script>
+        """.trimIndent()
+        val groups = SchoolApiClient.extractCourseGroupsMap(isolatedHtml)
+        assertEquals(listOf("人文社科类"), groups["N1"])
+        assertEquals(null, groups["N2"])
+        assertEquals(listOf("艺术类", "自然科学类"), groups["N3"])
+
+        val tbodyHtml = """<input type="hidden" name="xxdm" value="10431"><p>尚无数据信息</p><tbody id="tbodycxcyqkxfyq"></tbody>"""
+        assertTrue(SchoolApiClient.parseAcademicProgressIndexHtml(tbodyHtml).hasInnovation)
+        val scriptOnly10005 = """<input type="hidden" name="xxdm" value="10005"><script>var k='cxcyqkxfyq'; var s='swsjxx';</script>"""
+        assertFalse(SchoolApiClient.parseAcademicProgressIndexHtml(scriptOnly10005).hasInnovation)
+    }
+
+    @Test
     fun creditReportDistinguishesPartialWarningAllLeafFailureHttp904AndGradeFallback() {
         val twoLeafHtml = """
             <li id="liR" xfyqjd_id="R" fxfyqjd_id="" sfmjd="0"><div class="title" xfyqjd_id="R"><p id="pR" yqzdxf="4" yxxf="2">主修</p></div>

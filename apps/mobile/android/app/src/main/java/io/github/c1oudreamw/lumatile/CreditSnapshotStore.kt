@@ -178,7 +178,7 @@ internal class CreditSnapshotStore(
             }
 
             val seenIds = HashSet<String>()
-            val nodes = ArrayList<Map<String, Any?>>(rawNodes.size)
+            val nodes = ArrayList<MutableMap<String, Any?>>(rawNodes.size)
             for (entry in rawNodes) {
                 val node = JsonCodec.asMap(entry) ?: continue
                 val id = JsonCodec.asTrimmedString(node["id"])
@@ -215,6 +215,13 @@ internal class CreditSnapshotStore(
             }
             if (nodes.isEmpty()) {
                 throw IOException("未解析到有效的培养方案节点")
+            }
+            // 清理指向未知/外部容器节点（如 ul<xh_id>start）的悬空 parentId，防止学号标识落盘。
+            for (node in nodes) {
+                val parentId = node["parentId"] as? String
+                if (parentId != null && parentId !in seenIds) {
+                    node["parentId"] = null
+                }
             }
             // 校验 parentId 不存在循环引用，防止坏快照落盘后每次打开页面静默失败。
             val parentMap = LinkedHashMap<String, String?>(nodes.size)
