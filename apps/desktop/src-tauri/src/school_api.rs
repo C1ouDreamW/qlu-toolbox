@@ -196,6 +196,9 @@ pub enum ApiOutcome {
         capture: Value,
         directory: PathBuf,
     },
+    NeedsLogin {
+        reason: String,
+    },
     FallbackToWebView {
         reason: String,
     },
@@ -235,10 +238,11 @@ impl ApiSession {
         origins: ApiOrigins,
         vault: SessionVault,
         vault_epoch: u64,
+        initial_jar: Option<CookieJar>,
         keep_login: bool,
         cancel: CancelToken,
     ) -> Result<Self, String> {
-        let jar = vault.load().unwrap_or_else(|_| CookieJar::new());
+        let jar = initial_jar.unwrap_or_else(|| vault.load().unwrap_or_else(|_| CookieJar::new()));
         let mut builder = Client::builder()
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
             .timeout(REQUEST_TIMEOUT)
@@ -595,10 +599,12 @@ fn value_as_trimmed_string(value: Option<&Value>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_task(
     request: &Request,
     vault: SessionVault,
     vault_epoch: u64,
+    initial_jar: Option<CookieJar>,
     credit_store: CreditRulesStore,
     keep_login: bool,
     cancel: CancelToken,
@@ -609,6 +615,7 @@ pub async fn run_task(
         request,
         vault,
         vault_epoch,
+        initial_jar,
         credit_store,
         keep_login,
         cancel,
@@ -623,12 +630,13 @@ async fn run_task_with_origins(
     request: &Request,
     vault: SessionVault,
     vault_epoch: u64,
+    initial_jar: Option<CookieJar>,
     credit_store: CreditRulesStore,
     keep_login: bool,
     cancel: CancelToken,
     on_progress: &mut impl FnMut(ProgressUpdate),
 ) -> ApiOutcome {
-    let mut session = match ApiSession::new(origins, vault, vault_epoch, keep_login, cancel) {
+    let mut session = match ApiSession::new(origins, vault, vault_epoch, initial_jar, keep_login, cancel) {
         Ok(session) => session,
         Err(reason) => return ApiOutcome::FallbackToWebView { reason },
     };
@@ -643,8 +651,8 @@ async fn run_task_with_origins(
             outcome
         }
         Err(RequestError::Cancelled) => ApiOutcome::Cancelled,
-        Err(RequestError::SessionExpired) => ApiOutcome::FallbackToWebView {
-            reason: "本地登录态已失效，正在打开教务窗口登录".into(),
+        Err(RequestError::SessionExpired) => ApiOutcome::NeedsLogin {
+            reason: "本地登录态已失效，请在教务窗口登录后自动继续快速接口".into(),
         },
         Err(RequestError::RateLimited) => ApiOutcome::FallbackToWebView {
             reason: "教务系统触发限流（HTTP 904），正在切换浏览器通道".into(),
@@ -1552,6 +1560,7 @@ mod tests {
             }),
             vault,
             epoch,
+            None,
             credit,
             true,
             cancel,
@@ -1638,6 +1647,7 @@ mod tests {
             }),
             vault.clone(),
             epoch,
+            None,
             credit,
             true,
             cancel,
@@ -1681,6 +1691,7 @@ mod tests {
             }),
             vault.clone(),
             epoch,
+            None,
             credit.clone(),
             true,
             cancel,
@@ -1699,6 +1710,7 @@ mod tests {
             }),
             vault,
             epoch,
+            None,
             credit,
             true,
             cancel,
@@ -1731,6 +1743,7 @@ mod tests {
             }),
             vault.clone(),
             epoch,
+            None,
             credit.clone(),
             true,
             cancel,
@@ -1763,12 +1776,13 @@ mod tests {
             }),
             vault.clone(),
             epoch,
+            None,
             credit.clone(),
             true,
             cancel,
             &mut |_| {},
         ));
-        assert!(matches!(outcome, ApiOutcome::FallbackToWebView { .. }));
+        assert!(matches!(outcome, ApiOutcome::NeedsLogin { .. }));
 
         let bad_export = MockServer::start(|_| MockResponse::json(r#"{"error":"not excel"}"#));
         let (_, cancel) = CancelHandle::pair();
@@ -1781,12 +1795,59 @@ mod tests {
             }),
             vault,
             epoch,
+            None,
             credit,
             true,
             cancel,
             &mut |_| {},
         ));
         assert!(matches!(outcome, ApiOutcome::FallbackToWebView { .. }));
+    }
+
+    #[test]
+    fn uses_in_memory_initial_jar_without_persisting_when_keep_login_is_false() {
+        let dir = TempDir::new().unwrap();
+        let (vault, credit) = fixture(&dir);
+        let mut jar = CookieJar::new();
+        jar.upsert(StoredCookie {
+            name: "JSESSIONID".into(),
+            value: "mem-sid".into(),
+            domain: ACADEMIC_DOMAIN.into(),
+            path: "/jwglxt".into(),
+            http_only: true,
+            secure: true,
+            same_site: None,
+            is_session: true,
+            expires_at: None,
+            captured_at: 1_700_000_000,
+        });
+        let server = MockServer::start(|req| {
+            if req.target.contains("xskbcx_cxXsgrkb.html") {
+                assert_eq!(req.header("cookie"), Some("JSESSIONID=mem-sid"));
+                return MockResponse::json(
+                    r#"{"xsxx":{"XNM":"2026","XQM":"3"},"kbList":[{"kcmc":"网络原理","xqj":"1","jcs":"1-2","zcd":"1-16周"}],"sjkList":[]}"#,
+                );
+            }
+            MockResponse::json("{}")
+        });
+        let epoch = vault.current_epoch();
+        let (_guard, cancel) = CancelHandle::pair();
+        let outcome = block_on(run_task_with_origins(
+            test_origins(&server.origin, "http://127.0.0.1:9"),
+            &Request::Schedule(ScheduleOptions {
+                academic_year: Some("2026-2027".into()),
+                semester: Some("3".into()),
+            }),
+            vault.clone(),
+            epoch,
+            Some(jar),
+            credit,
+            false,
+            cancel,
+            &mut |_| {},
+        ));
+        assert!(matches!(outcome, ApiOutcome::Success(_)));
+        assert!(!vault.path.exists());
     }
 
     #[test]
@@ -1840,6 +1901,7 @@ mod tests {
             }),
             vault,
             epoch,
+            None,
             credit,
             true,
             cancel,
@@ -1905,6 +1967,7 @@ mod tests {
             &Request::Credit,
             vault,
             epoch,
+            None,
             credit.clone(),
             true,
             cancel,
@@ -1951,6 +2014,7 @@ mod tests {
             &Request::Credit,
             vault,
             epoch,
+            None,
             credit,
             true,
             cancel,

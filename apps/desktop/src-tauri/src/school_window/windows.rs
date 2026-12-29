@@ -69,18 +69,16 @@ pub(super) fn inject_cookies(
     Ok(())
 }
 
-pub(super) fn capture_cookies(
+pub(super) fn collect_cookies(
     view: &wry::WebView,
-    vault: SessionVault,
-    vault_epoch: u64,
-    on_done: impl FnOnce() + 'static,
+    on_done: impl FnOnce(Vec<StoredCookie>) + 'static,
 ) {
     let browser = view.webview();
     let on_done = std::cell::RefCell::new(Some(on_done));
     let Ok(manager) = (unsafe { browser.cast::<ICoreWebView2_2>().and_then(|v| v.CookieManager()) })
     else {
         if let Some(callback) = on_done.borrow_mut().take() {
-            callback();
+            callback(Vec::new());
         }
         return;
     };
@@ -88,12 +86,12 @@ pub(super) fn capture_cookies(
     let on_done_err = std::rc::Rc::clone(&on_done_cb);
     let handler = GetCookiesCompletedHandler::create(Box::new(
         move |status: ::windows::core::Result<()>, list: Option<ICoreWebView2CookieList>| {
+            let mut collected = Vec::new();
             if status.is_ok() {
                 if let Some(list) = list {
                     let now = Utc::now().timestamp();
                     let mut count = 0u32;
                     if unsafe { list.Count(&mut count) }.is_ok() {
-                        let mut collected = Vec::new();
                         for index in 0..count {
                             if let Ok(cookie) = unsafe { list.GetValueAtIndex(index) } {
                                 if let Some(item) = webview2_cookie_to_stored(&cookie, now) {
@@ -101,14 +99,11 @@ pub(super) fn capture_cookies(
                                 }
                             }
                         }
-                        if !collected.is_empty() {
-                            let _ = vault.merge_and_save_if_epoch(collected, vault_epoch);
-                        }
                     }
                 }
             }
             if let Some(callback) = on_done_cb.borrow_mut().take() {
-                callback();
+                callback(collected);
             }
             Ok(())
         },
@@ -116,9 +111,23 @@ pub(super) fn capture_cookies(
     // 传入空 URI 获取全部 Cookie（避免仅按 origin 查询漏掉 Path=/jwglxt 的 JSESSIONID），再由白名单域名严格过滤。
     if unsafe { manager.GetCookies(&HSTRING::from(""), &handler) }.is_err() {
         if let Some(callback) = on_done_err.borrow_mut().take() {
-            callback();
+            callback(Vec::new());
         }
     }
+}
+
+pub(super) fn capture_cookies(
+    view: &wry::WebView,
+    vault: SessionVault,
+    vault_epoch: u64,
+    on_done: impl FnOnce() + 'static,
+) {
+    collect_cookies(view, move |collected| {
+        if !collected.is_empty() {
+            let _ = vault.merge_and_save_if_epoch(collected, vault_epoch);
+        }
+        on_done();
+    });
 }
 
 fn webview2_cookie_to_stored(cookie: &ICoreWebView2Cookie, now: i64) -> Option<StoredCookie> {

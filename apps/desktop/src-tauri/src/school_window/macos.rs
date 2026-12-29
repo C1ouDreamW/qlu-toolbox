@@ -423,11 +423,9 @@ pub(super) fn inject_cookies_and_notify(
     }
 }
 
-pub(super) fn capture_cookies(
+pub(super) fn collect_cookies(
     view: &wry::WebView,
-    vault: SessionVault,
-    vault_epoch: u64,
-    on_done: impl FnOnce() + 'static,
+    on_done: impl FnOnce(Vec<StoredCookie>) + 'static,
 ) {
     use wry::WebViewExtMacOS;
 
@@ -443,16 +441,27 @@ pub(super) fn capture_cookies(
                 collected.push(stored);
             }
         }
-        if !collected.is_empty() {
-            let _ = vault.merge_and_save_if_epoch(collected, vault_epoch);
-        }
         if let Some(callback) = on_done.borrow_mut().take() {
-            callback();
+            callback(collected);
         }
     });
     unsafe {
         store.getAllCookies(&handler);
     }
+}
+
+pub(super) fn capture_cookies(
+    view: &wry::WebView,
+    vault: SessionVault,
+    vault_epoch: u64,
+    on_done: impl FnOnce() + 'static,
+) {
+    collect_cookies(view, move |collected| {
+        if !collected.is_empty() {
+            let _ = vault.merge_and_save_if_epoch(collected, vault_epoch);
+        }
+        on_done();
+    });
 }
 
 fn stored_to_ns_cookie(cookie: &StoredCookie) -> Option<Retained<NSHTTPCookie>> {

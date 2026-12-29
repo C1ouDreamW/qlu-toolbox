@@ -10,7 +10,7 @@ use crate::{
     crypto::CryptoBox,
     identity::AppPaths,
     school_api::{self, ApiOutcome, CancelHandle},
-    session_vault::SessionVault,
+    session_vault::{CookieJar, SessionVault},
     storage::{CreditRulesStore, TaskEnd, TaskStore},
     workbook::{self, MAX_WORKBOOK_BYTES},
 };
@@ -251,12 +251,21 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WebViewMode {
+    /// 仅作为快速接口通道获取登录态使用；登录成功后立刻回采 Cookie、关闭窗口并自动切回纯接口。
+    LoginForApi,
+    /// 完整浏览器兜底/手动通道。
+    FullWorkflow,
+}
+
 struct Session {
     view: WebView,
     #[cfg(target_os = "macos")]
     navigation: objc2::rc::Retained<macos::NavigationHandler>,
     window: Window,
     request: Request,
+    mode: WebViewMode,
     phase: Phase,
     gate: Gate,
     task_id: String,
@@ -264,6 +273,8 @@ struct Session {
     last_page: Option<Url>,
     native_download: Option<(Uuid, PathBuf, PayloadKind)>,
     temp: TempDir,
+    paths: AppPaths,
+    crypto: CryptoBox,
     task_store: TaskStore,
     credit_store: CreditRulesStore,
     vault: SessionVault,
@@ -357,11 +368,31 @@ pub fn start_task(
         id
     };
 
-    if preferred_channel == "webview" || !keep {
-        let reason = if preferred_channel == "webview" {
-            "已按设置使用教务浏览器通道"
+    if preferred_channel == "webview" {
+        if let Err(error) = start_webview_with_task(
+            app,
+            paths,
+            tasks.clone(),
+            vault,
+            crypto,
+            request,
+            keep,
+            WebViewMode::FullWorkflow,
+            task_id.clone(),
+            Some("已按设置使用教务浏览器通道"),
+        ) {
+            let _ = tasks.finish(&task_id, TaskEnd::Failed, "", &error);
+            release_active_task(&task_id);
+            return Err(error);
+        }
+        return Ok(task_id);
+    }
+
+    if !keep || !vault.has_usable_cookies() {
+        let reason = if !keep {
+            "请在教务窗口完成登录，登录后将自动继续快速接口（本次不保存登录态）"
         } else {
-            "未开启保留登录态，正在打开教务窗口登录"
+            "本地暂无可用登录态，请在教务窗口登录后自动继续快速接口"
         };
         if let Err(error) = start_webview_with_task(
             app,
@@ -371,6 +402,7 @@ pub fn start_task(
             crypto,
             request,
             keep,
+            WebViewMode::LoginForApi,
             task_id.clone(),
             Some(reason),
         ) {
@@ -381,30 +413,42 @@ pub fn start_task(
         return Ok(task_id);
     }
 
-    if !vault.has_usable_cookies() {
-        if let Err(error) = start_webview_with_task(
-            app,
-            paths,
-            tasks.clone(),
-            vault,
-            crypto,
-            request,
-            keep,
-            task_id.clone(),
-            Some("本地暂无可用登录态，正在打开教务窗口登录"),
-        ) {
-            let _ = tasks.finish(&task_id, TaskEnd::Failed, "", &error);
-            release_active_task(&task_id);
-            return Err(error);
-        }
-        return Ok(task_id);
-    }
+    let vault_epoch = vault.current_epoch();
+    spawn_api_task(
+        app,
+        paths,
+        tasks,
+        vault,
+        vault_epoch,
+        crypto,
+        request,
+        keep,
+        task_id.clone(),
+        None,
+        true,
+    )?;
+    Ok(task_id)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_api_task(
+    app: &AppHandle,
+    paths: &AppPaths,
+    tasks: TaskStore,
+    vault: SessionVault,
+    vault_epoch: u64,
+    crypto: CryptoBox,
+    request: Request,
+    keep: bool,
+    task_id: String,
+    initial_jar: Option<CookieJar>,
+    allow_login_handoff: bool,
+) -> Result<(), String> {
+    let (_, _, event_name) = request.metadata();
     let (cancel_handle, cancel_token) = CancelHandle::pair();
     let cancel_observer = cancel_token.clone();
     let credit_store = CreditRulesStore::new(paths, crypto.clone());
     let credit_dir = credit_store.directory.clone();
-    let vault_epoch = vault.current_epoch();
     {
         let mut slot = active_task()
             .lock()
@@ -428,6 +472,7 @@ pub fn start_task(
             &request,
             vault_worker.clone(),
             vault_epoch,
+            initial_jar,
             credit_store,
             keep,
             cancel_token,
@@ -535,6 +580,75 @@ pub fn start_task(
                     }
                 });
             }
+            ApiOutcome::NeedsLogin { reason } => {
+                let target_mode = if allow_login_handoff {
+                    WebViewMode::LoginForApi
+                } else {
+                    WebViewMode::FullWorkflow
+                };
+                if cancel_observer.is_cancelled() {
+                    let _ = tasks.finish(&task_id_worker, TaskEnd::Cancelled, "", "操作已取消");
+                    emit_task_event(
+                        &app_handle,
+                        event_name,
+                        &task_id_worker,
+                        json!({"type": "cancelled", "channel": "api", "message": "操作已取消"}),
+                    );
+                    release_active_task(&task_id_worker);
+                    return;
+                }
+                if let Ok(mut slot) = active_task().lock() {
+                    if matches!(
+                        slot.as_ref(),
+                        Some(ActiveTask::Api { task_id: id, .. }) if id == &task_id_worker
+                    ) {
+                        *slot = Some(ActiveTask::WebView {
+                            task_id: task_id_worker.clone(),
+                            event_name,
+                            task_store: tasks.clone(),
+                        });
+                    } else {
+                        return;
+                    }
+                }
+                emit_task_event(
+                    &app_handle,
+                    event_name,
+                    &task_id_worker,
+                    json!({
+                        "type": "status",
+                        "channel": "webview",
+                        "stage": "login",
+                        "message": reason,
+                    }),
+                );
+                let app_main = app_handle.clone();
+                let app_for_start = app_handle.clone();
+                let tid = task_id_worker.clone();
+                let _ = app_main.run_on_main_thread(move || {
+                    if let Err(error) = start_webview_with_task(
+                        &app_for_start,
+                        &paths_cloned,
+                        tasks.clone(),
+                        vault_worker,
+                        crypto,
+                        request,
+                        keep,
+                        target_mode,
+                        tid.clone(),
+                        Some(&reason),
+                    ) {
+                        let _ = tasks.finish(&tid, TaskEnd::Failed, "", &error);
+                        emit_task_event(
+                            &app_for_start,
+                            event_name,
+                            &tid,
+                            json!({"type": "error", "channel": "webview", "message": error}),
+                        );
+                        release_active_task(&tid);
+                    }
+                });
+            }
             ApiOutcome::FallbackToWebView { reason } => {
                 if cancel_observer.is_cancelled() {
                     let _ = tasks.finish(&task_id_worker, TaskEnd::Cancelled, "", "操作已取消");
@@ -584,6 +698,7 @@ pub fn start_task(
                         crypto,
                         request,
                         keep,
+                        WebViewMode::FullWorkflow,
                         tid.clone(),
                         Some(&reason),
                     ) {
@@ -621,7 +736,7 @@ pub fn start_task(
         }
     });
 
-    Ok(task_id)
+    Ok(())
 }
 
 #[cfg(debug_assertions)]
@@ -646,6 +761,7 @@ fn start_webview_with_task(
     crypto: CryptoBox,
     request: Request,
     keep: bool,
+    mode: WebViewMode,
     task_id: String,
     initial_note: Option<&str>,
 ) -> Result<(), String> {
@@ -772,6 +888,7 @@ fn start_webview_with_task(
         navigation,
         window,
         request,
+        mode,
         phase: Phase::Login,
         gate: Gate::new(Instant::now() + Duration::from_secs(300)),
         task_id,
@@ -779,6 +896,8 @@ fn start_webview_with_task(
         last_page: None,
         native_download: None,
         temp,
+        paths: paths.clone_paths(),
+        crypto: crypto.clone(),
         task_store: tasks,
         credit_store: CreditRulesStore::new(paths, crypto),
         vault,
@@ -842,6 +961,11 @@ fn event_queue(app: &AppHandle, id: Uuid) -> mpsc::SyncSender<NativeEvent> {
     sender
 }
 
+enum DispatchAction {
+    Finish(TaskEnd, Value),
+    HandoffLoginToApi,
+}
+
 fn dispatch(id: Uuid, event: NativeEvent) {
     let outcome = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -877,7 +1001,7 @@ fn dispatch(id: Uuid, event: NativeEvent) {
             }
             #[cfg(target_os = "macos")]
             NativeEvent::ScriptFailure(_, _) => Ok(None),
-            NativeEvent::Closed => Ok(Some((
+            NativeEvent::Closed => Ok(Some(DispatchAction::Finish(
                 TaskEnd::Interrupted,
                 json!({"message": "教务窗口已关闭"}),
             ))),
@@ -886,13 +1010,185 @@ fn dispatch(id: Uuid, event: NativeEvent) {
         })
     });
     match outcome {
-        Some(Ok(Some((status, event)))) => finish_current(id, status, event),
+        Some(Ok(Some(DispatchAction::Finish(status, event)))) => finish_current(id, status, event),
+        Some(Ok(Some(DispatchAction::HandoffLoginToApi))) => handoff_login_to_api(id),
         Some(Err(message)) => finish_current(id, TaskEnd::Failed, json!({"message": message})),
         _ => {}
     }
 }
 
-type Outcome = Result<Option<(TaskEnd, Value)>, String>;
+type Outcome = Result<Option<DispatchAction>, String>;
+
+fn handoff_login_to_api(id: Uuid) {
+    let session = SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|session| session.session_id == id)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    let Some(session) = session else {
+        return;
+    };
+    let app = session.window.app_handle().clone();
+    let app_for_cb = app.clone();
+    let app_for_timeout = app.clone();
+    let event_name = session.request.metadata().2;
+    let task_id = session.task_id.clone();
+    let paths = session.paths.clone_paths();
+    let crypto = session.crypto.clone();
+    let tasks = session.task_store.clone();
+    let request = session.request.clone();
+    let vault = session.vault.clone();
+    let vault_epoch = session.vault_epoch;
+    let keep_login = session.keep_login;
+    let window = session.window.clone();
+    let Session {
+        view,
+        #[cfg(target_os = "macos")]
+        navigation,
+        temp,
+        ..
+    } = session;
+    #[cfg(target_os = "macos")]
+    navigation.cancel_download(temp);
+    #[cfg(not(target_os = "macos"))]
+    drop(temp);
+
+    // 立刻隐藏登录窗口，只留快速接口状态条，避免用户再看到跳转页。
+    let _ = window.hide();
+    emit_task_event(
+        &app,
+        event_name,
+        &task_id,
+        json!({
+            "type": "status",
+            "channel": "api",
+            "stage": "environment",
+            "message": "登录成功，正在切换快速接口拉取数据…",
+        }),
+    );
+
+    let drop_id = Uuid::new_v4();
+    let handled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handled_cb = std::sync::Arc::clone(&handled);
+    let handled_timeout = std::sync::Arc::clone(&handled);
+    let task_id_timeout = task_id.clone();
+    let tasks_timeout = tasks.clone();
+    let app_for_timeout_err = app.clone();
+    let on_collected = move |collected: Vec<crate::session_vault::StoredCookie>| {
+        let _ = app_for_cb.run_on_main_thread(move || {
+            if handled_cb.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            drop_pending_by_id(drop_id);
+            let still_active = active_task().lock().is_ok_and(|slot| {
+                matches!(
+                    slot.as_ref(),
+                    Some(ActiveTask::WebView { task_id: current, .. }) if current == &task_id
+                )
+            });
+            if !still_active {
+                return;
+            }
+            let now = chrono::Utc::now().timestamp();
+            let mut jar = if keep_login && vault.can_persist(vault_epoch) {
+                vault.load().unwrap_or_else(|_| CookieJar::new())
+            } else {
+                CookieJar::new()
+            };
+            jar.merge(collected, now);
+            if keep_login && vault.can_persist(vault_epoch) {
+                let _ = vault.save_if_epoch(&jar, vault_epoch);
+            }
+            if jar.has_usable_cookies(now) {
+                if let Err(error) = spawn_api_task(
+                    &app,
+                    &paths,
+                    tasks.clone(),
+                    vault,
+                    vault_epoch,
+                    crypto,
+                    request,
+                    keep_login,
+                    task_id.clone(),
+                    Some(jar),
+                    false,
+                ) {
+                    let _ = tasks.finish(&task_id, TaskEnd::Failed, "", &error);
+                    emit_task_event(
+                        &app,
+                        event_name,
+                        &task_id,
+                        json!({"type": "error", "channel": "api", "message": error}),
+                    );
+                    release_active_task(&task_id);
+                }
+            } else {
+                let reason = "未能读取到登录态，请在教务窗口继续操作";
+                if let Err(error) = start_webview_with_task(
+                    &app,
+                    &paths,
+                    tasks.clone(),
+                    vault,
+                    crypto,
+                    request,
+                    keep_login,
+                    WebViewMode::FullWorkflow,
+                    task_id.clone(),
+                    Some(reason),
+                ) {
+                    let _ = tasks.finish(&task_id, TaskEnd::Failed, "", &error);
+                    emit_task_event(
+                        &app,
+                        event_name,
+                        &task_id,
+                        json!({"type": "error", "channel": "webview", "message": error}),
+                    );
+                    release_active_task(&task_id);
+                }
+            }
+        });
+    };
+
+    #[cfg(target_os = "macos")]
+    macos::collect_cookies(&view, on_collected);
+    #[cfg(target_os = "windows")]
+    windows::collect_cookies(&view, on_collected);
+
+    PENDING_DROP_COUNT.fetch_add(1, Ordering::AcqRel);
+    PENDING_DROP.with(|slot| slot.borrow_mut().push((drop_id, view, window)));
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = app_for_timeout.run_on_main_thread(move || {
+            if handled_timeout.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            drop_pending_by_id(drop_id);
+            let still_active = active_task().lock().is_ok_and(|slot| {
+                matches!(
+                    slot.as_ref(),
+                    Some(ActiveTask::WebView { task_id: current, .. }) if current == &task_id_timeout
+                )
+            });
+            if still_active {
+                let message = "读取登录态超时，请重试";
+                let _ = tasks_timeout.finish(&task_id_timeout, TaskEnd::Failed, "", message);
+                emit_task_event(
+                    &app_for_timeout_err,
+                    event_name,
+                    &task_id_timeout,
+                    json!({"type": "error", "channel": "api", "message": message}),
+                );
+                release_active_task(&task_id_timeout);
+            }
+        });
+    });
+}
 
 fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
     let session = SESSION.with(|slot| {
@@ -1343,6 +1639,9 @@ impl Session {
         }
         match message {
             Message::LoggedIn if self.phase == Phase::Login => {
+                if self.mode == WebViewMode::LoginForApi {
+                    return Ok(Some(DispatchAction::HandoffLoginToApi));
+                }
                 if self.keep_login {
                     self.capture_cookies_snapshot();
                 }
@@ -1558,7 +1857,7 @@ impl Session {
                 });
                 #[cfg(debug_assertions)]
                 if std::env::args().any(|arg| arg == "--school-rehearsal") {
-                    return Ok(Some((
+                    return Ok(Some(DispatchAction::Finish(
                         TaskEnd::Success,
                         json!({"message": "已接收并校验两阶段学分数据"}),
                     )));
@@ -1570,7 +1869,7 @@ impl Session {
                 return Ok(None);
             }
         };
-        Ok(Some((TaskEnd::Success, event)))
+        Ok(Some(DispatchAction::Finish(TaskEnd::Success, event)))
     }
 }
 

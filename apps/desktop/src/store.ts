@@ -93,7 +93,13 @@ async function initialize() {
     await window.lumatile.onEvent((name, payload) => {
       if (name === 'scheduleImport') {
         const event = (payload as { event: ScheduleImportEvent }).event
-        if (event.channel) state.scheduleImport.channel = event.channel
+        if (event.channel) {
+          state.scheduleImport.channel = event.channel
+          if (event.channel === 'webview' && typeof event.step !== 'number') {
+            state.scheduleImport.step = 0
+            state.scheduleImport.totalSteps = 0
+          }
+        }
         if (typeof event.step === 'number') state.scheduleImport.step = event.step
         if (typeof event.totalSteps === 'number') state.scheduleImport.totalSteps = event.totalSteps
         if (event.type === 'status' || event.type === 'log') {
@@ -126,7 +132,13 @@ async function initialize() {
       if (name === 'creditReport') {
         const message = payload as { taskId: string; event: CreditEvent }
         const event = message.event
-        if (event.channel) state.credit.channel = event.channel
+        if (event.channel) {
+          state.credit.channel = event.channel
+          if (event.channel === 'webview' && typeof event.step !== 'number') {
+            state.credit.step = 0
+            state.credit.totalSteps = 0
+          }
+        }
         if (typeof event.step === 'number') state.credit.step = event.step
         if (typeof event.totalSteps === 'number') state.credit.totalSteps = event.totalSteps
         if (event.type === 'status') {
@@ -160,7 +172,13 @@ async function initialize() {
       if (name !== 'gradeExport') return
       const message = payload as { taskId: string; event: GradeEvent }
       const event = message.event
-      if (event.channel) state.grade.channel = event.channel
+      if (event.channel) {
+        state.grade.channel = event.channel
+        if (event.channel === 'webview' && typeof event.step !== 'number') {
+          state.grade.step = 0
+          state.grade.totalSteps = 0
+        }
+      }
       if (typeof event.step === 'number') state.grade.step = event.step
       if (typeof event.totalSteps === 'number') state.grade.totalSteps = event.totalSteps
       if (event.type === 'status') {
