@@ -8,7 +8,7 @@ const repositoryDir = resolve(mobileDir, '../..')
 const compatibility = JSON.parse(await readFile(resolve(mobileDir, 'webview-compatibility.json'), 'utf8'))
 const outputDir = resolve(process.argv[2] || resolve(mobileDir, 'android/app/build/generated/webviewAssets'))
 const scriptDir = resolve(repositoryDir, 'packages/school-web')
-const entries = ['qlu-schedule-dom.js', 'credit-capture.js', 'credit-plan-observer.js', 'schedule-export-interceptor.js', 'grade-export.js']
+const entries = ['qlu-schedule-dom.js', 'credit-capture.js', 'schedule-export-interceptor.js', 'grade-export.js']
 const unsupportedRuntimeApi = /\.(?:at|findLast|findLastIndex|toSorted|toReversed|toSpliced|replaceAll)\s*\(|\bPromise\.any\s*\(|\bObject\.(?:hasOwn|groupBy)\s*\(/
 
 async function assertCompatibleSources(directory) {

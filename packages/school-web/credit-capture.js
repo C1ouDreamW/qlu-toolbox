@@ -1,11 +1,17 @@
 (() => {
-  if (window.__LUMATILE_SCHEDULE_IMPORT__?.installed) return true;
-  const state = window.__LUMATILE_SCHEDULE_IMPORT__ = { installed: true, started: false, result: null, base64: null, message: '正在读取培养方案…' };
+  if (window.__LUMATILE_SCHEDULE_IMPORT__ && window.__LUMATILE_SCHEDULE_IMPORT__.installed) return true;
+  const state = window.__LUMATILE_SCHEDULE_IMPORT__ = {
+    installed: true,
+    started: false,
+    result: null,
+    base64: null,
+    message: '正在读取学业情况页面…',
+  };
   const root = '/jwglxt/';
   const warnings = [];
-  // 学校脚本把 trim 改写成移除全部空白（与 filter/some 同一批覆盖），会毁掉要求页解析，这里手工只去 BOM 与首尾空白。
+  // 学校脚本把 trim 改写成移除全部空白（与 filter/some/every 同一批覆盖），这里手工只去 BOM 与首尾空白。
   const edgeTrim = value => {
-    const text = String(value);
+    const text = value == null ? '' : String(value);
     const length = text.length;
     let start = length && text.charCodeAt(0) === 0xFEFF ? 1 : 0;
     let end = length;
@@ -13,114 +19,459 @@
     while (end > start && text.charCodeAt(end - 1) < 33) end--;
     return start === 0 && end === length ? text : text.slice(start, end);
   };
+  const textOf = value => edgeTrim(value);
+  const parseNum = value => {
+    const text = textOf(value);
+    if (!/^\d+(?:\.\d+)?$/.test(text)) return 0;
+    const num = Number(text);
+    return Number.isFinite(num) && num >= 0 ? Math.round(num * 100) / 100 : 0;
+  };
+  const parseOptNum = value => {
+    const text = textOf(value);
+    if (!text || !/^\d+(?:\.\d+)?$/.test(text)) return null;
+    const num = Number(text);
+    return Number.isFinite(num) && num >= 0 ? Math.round(num * 100) / 100 : null;
+  };
+  const hasValue = (list, target) => {
+    for (let i = 0; i < list.length; i++) if (list[i] === target) return true;
+    return false;
+  };
+  const encodeForm = pairs => {
+    const parts = [];
+    for (let i = 0; i < pairs.length; i++) {
+      parts.push(encodeURIComponent(pairs[i][0]).replace(/%20/g, '+') + '=' + encodeURIComponent(pairs[i][1]).replace(/%20/g, '+'));
+    }
+    return parts.join('&');
+  };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
   async function request(path, body) {
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 30000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
     try {
-      const response = await fetch(root + path, { method: body ? 'POST' : 'GET', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
-        headers: { 'X-Requested-With': 'XMLHttpRequest', ...(body ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {}) }, body });
+      const headers = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (body !== null && body !== undefined) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+      }
+      const response = await fetch(root + path, {
+        method: body !== null && body !== undefined ? 'POST' : 'GET',
+        credentials: 'same-origin',
+        redirect: 'error',
+        signal: controller.signal,
+        headers,
+        body,
+      });
       if (!response.ok) throw Error('教务接口返回 HTTP ' + response.status);
       const text = await response.text();
       if (text.length > 8 * 1024 * 1024) throw Error('教务响应超过安全限制');
       return edgeTrim(text);
-    } finally { clearTimeout(timer); }
-  }
-  async function query(path, body) {
-    const items = [];
-    for (let page = 1; page <= 20; page++) {
-      const data = JSON.parse(await request(path, body + '&queryModel.showCount=1000&queryModel.currentPage=' + page));
-      // 只兼容分页信息明确为空的首个结果，不能把异常响应或缺失的后续页当作空成绩。
-      if (page === 1 && data?.items == null && [0, '0'].includes(data?.totalResult) && [0, '0'].includes(data?.totalPage)) return items;
-      if (!data || !Array.isArray(data.items)) {
-        const shape = data == null ? 'null' : Array.isArray(data) ? '数组' : typeof data;
-        const listShape = data?.items === undefined ? '缺失' : data.items === null ? 'null' : typeof data.items;
-        throw Error('教务响应格式异常（响应类型：' + shape + '，items：' + listShape + '），请重试；若仍失败，请反馈此提示');
-      }
-      // 学校覆盖了 Array.filter/some（回调先传下标），页面内必须用原生循环筛选。
-      for (const item of data.items) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) items.push(item);
-      }
-      if (data.items.length < 1000 && !(Number(data.totalPage) > page)) return items;
-      if (Number(data.totalPage) > 0 && page >= Number(data.totalPage)) return items;
+    } finally {
+      clearTimeout(timer);
     }
-    throw Error('教务记录超过安全限制，未生成不完整统计');
   }
+
+  function readHidden(name) {
+    let el = null;
+    if (document.getElementById) el = document.getElementById(name);
+    if (!el && document.querySelector) el = document.querySelector('input[name="' + name + '"]');
+    return el && el.value != null ? edgeTrim(el.value) : '';
+  }
+
+  function getAttr(el, name) {
+    if (!el || typeof el.getAttribute !== 'function') return '';
+    const value = el.getAttribute(name);
+    return value == null ? '' : edgeTrim(value);
+  }
+
+  function firstAttr(els, name) {
+    for (let i = 0; i < els.length; i++) {
+      const value = getAttr(els[i], name);
+      if (value) return value;
+    }
+    return '';
+  }
+
+  function extractSummary() {
+    let generatedAt = '';
+    const summaryCounts = {};
+    let hasCounts = false;
+    const alertBox = document.getElementById ? document.getElementById('alertBox') : null;
+    const raw = alertBox ? String(alertBox.textContent || alertBox.innerText || '') : '';
+    if (!raw) return { generatedAt, summaryCounts: undefined };
+    const timeMatch = raw.match(/统计时间\s*([^<）)\r\n]+?)\s*之前有效/);
+    if (timeMatch && timeMatch[1]) generatedAt = edgeTrim(timeMatch[1]);
+
+    const splitIndex = raw.indexOf('计划外');
+    const planText = splitIndex >= 0 ? raw.slice(0, splitIndex) : raw;
+    const outsideText = splitIndex >= 0 ? raw.slice(splitIndex) : '';
+
+    const grab = (text, regex) => {
+      const match = text.match(regex);
+      if (!match || !match[1]) return undefined;
+      const n = Number(match[1]);
+      if (!Number.isFinite(n) || n < 0) return undefined;
+      hasCounts = true;
+      return Math.round(n);
+    };
+
+    const planTotal = grab(planText, /(?:计划内)?(?:总课程|课程总数|共|总计)\s*[:：]?\s*(\d+)\s*门?/);
+    const planPassed = grab(planText, /通过\s*[:：]?\s*(\d+)/);
+    const planFailed = grab(planText, /未通过\s*[:：]?\s*(\d+)/);
+    const planUntaken = grab(planText, /未修\s*[:：]?\s*(\d+)/);
+    const planInProgress = grab(planText, /(?:在读|在修)\s*[:：]?\s*(\d+)/);
+    if (planTotal !== undefined) summaryCounts.planTotal = planTotal;
+    if (planPassed !== undefined) summaryCounts.planPassed = planPassed;
+    if (planFailed !== undefined) summaryCounts.planFailed = planFailed;
+    if (planUntaken !== undefined) summaryCounts.planUntaken = planUntaken;
+    if (planInProgress !== undefined) summaryCounts.planInProgress = planInProgress;
+
+    if (outsideText) {
+      const outsidePassed = grab(outsideText, /通过\s*[:：]?\s*(\d+)/);
+      const outsideFailed = grab(outsideText, /未通过\s*[:：]?\s*(\d+)/);
+      if (outsidePassed !== undefined) summaryCounts.outsidePassed = outsidePassed;
+      if (outsideFailed !== undefined) summaryCounts.outsideFailed = outsideFailed;
+    }
+
+    return { generatedAt, summaryCounts: hasCounts ? summaryCounts : undefined };
+  }
+
+  function extractLabel(el, titleEl, pEl) {
+    let text = '';
+    if (pEl) {
+      if (pEl.childNodes && pEl.childNodes.length) {
+        for (let i = 0; i < pEl.childNodes.length; i++) {
+          const node = pEl.childNodes[i];
+          if (node && node.nodeType === 3) {
+            const candidate = edgeTrim(node.nodeValue || '');
+            if (candidate) { text = candidate; break; }
+          }
+        }
+      }
+      if (!text) text = edgeTrim(pEl.textContent || '');
+    }
+    if (!text && titleEl) text = edgeTrim(titleEl.textContent || '');
+    if (!text && el) text = edgeTrim(el.textContent || '');
+    text = text.replace(/\u00a0/g, ' ').split('"')[0];
+    const cut = text.match(/^(.*?)(?:\s*(?:最低要求|要求学分|要求最低学分|课程总学分|已修学分|获得学分|还差|未修|通过|未通过|[:：])\s*)/);
+    if (cut && edgeTrim(cut[1])) text = edgeTrim(cut[1]);
+    return edgeTrim(text) || '未命名模块';
+  }
+
+  function extractCourseGroups(id) {
+    const groups = [];
+    const el = document.getElementById ? document.getElementById('kcxx' + id) : null;
+    if (!el) return groups;
+    const text = String(el.textContent || el.innerText || '');
+    const match = text.match(/课程组\s*[:：]\s*([^;\r\n]+)/);
+    if (!match || !match[1]) return groups;
+    const parts = match[1].split(/[,，、]/);
+    for (let i = 0; i < parts.length; i++) {
+      const value = edgeTrim(parts[i]);
+      if (value && !hasValue(groups, value)) groups.push(value);
+    }
+    return groups;
+  }
+
+  function findParentIdFromAncestors(el, selfId) {
+    let cursor = el ? el.parentElement : null;
+    while (cursor) {
+      const direct = getAttr(cursor, 'xfyqjd_id');
+      if (direct && direct !== selfId && direct !== 'qtkcxfyq' && direct !== 'cxcyqkxfyq') return direct;
+      const domId = getAttr(cursor, 'id');
+      if (domId && domId.indexOf('li') === 0 && domId.length > 2) {
+        const candidate = domId.slice(2);
+        if (candidate && candidate !== selfId && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
+      }
+      if (domId && domId.indexOf('ul') === 0 && domId.length > 2) {
+        const candidate = domId.slice(2);
+        if (candidate && candidate !== selfId && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
+      }
+      cursor = cursor.parentElement;
+    }
+    return null;
+  }
+
+  function extractTree() {
+    const elements = document.querySelectorAll ? document.querySelectorAll('li[fxfyqjd_id], li[xfyqjd_id], div.title[xfyqjd_id]') : [];
+    const nodes = [];
+    const seen = {};
+    let hasOutside = false;
+    let hasInnovation = false;
+
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      const tag = el && el.tagName ? String(el.tagName).toLowerCase() : '';
+      let titleEl = tag === 'div' ? el : null;
+      if (!titleEl && el && el.querySelector) titleEl = el.querySelector(':scope > div.title') || el.querySelector('div.title');
+      let id = getAttr(el, 'xfyqjd_id') || getAttr(titleEl, 'xfyqjd_id');
+      if (!id) {
+        const domId = getAttr(el, 'id');
+        if (domId && domId.indexOf('li') === 0) id = domId.slice(2);
+      }
+      id = edgeTrim(id);
+      if (!id) continue;
+      if (id === 'qtkcxfyq') { hasOutside = true; continue; }
+      if (id === 'cxcyqkxfyq') { hasInnovation = true; continue; }
+      if (Object.prototype.hasOwnProperty.call(seen, id)) continue;
+      seen[id] = true;
+
+      const pEl = (document.getElementById && document.getElementById('p' + id))
+        || (titleEl && titleEl.querySelector ? titleEl.querySelector('p') : null);
+      const moreEl = titleEl && titleEl.querySelector ? titleEl.querySelector('.more[jdkcsx], a[jdkcsx]') : null;
+
+      let parentId = firstAttr([el, titleEl], 'fxfyqjd_id');
+      if (!parentId || parentId === id || parentId === 'qtkcxfyq' || parentId === 'cxcyqkxfyq') {
+        parentId = findParentIdFromAncestors(el, id);
+      }
+
+      const relationCode = firstAttr([titleEl, el, pEl], 'xfyqzjdgx');
+      const courseAttr = firstAttr([titleEl, el, moreEl], 'jdkcsx');
+      const sfmjd = firstAttr([titleEl, el, pEl], 'sfmjd');
+      const leafAttr = firstAttr([titleEl, el, pEl], 'leaf');
+      const isLeaf = sfmjd ? sfmjd === '1' : leafAttr === 'true';
+      const requiredCredits = parseOptNum(firstAttr([pEl, titleEl, el], 'yqzdxf'));
+      const earnedCredits = parseOptNum(firstAttr([pEl, titleEl, el], 'yxxf') || getAttr(el, 'kcxf'));
+      const sftg = firstAttr([pEl, titleEl, el], 'sftg');
+      const passedFlag = sftg === '1' ? true : sftg === '0' ? false : null;
+
+      nodes.push({
+        id,
+        parentId: parentId || null,
+        label: extractLabel(el, titleEl, pEl),
+        relationCode,
+        courseAttr,
+        isLeaf,
+        requiredCredits,
+        earnedCredits,
+        passedFlag,
+        courseGroups: extractCourseGroups(id),
+        courses: [],
+      });
+    }
+
+    if (document.getElementById) {
+      if (document.getElementById('qtkcxfyq') || document.getElementById('liqtkcxfyq')) hasOutside = true;
+      if (document.getElementById('cxcyqkxfyq') || document.getElementById('licxcyqkxfyq')) hasInnovation = true;
+    }
+    if (document.querySelector) {
+      if (!hasOutside && document.querySelector('[xfyqjd_id="qtkcxfyq"]')) hasOutside = true;
+      if (!hasInnovation && document.querySelector('[xfyqjd_id="cxcyqkxfyq"]')) hasInnovation = true;
+    }
+
+    return { nodes, hasOutside, hasInnovation };
+  }
+
+  function sanitizeCourse(item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const code = textOf(item.KCH);
+    const name = textOf(item.KCMC);
+    if (!code && !name) return null;
+    return {
+      code,
+      name: name || code,
+      credit: parseNum(item.XF != null && textOf(item.XF) !== '' ? item.XF : item.JHXF),
+      hours: textOf(item.XSXXXX),
+      statusCode: textOf(item.XDZT),
+      score: textOf(item.CJ),
+      maxScore: textOf(item.MAXCJ),
+      makeupScore: textOf(item.MBKCJ),
+      retakeScore: textOf(item.MCXCJ),
+      gradePoint: textOf(item.JD),
+      termYear: textOf(item.CJXNMC) || textOf(item.XNMC) || textOf(item.XNM),
+      termSemester: textOf(item.CJXQMC) || textOf(item.XQMMC) || textOf(item.XQM),
+      nature: textOf(item.KCXZMC),
+      category: textOf(item.KCLBMC),
+      groupName: textOf(item.KCGSMC),
+      inPlan: textOf(item.SFJHKC),
+      suggestedYear: textOf(item.JYXDXNMC) || textOf(item.JYXDXNM),
+      suggestedSemester: textOf(item.JYXDXQMC) || textOf(item.JYXDXQM),
+    };
+  }
+
+  function sanitizeInnovation(item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const code = textOf(item.KCH) || textOf(item.XMBH) || textOf(item.DM);
+    const name = textOf(item.KCMC) || textOf(item.XMMC) || textOf(item.MC);
+    if (!code && !name) return null;
+    return {
+      code,
+      name: name || code,
+      credit: parseNum(
+        item.XF != null && textOf(item.XF) !== '' ? item.XF
+          : item.JHXF != null && textOf(item.JHXF) !== '' ? item.JHXF
+            : item.HDXF,
+      ),
+      statusCode: textOf(item.XDZT),
+      score: textOf(item.CJ) || textOf(item.MAXCJ),
+      termYear: textOf(item.CJXNMC) || textOf(item.XNMC) || textOf(item.XNM),
+      termSemester: textOf(item.CJXQMC) || textOf(item.XQMMC) || textOf(item.XQM),
+      category: textOf(item.KCLBMC) || textOf(item.XMLBMC) || textOf(item.LB),
+      note: textOf(item.BZ) || textOf(item.SM),
+    };
+  }
+
+  function parseArrayResponse(rawText) {
+    const data = JSON.parse(rawText);
+    if (!Array.isArray(data)) throw Error('教务课程列表响应格式异常');
+    return data;
+  }
+
   async function run() {
-    if (location.origin !== 'https://jw.qlu.edu.cn') throw Error('请在学校教务页面完成登录');
-    let html = '', course_map = {};
-    const planPage = location.pathname.endsWith('/jxzxjhck_cxJxzxjhckIndex.html');
-    if (planPage) {
-      try {
-        // 先进入培养方案，等待页面自己的列表请求，与桌面端的响应监听一致。
-        for (let attempt = 0; attempt < 3 && !window.__LUMATILE_PLAN_LIST__?.items; attempt++) await new Promise(resolve => setTimeout(resolve, 3500));
-        const plans = window.__LUMATILE_PLAN_LIST__?.items || [];
-        const id = plans[0]?.jxzxjhxx_id;
-        if (!id) throw Error('培养方案列表缺少计划');
-        html = await request('jxzxjhgl/jxzxjhck_cxJxzxjhxdyqIndex.html?jxzxjhxx_id=' + encodeURIComponent(id) + '&gnmkdm=N153540&layout=default');
-        const starts = [...html.matchAll(/li id='li([0-9A-Fa-f]{32})'/g)];
-        for (let index = 0; index < starts.length; index++) {
-          const nodeId = starts[index][1];
-          if (Object.prototype.hasOwnProperty.call(course_map, nodeId)) continue;
-          const chunk = html.slice(starts[index].index, starts[index + 1]?.index ?? starts[index].index + 6000);
-          const title = chunk.match(/id='p[0-9A-Fa-f]{32}'\s+yqzdxf='[\d.]+'\s*>([^<]*)/)?.[1] || '';
-          if (!/思想政治理论|安全教育|艺术体育|四史|文化/.test(title)) continue;
-          const type = chunk.match(/class='more' jdkcsx='([^']*)'/)?.[1] || '1';
-          course_map[nodeId] = [];
-          try {
-            const courses = JSON.parse(await request('jxzxjhgl/jxzxjhxfyq_cxJxzxjhxfyqKcxx.html?gnmkdm=N153540', 'xfyqjd_id=' + nodeId + '&jdkcsx=' + encodeURIComponent(type)));
-            if (!Array.isArray(courses)) throw Error('课程映射格式变化');
-            for (const item of courses) {
-              if (item && typeof item === 'object' && !Array.isArray(item)) course_map[nodeId].push({ code: edgeTrim(item.KCH || ''), name: edgeTrim(item.KCMC || '') });
-            }
-          } catch { warnings.push('部分官方课程映射未读取到，对应课程使用关键词归类，请核对结果。'); }
-        }
-      } catch { warnings.push('培养方案读取失败，使用内置 24/25 级要求与已保存的调整值。'); html = ''; course_map = {}; }
-      await transfer({ html, course_map, items: [], warnings: [...new Set(warnings)] });
-      return;
+    if (location.origin !== 'https://jw.qlu.edu.cn' || !location.pathname.endsWith('/xsxyqk_cxXsxyqkIndex.html')) {
+      throw Error('请在学校学业情况查询页面执行采集');
     }
-    if (!location.pathname.endsWith('/cjcx_cxDgXscj.html') || !window.__LUMATILE_CREDIT_PLAN_READY__) throw Error('请先读取培养方案，再进入成绩查询');
-    state.message = '正在读取全部学期成绩…';
-    // 成绩页本身提供查询范围；不猜测用户的入学年份或学期代码。
-    const yearOptions = [], semesters = [];
-    for (const option of document.querySelectorAll('#xnm option')) if (/^\d+$/.test(option.value)) yearOptions.push(option.value);
-    const years = yearOptions.sort((a,b) => Number(b) - Number(a)).slice(0,8);
-    for (const option of document.querySelectorAll('#xqm option')) if (option.value) semesters.push(option.value);
-    if (!years.length || !semesters.length) throw Error('成绩页面缺少学年或学期，请重新打开统计');
-    const items = [], seen = new Set();
-    for (const year of years) for (const semester of semesters) {
-      state.message = '正在读取 ' + year + ' 学年（学期 ' + semester + '）成绩…';
-      const batch = await query('cjcx/cjcx_cxXsgrcj.html?doType=query&gnmkdm=N305005',
-        'xnm=' + encodeURIComponent(year) + '&xqm=' + encodeURIComponent(semester) + '&sfzgcj=&kcbj=&pkey=&_search=false&nd=' + Date.now() + '&queryModel.sortName=+&queryModel.sortOrder=asc&time=0');
-      for (const item of batch) {
-        if (edgeTrim(item.cjsfzf || '') === '是') continue;
-        const key = JSON.stringify([item.kch || item.kcmc || '', item.xnm || year, item.xqm || semester]);
-        if (seen.has(key)) continue;
-        seen.add(key); items.push(item);
+
+    let tree = { nodes: [], hasOutside: false, hasInnovation: false };
+    for (let attempt = 0; attempt < 60; attempt++) {
+      tree = extractTree();
+      if (tree.nodes.length > 0) break;
+      await sleep(500);
+    }
+    if (tree.nodes.length === 0) throw Error('未读取到培养方案节点，请确认页面加载完成后重试');
+
+    const summary = extractSummary();
+    // 以下隐藏参数仅在内存中用于同会话 POST，严禁输出到结果、日志或报错信息。
+    const hidden = {
+      xh_id: readHidden('xh_id'),
+      cjlrxn: readHidden('cjlrxn'),
+      cjlrxq: readHidden('cjlrxq'),
+      bkcjlrxn: readHidden('bkcjlrxn'),
+      bkcjlrxq: readHidden('bkcjlrxq'),
+      xscjcxkz: readHidden('xscjcxkz'),
+      cjcxkzzt: readHidden('cjcxkzzt'),
+      cjztkz: readHidden('cjztkz'),
+      cjzt: readHidden('cjzt'),
+    };
+
+    const hasChild = {};
+    for (let i = 0; i < tree.nodes.length; i++) {
+      const parent = tree.nodes[i].parentId;
+      if (parent) hasChild[parent] = true;
+    }
+    const leafNodes = [];
+    for (let i = 0; i < tree.nodes.length; i++) {
+      const node = tree.nodes[i];
+      if (node.isLeaf || (!Object.prototype.hasOwnProperty.call(hasChild, node.id) && node.courseAttr !== '')) {
+        leafNodes.push(node);
       }
     }
-    state.message = '正在读取最新学年的在修课程…';
-    for (const semester of semesters) {
+
+    let leafSucceeded = 0;
+    let leafFailed = 0;
+    for (let i = 0; i < leafNodes.length; i++) {
+      const node = leafNodes[i];
+      state.message = '正在读取培养方案课程（' + (i + 1) + '/' + leafNodes.length + '）：' + node.label;
+      const endpoint = node.courseAttr === '1'
+        ? 'xsxy/xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515'
+        : 'xsxy/xsxyqk_cxJxzxjhxfyqFKcxx.html?gnmkdm=N105515';
+      const body = encodeForm([
+        ['fromXh_id', ''],
+        ['xfyqjd_id', node.id],
+        ['xh_id', hidden.xh_id],
+      ]);
       try {
-        const batch = await query('xkcx/xkmdcx_cxXkmdcxIndex.html?doType=query&gnmkdm=N255010',
-          'xnm=' + encodeURIComponent(years[0]) + '&xqm=' + encodeURIComponent(semester) + '&kkxy_id=&kclbdm=&kcxzmc=&kch=&kklxdm=&kkzt=1&jxbmc=&jsxx=&kcgsdm=&xdbj=&fxbj=&cxbj=&zxbj=&sfzbh_kcflsj=&cxlx=&zyfx_id=&xklc=&xkly=&_search=false&nd=' + Date.now() + '&queryModel.sortName=xkbjmc%2Cxnmc%2Cxqmc%2Ckkxymc%2Ckch%2Cjxbmc%2Cxh+&queryModel.sortOrder=asc&time=0');
-        for (const item of batch) {
-          const key = JSON.stringify([item.kch || '', item.xnm || years[0], item.xqm || semester]);
-          if (seen.has(key)) continue;
-          seen.add(key); items.push({ kch: item.kch, kcmc: item.kcmc, xf: item.xf, cj: '', kclbmc: item.kclbmc, kcxzmc: item.kcxzmc, xnm: item.xnm || years[0], xqm: item.xqm || semester });
+        const list = parseArrayResponse(await request(endpoint, body));
+        for (let j = 0; j < list.length; j++) {
+          const clean = sanitizeCourse(list[j]);
+          if (clean) node.courses.push(clean);
         }
-      } catch { warnings.push('部分在修课程读取失败，在修学分与选课建议可能不完整，请核对学校选课名单。'); }
+        leafSucceeded++;
+      } catch {
+        leafFailed++;
+      }
     }
-    if (!items.length) throw Error('没有读取到任何成绩记录');
-    await transfer({ html, course_map, items, warnings: [...new Set(warnings)] });
+
+    if (leafNodes.length > 0 && leafSucceeded === 0) {
+      throw Error('所有培养方案课程节点均读取失败，请检查网络或重新登录后重试');
+    }
+    if (leafFailed > 0) {
+      warnings.push('部分培养方案节点的课程明细读取失败（共 ' + leafFailed + ' 个），结果可能不完整。');
+    }
+
+    const extraPairs = [
+      ['cjlrxn', hidden.cjlrxn],
+      ['cjlrxq', hidden.cjlrxq],
+      ['bkcjlrxn', hidden.bkcjlrxn],
+      ['bkcjlrxq', hidden.bkcjlrxq],
+      ['xscjcxkz', hidden.xscjcxkz],
+      ['cjcxkzzt', hidden.cjcxkzzt],
+      ['cjztkz', hidden.cjztkz],
+      ['cjzt', hidden.cjzt],
+    ];
+
+    const outsideCourses = [];
+    if (tree.hasOutside) {
+      state.message = '正在读取计划外课程…';
+      try {
+        const body = encodeForm([['fromXh_id', ''], ['xfyqjd_id', 'qtkcxfyq'], ['xh_id', hidden.xh_id]].concat(extraPairs));
+        const list = parseArrayResponse(await request('xsxy/xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515', body));
+        for (let i = 0; i < list.length; i++) {
+          const clean = sanitizeCourse(list[i]);
+          if (clean) outsideCourses.push(clean);
+        }
+      } catch {
+        warnings.push('计划外「其他课程」读取失败，结果可能不完整。');
+      }
+    }
+
+    const innovationItems = [];
+    if (tree.hasInnovation) {
+      state.message = '正在读取创新创业情况…';
+      try {
+        const body = encodeForm([['fromXh_id', ''], ['xfyqjd_id', 'cxcyqkxfyq'], ['xh_id', hidden.xh_id]].concat(extraPairs));
+        const list = parseArrayResponse(await request('xsxy/xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515', body));
+        for (let i = 0; i < list.length; i++) {
+          const clean = sanitizeInnovation(list[i]);
+          if (clean) innovationItems.push(clean);
+        }
+      } catch {
+        warnings.push('「创新创业情况」读取失败，结果可能不完整。');
+      }
+    }
+
+    const dedupWarnings = [];
+    for (let i = 0; i < warnings.length; i++) {
+      if (!hasValue(dedupWarnings, warnings[i])) dedupWarnings.push(warnings[i]);
+    }
+
+    const payload = {
+      schemaVersion: 2,
+      generatedAt: summary.generatedAt,
+      capturedAt: new Date().toISOString(),
+      nodes: tree.nodes,
+      outsideCourses,
+      innovationItems,
+      warnings: dedupWarnings,
+    };
+    if (summary.summaryCounts) payload.summaryCounts = summary.summaryCounts;
+
+    state.message = '正在校验并回传学业数据…';
+    await transfer(payload);
   }
+
   async function transfer(data) {
     const bytes = new TextEncoder().encode(JSON.stringify(data));
     if (bytes.length > 20 * 1024 * 1024) throw Error('统计数据超过安全限制');
     const digest = await crypto.subtle.digest('SHA-256', bytes);
-    let binary = ''; for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+    }
+    const hex = [];
+    const view = new Uint8Array(digest);
+    for (let i = 0; i < view.length; i++) hex.push(view[i].toString(16).padStart(2, '0'));
     state.base64 = btoa(binary);
     state.started = true;
-    state.result = JSON.stringify({ ok: true, total: bytes.length, base64Length: state.base64.length, sha256: [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2,'0')).join('') });
+    state.result = JSON.stringify({
+      ok: true,
+      total: bytes.length,
+      base64Length: state.base64.length,
+      sha256: hex.join(''),
+    });
   }
-  run().catch(error => { state.result = JSON.stringify({ ok: false, message: state.message + '失败：' + String(error.message || error) }); });
+
+  run().catch(error => {
+    state.result = JSON.stringify({ ok: false, message: state.message + '失败：' + String(error && error.message ? error.message : error) });
+  });
   return true;
-})()
+})();

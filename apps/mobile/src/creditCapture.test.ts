@@ -3,10 +3,8 @@ import { readFileSync } from 'node:fs'
 import { webcrypto } from 'node:crypto'
 import { runInNewContext } from 'node:vm'
 import { expect, it } from 'vitest'
-import fixture from '../../../packages/academic-core/src/credit-fixtures.json'
 
 const script = readFileSync(new URL('../../../packages/school-web/credit-capture.js', import.meta.url), 'utf8')
-const observer = readFileSync(new URL('../../../packages/school-web/credit-plan-observer.js', import.meta.url), 'utf8')
 // 学校公共脚本覆盖标准数组方法（回调参数顺序是 (index, value)，与原生相反），还把 trim 改写成移除全部空白。
 const schoolArrays = `
   Array.prototype.filter = function(callback) {
@@ -21,184 +19,219 @@ const schoolArrays = `
   Array.prototype.every = function() { return true; };
   String.prototype.trim = function() { return this.replace(/\\s+/ig, ""); };
 `
-async function capture(mode = '', gradeResponse?: unknown, legacyArrays = false) {
-  const calls: { path: string; body: string }[] = []
-  async function runPage(phase: 'plan' | 'grades') {
-    const window: { __LUMATILE_SCHEDULE_IMPORT__?: { result: string | null; base64: string } } = {}
-    const pathname = '/jwglxt/' + (phase === 'plan' ? 'jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html' : 'cjcx/cjcx_cxDgXscj.html')
-    const context = {
-      window, location: { origin: mode === 'origin' ? 'https://sso.qlu.edu.cn' : 'https://jw.qlu.edu.cn', pathname, href: 'https://jw.qlu.edu.cn' + pathname },
-      document: { querySelectorAll: (selector: string) => {
-        expect(phase).toBe('grades')
-        return (selector.includes('xnm') ? ['', 'all', '2026', '2025'] : ['', '3', '12']).map(value => ({ value }))
-      } },
-      AbortController, setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay === 3500 ? 1 : delay), clearTimeout, TextEncoder, crypto: webcrypto, btoa, URL,
-      XMLHttpRequest: class { open() {} },
-      fetch: async (path: string, options: RequestInit) => {
-        calls.push({ path, body: String(options.body) })
-        expect(options.redirect).toBe('error')
-        expect(options.credentials).toBe('same-origin')
-        let data: unknown = { items: [] }
-        if (path.includes('cxJxzxjhckIndex')) {
-          expect(phase).toBe('plan')
-          if (mode === 'plan-failure') throw Error('unavailable')
-          data = { items: [{ jxzxjhxx_id: 'synthetic' }] }
-        }
-        else if (path.includes('xdyqIndex')) {
-          expect(phase).toBe('plan')
-          return { ok: true, text: async () => fixture.html }
-        }
-        else if (path.includes('Kcxx')) data = [{ KCH: 'synthetic-map', KCMC: '合成映射课程' }]
-        else if (path.includes('cjcx_cxXsgrcj')) {
-          expect(phase).toBe('grades')
-          if (mode === 'grade-failure') throw Error('network failure')
-          if (mode === 'response' && new URLSearchParams(String(options.body)).get('xnm') === '2026') data = gradeResponse
-          else if (mode === 'invalid') data = { error: 'expired' }
-          else if (mode === 'pagination' || mode === 'pagination-mixed') {
-            const currentPage = new URLSearchParams(String(options.body)).get('queryModel.currentPage')
-            const items = [{ kch: 'page' + currentPage, kcmc: '合成公选课', xf: 1, cj: '90', xnm: '2026', xqm: '3' }]
-            data = mode === 'pagination' ? { totalPage: 2, items }
-              : { items: currentPage === '1' ? [...Array(999).fill(null), ...items] : items }
-          } else data = { items: [{ kch: 'A', kcmc: '党史', xf: 1, cj: '90', kclbmc: '公共选修课', xnm: '2026', xqm: '3' }, { kch: 'void', cjsfzf: '是' }] }
-        } else if (path.includes('xkmdcx')) {
-          if (mode === 'enroll-failure') throw Error('unavailable')
-          data = { items: [{ kch: 'A', kcmc: '党史', xnm: '2026', xqm: '3' }, { kch: 'B', kcmc: '消防安全', xf: 2, kclbmc: '公共选修课', xnm: '2026', xqm: '12' }] }
-        }
-        if (mode === 'mixed' && (path.includes('cjcx_cxXsgrcj') || path.includes('xkmdcx'))) {
-          const batch = data as { items: unknown[] }
-          batch.items = [null, '非课程记录', 0, false, [], ...batch.items, null]
-        }
-        return { ok: true, text: async () => JSON.stringify(data), clone: () => ({ text: async () => JSON.stringify(data) }) }
-      },
-    }
-    if (phase === 'plan') {
-      const pageWindow = Object.assign(window, { fetch: context.fetch })
-      runInNewContext(observer, context)
-      // 模拟培养方案页面自己的请求；采集脚本不得自行发起列表查询。
-      await pageWindow.fetch(pathname + '?doType=query&gnmkdm=N153540', { credentials: 'same-origin', redirect: 'error' }).catch(() => {})
-    } else Object.assign(window, { __LUMATILE_CREDIT_PLAN_READY__: true })
-    runInNewContext((legacyArrays ? schoolArrays : '') + script, context)
-    await expect.poll(() => window.__LUMATILE_SCHEDULE_IMPORT__?.result).toBeTruthy()
-    const state = window.__LUMATILE_SCHEDULE_IMPORT__!
-    return { result: JSON.parse(state.result!), bytes: state.base64 ? Buffer.from(state.base64, 'base64') : null, calls }
-  }
-  const plan = await runPage('plan')
-  if (!plan.result.ok) return plan
-  const grades = await runPage('grades')
-  if (!grades.result.ok) return grades
-  const planData = JSON.parse(plan.bytes!.toString('utf8'))
-  expect(plan.result.sha256).toBe(Buffer.from(await webcrypto.subtle.digest('SHA-256', plan.bytes!)).toString('hex'))
-  expect(planData.items).toEqual([])
-  const data = JSON.parse(grades.bytes!.toString('utf8'))
-  // 对应原生层：两个阶段分别验证摘要后，只在本机合并方案和成绩。
-  data.html = planData.html
-  data.course_map = planData.course_map
-  data.warnings.push(...planData.warnings)
-  expect(grades.result.sha256).toBe(Buffer.from(await webcrypto.subtle.digest('SHA-256', grades.bytes!)).toString('hex'))
-  return { ...grades, bytes: Buffer.from(JSON.stringify(data)), plan }
+
+interface FakeElement {
+  tagName?: string
+  id?: string
+  value?: string
+  textContent?: string
+  innerText?: string
+  attrs?: Record<string, string>
+  childNodes?: Array<{ nodeType: number; nodeValue: string }>
+  parentElement?: FakeElement | null
+  childrenMap?: Record<string, FakeElement | null>
+  getAttribute: (name: string) => string | null
+  querySelector: (selector: string) => FakeElement | null
 }
 
-it('captures plan, all semesters and latest enrolments with deduplication and a verified transfer digest', async () => {
-  const { result, bytes, calls } = await capture()
-  expect(result.ok).toBe(true)
-  const data = JSON.parse(bytes!.toString('utf8'))
-  expect(data.items.map((item: { kch: string }) => item.kch)).toEqual(['A', 'B'])
-  expect(data.items[1].cj).toBe('')
-  expect(data.html).toBe(fixture.html.trim())
-  expect(calls.filter(call => call.path.includes('cjcx_cxXsgrcj'))).toHaveLength(4)
-  expect(calls.filter(call => call.path.includes('xkmdcx')).every(call => call.body.includes('xnm=2026'))).toBe(true)
-  expect(calls.filter(call => call.path.includes('cxJxzxjhckIndex'))).toHaveLength(1)
-  expect(calls.filter(call => call.path.includes('Kcxx')).every(call => call.path.includes('gnmkdm=N153540'))).toBe(true)
-  expect(Object.values(data.course_map)[0]).toEqual([{ code: 'synthetic-map', name: '合成映射课程' }])
-})
-it.each(['grade-failure', 'invalid', 'origin'])('does not produce a report on %s', async mode => {
-  const { result, bytes } = await capture(mode)
-  expect(result.ok).toBe(false)
-  expect(bytes).toBeNull()
-})
-it('makes missing enrolments visible', async () => {
-  const { result, bytes } = await capture('enroll-failure')
-  expect(result.ok).toBe(true)
-  expect(JSON.parse(bytes!.toString('utf8')).warnings.join('')).toContain('在修课程读取失败')
-})
-it.each(['pagination', 'pagination-mixed'])('reads every grade page using the unfiltered page size: %s', async mode => {
-  const { result, bytes, calls } = await capture(mode)
-  expect(result.ok).toBe(true)
-  expect(JSON.parse(bytes!.toString('utf8')).items.slice(0, 2).map((item: { kch: string }) => item.kch)).toEqual(['page1', 'page2'])
-  expect(calls.filter(call => call.path.includes('cjcx_cxXsgrcj'))).toHaveLength(8)
-})
-it('marks fallback when the plan cannot be loaded', async () => {
-  const { result, bytes } = await capture('plan-failure')
-  expect(result.ok).toBe(true)
-  const data = JSON.parse(bytes!.toString('utf8'))
-  expect(data.html).toBe('')
-  expect(data.warnings.join('')).toContain('培养方案读取失败')
-})
-
-it.each([
-  { items: null, totalResult: 0, totalPage: 0 },
-  { totalResult: '0', totalPage: '0' },
-])('continues to older grades after an explicitly empty semester: %j', async response => {
-  const { result, bytes, calls } = await capture('response', response)
-  expect(result.ok).toBe(true)
-  expect(JSON.parse(bytes!.toString('utf8')).items.map((item: { kch: string }) => item.kch)).toEqual(['A', 'B'])
-  expect(calls.filter(call => call.path.includes('cjcx_cxXsgrcj'))).toHaveLength(4)
-})
-
-it.each([
-  null, {}, { error: 'expired' }, { items: null },
-  { items: null, totalResult: 1, totalPage: 1 },
-  { items: null, totalResult: null, totalPage: '' },
-  { items: {}, totalResult: 0, totalPage: 0 },
-])('rejects invalid responses without silently omitting grades: %j', async response => {
-  const { result, bytes } = await capture('response', response)
-  expect(result.ok).toBe(false)
-  expect(bytes).toBeNull()
-  expect(result.message).toContain('2026 学年（学期 3）')
-  expect(result.message).toContain('教务响应格式异常')
-})
-
-it('matches the clean capture when grades and enrolments contain non-object entries, as on desktop', async () => {
-  const clean = await capture()
-  const mixed = await capture('mixed')
-  expect(mixed.result.ok).toBe(true)
-  expect(JSON.parse(mixed.bytes!.toString('utf8'))).toEqual(JSON.parse(clean.bytes!.toString('utf8')))
-  expect(mixed.calls).toHaveLength(clean.calls.length)
-})
-
-it('captures the plan page XHR before collection starts and ignores unrelated responses', () => {
-  class PageRequest extends EventTarget {
-    responseType = ''
-    responseText = ''
-    open(_method: string, _url: string) {}
+function makeEl(init: Omit<FakeElement, 'getAttribute' | 'querySelector'>): FakeElement {
+  return {
+    ...init,
+    getAttribute: (name: string) => (init.attrs && Object.prototype.hasOwnProperty.call(init.attrs, name) ? init.attrs[name] : null),
+    querySelector: (selector: string) => (init.childrenMap && Object.prototype.hasOwnProperty.call(init.childrenMap, selector) ? init.childrenMap[selector] : null),
   }
-  const window = { fetch: async () => { throw Error('no fetch expected') }, __LUMATILE_PLAN_LIST__: undefined as { items: unknown } | undefined }
-  const pathname = '/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html'
-  const context = { window, URL, XMLHttpRequest: PageRequest, location: { origin: 'https://jw.qlu.edu.cn', pathname, href: 'https://jw.qlu.edu.cn' + pathname } }
-  runInNewContext(observer, context)
-  const request = new PageRequest()
-  request.open('POST', 'https://untrusted.example' + pathname + '?doType=query')
-  request.responseText = JSON.stringify({ items: [{ jxzxjhxx_id: 'wrong' }] })
-  request.dispatchEvent(new Event('load'))
-  expect(window.__LUMATILE_PLAN_LIST__!.items).toBeNull()
-  request.open('POST', pathname + '?doType=query&gnmkdm=N153540')
-  request.responseText = JSON.stringify({ items: [{ jxzxjhxx_id: 'synthetic' }] })
-  request.dispatchEvent(new Event('load'))
-  expect(window.__LUMATILE_PLAN_LIST__!.items).toEqual([{ jxzxjhxx_id: 'synthetic' }])
-})
+}
 
-it('refuses to collect grades when the plan stage has not completed', async () => {
-  const window: { __LUMATILE_SCHEDULE_IMPORT__?: { result: string } } = {}
-  runInNewContext(script, { window, location: { origin: 'https://jw.qlu.edu.cn', pathname: '/jwglxt/cjcx/cjcx_cxDgXscj.html' } })
+function buildFakeDom(emptyTree = false) {
+  const byId: Record<string, FakeElement> = {
+    alertBox: makeEl({
+      textContent: '测试学生 张三（2024000001） 统计时间2026-12-29 10:00之前有效，计划内总课程10门，通过6，未通过1，未修2，在读1；计划外通过1，未通过1',
+    }),
+    xh_id: makeEl({ value: 'SECRET_XH_ID_999' }),
+    cjlrxn: makeEl({ value: '2026' }),
+    cjlrxq: makeEl({ value: '3' }),
+    bkcjlrxn: makeEl({ value: '2025' }),
+    bkcjlrxq: makeEl({ value: '12' }),
+    xscjcxkz: makeEl({ value: '1' }),
+    cjcxkzzt: makeEl({ value: '0' }),
+    cjztkz: makeEl({ value: '1' }),
+    cjzt: makeEl({ value: '3' }),
+    pROOT: makeEl({ childNodes: [{ nodeType: 3, nodeValue: '主修' }], textContent: '主修', attrs: { yqzdxf: '10', yxxf: '8', sftg: '0' } }),
+    pNODE1: makeEl({ childNodes: [{ nodeType: 3, nodeValue: '公共必修课' }], textContent: '公共必修课 最低要求学分:6', attrs: { yqzdxf: '6', yxxf: '6', sftg: '1' } }),
+    pNODE2: makeEl({ childNodes: [{ nodeType: 3, nodeValue: '其他模块' }], textContent: '其他模块 最低要求学分:4', attrs: { yqzdxf: '4', yxxf: '2', sftg: '0' } }),
+    kcxxNODE2: makeEl({ textContent: '课程组: 体育类，自然科学类, 人文社科类' }),
+    qtkcxfyq: makeEl({ id: 'qtkcxfyq' }),
+    cxcyqkxfyq: makeEl({ id: 'cxcyqkxfyq' }),
+  }
+
+  const rootTitle = makeEl({ tagName: 'DIV', attrs: { xfyqjd_id: 'ROOT', sfmjd: '0', xfyqzjdgx: '1' }, childrenMap: { p: byId.pROOT } })
+  const rootLi = makeEl({ tagName: 'LI', id: 'liROOT', attrs: { fxfyqjd_id: '', xfyqjd_id: 'ROOT', sfmjd: '0' }, childrenMap: { ':scope > div.title': rootTitle, 'div.title': rootTitle } })
+
+  const leaf1Title = makeEl({ tagName: 'DIV', attrs: { xfyqjd_id: 'NODE1', sfmjd: '1', jdkcsx: '1' }, childrenMap: { p: byId.pNODE1 } })
+  const leaf1Li = makeEl({ tagName: 'LI', id: 'liNODE1', attrs: { fxfyqjd_id: 'ROOT', xfyqjd_id: 'NODE1', sfmjd: '1', jdkcsx: '1' }, parentElement: rootLi, childrenMap: { ':scope > div.title': leaf1Title, 'div.title': leaf1Title } })
+
+  const leaf2Title = makeEl({ tagName: 'DIV', attrs: { xfyqjd_id: 'NODE2', sfmjd: '1', jdkcsx: '4' }, childrenMap: { p: byId.pNODE2 } })
+  const leaf2Li = makeEl({ tagName: 'LI', id: 'liNODE2', attrs: { fxfyqjd_id: 'ROOT', xfyqjd_id: 'NODE2', sfmjd: '1', jdkcsx: '4' }, parentElement: rootLi, childrenMap: { ':scope > div.title': leaf2Title, 'div.title': leaf2Title } })
+
+  const nodes = emptyTree ? [] : [rootLi, leaf1Li, leaf2Li]
+
+  return {
+    getElementById: (id: string) => byId[id] || null,
+    querySelector: (selector: string) => {
+      if (selector === '[xfyqjd_id="qtkcxfyq"]') return byId.qtkcxfyq
+      if (selector === '[xfyqjd_id="cxcyqkxfyq"]') return byId.cxcyqkxfyq
+      return null
+    },
+    querySelectorAll: (selector: string) => (selector.includes('xfyqjd_id') ? nodes : []),
+  }
+}
+
+async function runCapture(mode = '', legacyArrays = false) {
+  const calls: Array<{ path: string; body: string }> = []
+  const window: { __LUMATILE_SCHEDULE_IMPORT__?: { result: string | null; base64: string | null; message: string } } = {}
+  const pathname = mode === 'wrong-path'
+    ? '/jwglxt/cjcx/cjcx_cxDgXscj.html'
+    : '/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html'
+
+  const context = {
+    window,
+    location: {
+      origin: mode === 'origin' ? 'https://sso.qlu.edu.cn' : 'https://jw.qlu.edu.cn',
+      pathname,
+      href: 'https://jw.qlu.edu.cn' + pathname,
+    },
+    document: buildFakeDom(mode === 'empty-tree'),
+    AbortController,
+    setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay === 500 ? 1 : delay),
+    clearTimeout,
+    TextEncoder,
+    crypto: webcrypto,
+    btoa,
+    fetch: async (path: string, options: RequestInit) => {
+      const body = String(options.body || '')
+      calls.push({ path, body })
+      expect(options.redirect).toBe('error')
+      expect(options.credentials).toBe('same-origin')
+      const params = new URLSearchParams(body)
+      const nodeId = params.get('xfyqjd_id')
+
+      if (mode === 'all-leaf-fail' && (nodeId === 'NODE1' || nodeId === 'NODE2')) {
+        throw Error('network down')
+      }
+      if (mode === 'partial-fail' && nodeId === 'NODE2') {
+        throw Error('timeout')
+      }
+      if (mode === 'extra-fail' && (nodeId === 'qtkcxfyq' || nodeId === 'cxcyqkxfyq')) {
+        throw Error('unavailable')
+      }
+
+      if (nodeId === 'NODE1') {
+        return {
+          ok: true,
+          text: async () => JSON.stringify([{
+            KCH: 'MATH101', KCMC: '高等数学 A', XF: '6', XSXXXX: '96', XDZT: '4', CJ: '90', MAXCJ: '90',
+            JD: '4.5', CJXNMC: '2025-2026', CJXQMC: '1', KCXZMC: '必修', KCLBMC: '公共必修课', SFJHKC: '是',
+            XH: '2024000001', XM: '张三', BJMC: '计科2401', JG_ID: 'JG1', ZYH_ID: 'ZY1',
+          }]),
+        }
+      }
+      if (nodeId === 'NODE2') {
+        return {
+          ok: true,
+          text: async () => JSON.stringify([{
+            KCH: 'GE006', KCMC: '现代科学导论', JHXF: '2', XDZT: '4', CJ: '88', MAXCJ: '88',
+            KCGSMC: '自然科学类', SFJHKC: '是', XH_ID: 'SECRET_XH_ID_999', XM: '张三',
+          }]),
+        }
+      }
+      if (nodeId === 'qtkcxfyq') {
+        return {
+          ok: true,
+          text: async () => JSON.stringify([{
+            KCH: 'OUT01', KCMC: '计划外课程', XF: '1', XDZT: '2', CJ: '50', SFJHKC: '否', XM: '张三',
+          }]),
+        }
+      }
+      if (nodeId === 'cxcyqkxfyq') {
+        return {
+          ok: true,
+          text: async () => JSON.stringify([{
+            XMBH: 'CX01', XMMC: '学科竞赛', HDXF: '2', XDZT: '4', CJ: '通过', XMLBMC: '创新创业', BZ: '合成',
+          }]),
+        }
+      }
+      return { ok: true, text: async () => '[]' }
+    },
+  }
+
+  runInNewContext((legacyArrays ? schoolArrays : '') + script, context)
   await expect.poll(() => window.__LUMATILE_SCHEDULE_IMPORT__?.result).toBeTruthy()
-  expect(JSON.parse(window.__LUMATILE_SCHEDULE_IMPORT__!.result).message).toContain('请先读取培养方案')
+  const state = window.__LUMATILE_SCHEDULE_IMPORT__!
+  const result = JSON.parse(state.result!)
+  const bytes = state.base64 ? Buffer.from(state.base64, 'base64') : null
+  return { result, bytes, calls }
+}
+
+it('captures full N105515 tree, splits Kcxx/FKcxx, posts extra params, verifies digest, and strips all PII', async () => {
+  const { result, bytes, calls } = await runCapture()
+  expect(result.ok).toBe(true)
+  expect(result.sha256).toBe(Buffer.from(await webcrypto.subtle.digest('SHA-256', bytes!)).toString('hex'))
+
+  const text = bytes!.toString('utf8')
+  for (const forbidden of ['SECRET_XH_ID_999', '2024000001', '张三', '计科2401', 'JG1', 'ZY1', 'BJMC']) {
+    expect(text).not.toContain(forbidden)
+  }
+
+  const data = JSON.parse(text)
+  expect(data.schemaVersion).toBe(2)
+  expect(data.generatedAt).toBe('2026-12-29 10:00')
+  expect(data.summaryCounts).toEqual({
+    planTotal: 10, planPassed: 6, planFailed: 1, planUntaken: 2, planInProgress: 1, outsidePassed: 1, outsideFailed: 1,
+  })
+  expect(data.nodes.map((node: { id: string }) => node.id)).toEqual(['ROOT', 'NODE1', 'NODE2'])
+  expect(data.nodes[2].courseGroups).toEqual(['体育类', '自然科学类', '人文社科类'])
+  expect(data.nodes[1].courses[0].code).toBe('MATH101')
+  expect(data.nodes[2].courses[0].credit).toBe(2)
+  expect(data.outsideCourses).toHaveLength(1)
+  expect(data.innovationItems).toHaveLength(1)
+  expect(data.warnings).toEqual([])
+
+  const byNode = new Map(calls.map(call => [new URLSearchParams(call.body).get('xfyqjd_id'), call]))
+  expect(byNode.get('NODE1')!.path).toContain('xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515')
+  expect(byNode.get('NODE2')!.path).toContain('xsxyqk_cxJxzxjhxfyqFKcxx.html?gnmkdm=N105515')
+  const outsideParams = new URLSearchParams(byNode.get('qtkcxfyq')!.body)
+  expect(outsideParams.get('xh_id')).toBe('SECRET_XH_ID_999')
+  expect(outsideParams.get('cjlrxn')).toBe('2026')
+  expect(outsideParams.get('bkcjlrxq')).toBe('12')
+  expect(outsideParams.get('cjzt')).toBe('3')
+  expect(byNode.get('cxcyqkxfyq')!.path).toContain('xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515')
 })
 
-it('preserves grades, course maps and term options when school scripts override Array methods and String.trim', async () => {
-  const clean = await capture()
-  const legacy = await capture('', undefined, true)
+it('produces identical output when school scripts pollute Array methods and String.trim', async () => {
+  const clean = await runCapture()
+  const legacy = await runCapture('', true)
   expect(legacy.result.ok).toBe(true)
-  expect(JSON.parse(legacy.bytes!.toString('utf8'))).toEqual(JSON.parse(clean.bytes!.toString('utf8')))
-  expect(legacy.calls.map(call => [call.path, new URLSearchParams(call.body).get('xnm'), new URLSearchParams(call.body).get('xqm')]))
-    .toEqual(clean.calls.map(call => [call.path, new URLSearchParams(call.body).get('xnm'), new URLSearchParams(call.body).get('xqm')]))
+  const cleanData = JSON.parse(clean.bytes!.toString('utf8'))
+  const legacyData = JSON.parse(legacy.bytes!.toString('utf8'))
+  legacyData.capturedAt = cleanData.capturedAt
+  expect(legacyData).toEqual(cleanData)
+})
+
+it.each(['origin', 'wrong-path', 'empty-tree', 'all-leaf-fail'])('fails cleanly on %s without returning partial data', async mode => {
+  const { result, bytes } = await runCapture(mode)
+  expect(result.ok).toBe(false)
+  expect(result.message).not.toContain('SECRET_XH_ID_999')
+  expect(bytes).toBeNull()
+})
+
+it('records explicit warnings when some leaf or extra sections fail', async () => {
+  const partial = await runCapture('partial-fail')
+  expect(partial.result.ok).toBe(true)
+  expect(JSON.parse(partial.bytes!.toString('utf8')).warnings.join('')).toContain('部分培养方案节点的课程明细读取失败')
+
+  const extra = await runCapture('extra-fail')
+  expect(extra.result.ok).toBe(true)
+  const warnings = JSON.parse(extra.bytes!.toString('utf8')).warnings.join('')
+  expect(warnings).toContain('其他课程')
+  expect(warnings).toContain('创新创业情况')
 })
