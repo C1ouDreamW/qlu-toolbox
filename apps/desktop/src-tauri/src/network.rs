@@ -491,13 +491,7 @@ pub async fn fetch_announcement(info: &BuildInfo) -> Option<Value> {
     }))
 }
 
-pub async fn send_stats(info: &BuildInfo, config: &Path) {
-    if !info.telemetry_enabled {
-        return;
-    }
-    let Ok(client) = client("LumaTile-Stats", 5) else {
-        return;
-    };
+fn resolve_install_id(config: &Path) -> String {
     let parent = config.parent().unwrap_or(config);
     let file = config.join("stats-client.json");
     let read_id = |path: &Path| {
@@ -507,13 +501,24 @@ pub async fn send_stats(info: &BuildInfo, config: &Path) {
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .map(String::from)
     };
-    let install_id = read_id(&file).unwrap_or_else(|| {
-        let id = read_id(&parent.join("LumaTile/stats-client.json"))
-            .or_else(|| read_id(&parent.join("lumatile/stats-client.json")))
+    read_id(&file).unwrap_or_else(|| {
+        let id = ["QLUToolbox", "LumaTile", "lumatile"]
+            .into_iter()
+            .find_map(|legacy| read_id(&parent.join(legacy).join("stats-client.json")))
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let _ = storage::atomic_json(&file, &json!({"installId": id}));
         id
-    });
+    })
+}
+
+pub async fn send_stats(info: &BuildInfo, config: &Path) {
+    if !info.telemetry_enabled {
+        return;
+    }
+    let Ok(client) = client("LumaTile-Stats", 5) else {
+        return;
+    };
+    let install_id = resolve_install_id(config);
     let arch = if info.platform == "macos" {
         "arm64"
     } else {
@@ -649,5 +654,73 @@ mod tests {
         ] {
             assert!(crate::commands::external_url(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn resolves_install_id_from_legacy_qlutoolbox_and_persists_atomically() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = root.path().join("LumaTile-Stable");
+        let qlu_file = root.path().join("QLUToolbox/stats-client.json");
+        let lumatile_file = root.path().join("LumaTile/stats-client.json");
+        let qlu_id = "11111111-1111-4111-8111-111111111111";
+        let lumatile_id = "22222222-2222-4222-8222-222222222222";
+        storage::atomic_json(&qlu_file, &json!({ "installId": qlu_id })).unwrap();
+        storage::atomic_json(&lumatile_file, &json!({ "installId": lumatile_id })).unwrap();
+
+        assert_eq!(resolve_install_id(&config), qlu_id);
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(config.join("stats-client.json")).unwrap()).unwrap();
+        assert_eq!(persisted["installId"].as_str(), Some(qlu_id));
+        let original_qlu: Value = serde_json::from_slice(&fs::read(&qlu_file).unwrap()).unwrap();
+        assert_eq!(original_qlu["installId"].as_str(), Some(qlu_id));
+        let original_lumatile: Value =
+            serde_json::from_slice(&fs::read(&lumatile_file).unwrap()).unwrap();
+        assert_eq!(original_lumatile["installId"].as_str(), Some(lumatile_id));
+    }
+
+    #[test]
+    fn keeps_existing_install_id_and_handles_corrupted_legacy_files() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = root.path().join("LumaTile-Stable");
+        let current_file = config.join("stats-client.json");
+        let current_id = "33333333-3333-4333-8333-333333333333";
+        let qlu_id = "44444444-4444-4444-8444-444444444444";
+        storage::atomic_json(&current_file, &json!({ "installId": current_id })).unwrap();
+        storage::atomic_json(
+            &root.path().join("QLUToolbox/stats-client.json"),
+            &json!({ "installId": qlu_id }),
+        )
+        .unwrap();
+        assert_eq!(resolve_install_id(&config), current_id);
+
+        let fallback_root = tempfile::TempDir::new().unwrap();
+        let fallback_config = fallback_root.path().join("LumaTile-Stable");
+        let fallback_qlu = fallback_root.path().join("QLUToolbox/stats-client.json");
+        let fallback_id = "55555555-5555-4555-8555-555555555555";
+        fs::create_dir_all(fallback_qlu.parent().unwrap()).unwrap();
+        fs::write(&fallback_qlu, b"{broken").unwrap();
+        storage::atomic_json(
+            &fallback_root.path().join("LumaTile/stats-client.json"),
+            &json!({ "installId": fallback_id }),
+        )
+        .unwrap();
+        assert_eq!(resolve_install_id(&fallback_config), fallback_id);
+
+        let invalid_root = tempfile::TempDir::new().unwrap();
+        let invalid_config = invalid_root.path().join("LumaTile-Stable");
+        storage::atomic_json(
+            &invalid_root.path().join("QLUToolbox/stats-client.json"),
+            &json!({ "installId": "not-a-uuid" }),
+        )
+        .unwrap();
+        let generated = resolve_install_id(&invalid_config);
+        assert!(uuid::Uuid::parse_str(&generated).is_ok());
+        assert_eq!(resolve_install_id(&invalid_config), generated);
+
+        let empty_root = tempfile::TempDir::new().unwrap();
+        let empty_config = empty_root.path().join("LumaTile-Stable");
+        let fresh = resolve_install_id(&empty_config);
+        assert!(uuid::Uuid::parse_str(&fresh).is_ok());
+        assert_eq!(resolve_install_id(&empty_config), fresh);
     }
 }

@@ -80,7 +80,9 @@ test('application identities and private-data namespaces are distinct and Stable
     const debug = channelIdentity('debug', platform)
     assert.equal(new Set([stable.applicationId, alpha.applicationId, debug.applicationId]).size, 3)
     assert.equal(new Set([stable.dataNamespace, alpha.dataNamespace, debug.dataNamespace]).size, 3)
-    assert.equal(stable.dataNamespace, 'QLUToolbox')
+    assert.equal(stable.dataNamespace, 'LumaTile-Stable')
+    assert.equal(alpha.dataNamespace, 'LumaTile-Alpha')
+    assert.equal(debug.dataNamespace, 'LumaTile-Debug')
     assert.equal(stable.applicationId, platform === 'android' ? 'io.github.c1oudreamw.lumatile' : 'student.qlu.toolbox')
     assert.equal(debug.updatesEnabled, false)
     assert.equal(debug.telemetryEnabled, false)
@@ -102,13 +104,16 @@ test('generated build information binds channel, native versions, source and imm
   assert.equal(info.baseVersion, '2.1.0')
   assert.equal(info.nativeBuildVersion, '10')
   assert.deepEqual(validateBuildInformation(info), info)
-  for (const change of [{ applicationId: 'student.qlu.toolbox' }, { dataNamespace: 'QLUToolbox' }, { channel: 'stable' },
+  for (const change of [{ applicationId: 'student.qlu.toolbox' }, { dataNamespace: 'LumaTile-Stable' }, { channel: 'stable' },
     { telemetryEnabled: true }, { nativeBuildVersion: '9' }, { commit: 'main' }, { target: 'windows-x64' }]) {
     assert.throws(() => validateBuildInformation({ ...info, ...change }))
   }
   const windows = buildInformation(resolveRelease(versions(), { platform: 'windows', channel: 'debug' }))
   assert.equal(windows.nativeBuildVersion, '2.1.0.2')
   assert.equal(windows.updatesEnabled, false)
+  const stable = buildInformation(resolveRelease(versions(), { platform: 'macos', channel: 'stable' }))
+  assert.equal(stable.dataNamespace, 'LumaTile-Stable')
+  assert.throws(() => validateBuildInformation({ ...stable, dataNamespace: 'QLUToolbox' }))
 })
 
 test('Tauri preparation preserves channel identity and native versions without rewriting JS version carriers', async t => {

@@ -27,7 +27,7 @@ impl Channel {
                 "LumaTile Alpha",
                 "LumaTile-Alpha",
             ),
-            Self::Stable => ("student.qlu.toolbox", "LumaTile", "QLUToolbox"),
+            Self::Stable => ("student.qlu.toolbox", "LumaTile", "LumaTile-Stable"),
         }
     }
 }
@@ -239,7 +239,7 @@ mod tests {
                 "2.0.4",
                 "student.qlu.toolbox",
                 "LumaTile",
-                "QLUToolbox",
+                "LumaTile-Stable",
             ),
             (
                 "alpha",
@@ -281,6 +281,8 @@ mod tests {
                 format!("{version}+2")
             );
             info["dataNamespace"] = json!("bad");
+            assert!(BuildInfo::parse(&info.to_string(), "windows-x64").is_err());
+            info["dataNamespace"] = json!("QLUToolbox");
             assert!(BuildInfo::parse(&info.to_string(), "windows-x64").is_err());
         }
     }

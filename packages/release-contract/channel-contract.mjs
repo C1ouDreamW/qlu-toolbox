@@ -7,7 +7,7 @@ export function channelIdentity(channel, platform) {
   return {
     applicationId: platform === 'android' ? `io.github.c1oudreamw.lumatile${suffix}` : `student.qlu.toolbox${suffix}`,
     productName: channel === 'stable' ? 'LumaTile' : `LumaTile ${channel === 'alpha' ? 'Alpha' : 'Debug'}`,
-    dataNamespace: channel === 'stable' ? 'QLUToolbox' : `LumaTile-${channel === 'alpha' ? 'Alpha' : 'Debug'}`,
+    dataNamespace: { stable: 'LumaTile-Stable', alpha: 'LumaTile-Alpha', debug: 'LumaTile-Debug' }[channel],
     updatesEnabled: channel !== 'debug', telemetryEnabled: channel === 'stable',
   }
 }

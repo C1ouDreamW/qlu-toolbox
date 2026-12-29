@@ -479,7 +479,7 @@ mod tests {
         AppPaths::from_roots(
             root.path().join("roaming"),
             root.path().join("local"),
-            "QLUToolbox",
+            "LumaTile-Stable",
         )
     }
 
