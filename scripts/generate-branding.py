@@ -80,14 +80,15 @@ def installer_art(page, size, badge_box, logo, gradient):
 def generate_android(page, logo_svg, *, alpha=False):
     resources = ANDROID_SRC / ("alpha" if alpha else "main") / "res"
     sizes = {
-        "mdpi": (48, 108, (480, 320), 52),
-        "hdpi": (72, 162, (800, 480), 78),
-        "xhdpi": (96, 216, (1280, 720), 117),
-        "xxhdpi": (144, 324, (1600, 960), 156),
-        "xxxhdpi": (192, 432, (1920, 1280), 208),
+        "mdpi": (48, 108),
+        "hdpi": (72, 162),
+        "xhdpi": (96, 216),
+        "xxhdpi": (144, 324),
+        "xxxhdpi": (192, 432),
     }
     # 保留各密度的画布和现有前景留白。圆形与普通图标共用字形，遮罩由系统应用。
-    for density, (launcher, foreground, landscape, splash) in sizes.items():
+    # 启动主题仅引用启动器及其前景，不再生成旧布局的备用 splash.png。
+    for density, (launcher, foreground) in sizes.items():
         mipmap = resources / f"mipmap-{density}"
         mipmap.mkdir(parents=True, exist_ok=True)
         icon = centered(
@@ -100,15 +101,6 @@ def generate_android(page, logo_svg, *, alpha=False):
             Image.new("RGBA", (foreground, foreground)),
             render(page, logo_svg, foreground * 2 // 3),
         ).save(mipmap / "ic_launcher_foreground.png")
-        # 启动主题引用启动器及其前景。只有主资源目录保留旧布局的备用启动图。
-        if alpha:
-            continue
-        logo = render(page, logo_svg, splash)
-        for direction, dimensions in (("land", landscape), ("port", landscape[::-1])):
-            canvas = centered(Image.new("RGBA", dimensions, "white"), logo)
-            canvas.save(resources / f"drawable-{direction}-{density}/splash.png")
-            if density == "mdpi" and direction == "land":
-                canvas.save(resources / "drawable/splash.png")
 
 
 def generate_animation_geometry(page):
