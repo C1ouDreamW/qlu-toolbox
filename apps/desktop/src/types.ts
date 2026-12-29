@@ -3,8 +3,10 @@ export type Theme = 'light' | 'dark' | 'system'
 export type SchoolFetchChannel = 'auto' | 'webview'
 export type ActiveFetchChannel = 'api' | 'webview'
 
-import type { QluScheduleApiPayload, QluScheduleDomPayload, StoredSchedule } from '@lumatile/contracts'
-import type { CreditCapture, summarizeCredits } from '@lumatile/academic-core'
+import type {
+  AcademicProgressCapture, QluScheduleApiPayload, QluScheduleDomPayload, StoredSchedule,
+} from '@lumatile/contracts'
+import type { AcademicProgressReport } from '@lumatile/academic-core'
 
 export type {
   NoClassDate, PeriodTime, QluScheduleApiPayload, QluScheduleDomPayload, ScheduleBook, ScheduleCourse,
@@ -71,34 +73,10 @@ export interface ScheduleImportEvent {
   dom?: QluScheduleDomPayload; api?: QluScheduleApiPayload
 }
 
-export type CreditReport = ReturnType<typeof summarizeCredits> & { snapshotDir?: string }
-export type CreditModuleStat = CreditReport['modules'][number]
+export type CreditReport = AcademicProgressReport & { snapshotDir?: string }
 
 export interface CreditEvent {
   type: GradeEvent['type'] | 'captured'
-  stage?: string; message?: string; code?: string; capture?: CreditCapture; path?: string
+  stage?: string; message?: string; code?: string; capture?: AcademicProgressCapture; path?: string
   channel?: ActiveFetchChannel; step?: number; totalSteps?: number
-}
-
-export interface CreditRulesSub {
-  key: string
-  label: string
-  required: number
-  keywords: string[]
-}
-
-export interface CreditRulesModule {
-  key: string
-  label: string
-  required: number
-  art_only: boolean
-  keywords: string[]
-  subs: CreditRulesSub[]
-}
-
-export interface CreditRules {
-  schema_version: number
-  art_major: boolean
-  total_required: number
-  modules: CreditRulesModule[]
 }

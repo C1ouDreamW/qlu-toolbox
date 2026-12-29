@@ -13,7 +13,7 @@ const tools = [
   { id: 'schedule', name: '课表', description: '导入或手工维护每周课表，查看周次课程与作息安排。', category: '校园工具', icon_text: '课' },
   { id: 'grade-export', name: '分项成绩导出', description: '登录教务系统后，将指定学期的分项成绩导出为 Excel。', category: '教务工具', icon_text: '绩' },
   { id: 'gpa-calculator', name: '绩点计算器', description: '导入分项成绩 Excel，自由选择课程并计算加权平均绩点。', category: '教务工具', icon_text: 'GPA' },
-  { id: 'credit-report', name: '学分修读情况', description: '对照培养方案，核对综合素质选修课等学分修读情况。', category: '教务工具', icon_text: '学' },
+  { id: 'credit-report', name: '学分修读情况', description: '实时获取完整培养方案与学业情况，离线保存并汇总已修、在修与未通过课程。', category: '教务工具', icon_text: '学' },
 ].map(tool => ({ ...tool, version: '1.0.0' }))
 
 async function invoke<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {

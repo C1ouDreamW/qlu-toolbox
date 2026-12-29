@@ -1,5 +1,6 @@
 import { computed, reactive, watch } from 'vue'
-import { normalizeCreditRules, parseCreditPlan, summarizeCredits } from '@lumatile/academic-core'
+import { analyzeAcademicProgress } from '@lumatile/academic-core'
+import type { AcademicProgressCapture } from '@lumatile/contracts'
 import type {
   ActiveFetchChannel, BootstrapData, CreditEvent, CreditReport, GradeEvent, PageName,
   ScheduleImportEvent, ScheduleImportSource, SchoolFetchChannel, Settings, StoredSchedule, TaskRecord,
@@ -40,12 +41,13 @@ const state = reactive({
     channel: 'api' as ActiveFetchChannel | '',
     step: 0,
     totalSteps: 0,
-    stage: 'environment',
+    stage: 'index',
     status: '准备就绪',
     logs: [] as string[],
     warnings: [] as string[],
     report: null as CreditReport | null,
     failed: false,
+    loadingSnapshot: false,
   },
 })
 
@@ -214,25 +216,45 @@ async function initialize() {
   }
 }
 
+async function loadCreditSnapshot() {
+  if (state.credit.running || state.credit.loadingSnapshot) return
+  state.credit.loadingSnapshot = true
+  try {
+    const snapshot = await window.lumatile.invoke<AcademicProgressCapture | null>('getCreditSnapshot')
+    if (!snapshot) return
+    const report = analyzeAcademicProgress(snapshot)
+    state.credit.warnings = report.warnings
+    state.credit.report = report
+    state.credit.failed = false
+    state.credit.stage = 'success'
+    state.credit.status = report.generatedAt
+      ? `已加载离线记录（教务统计于 ${report.generatedAt}）`
+      : '已加载上次离线记录'
+  } catch {
+    state.credit.report = null
+  } finally {
+    state.credit.loadingSnapshot = false
+  }
+}
+
+async function clearCreditSnapshot() {
+  await window.lumatile.invoke('clearCreditSnapshot')
+  state.credit.report = null
+  state.credit.warnings = []
+  state.credit.logs = []
+  state.credit.failed = false
+  state.credit.stage = 'index'
+  state.credit.status = '准备就绪'
+}
+
 async function finishCreditReport(taskId: string, event: CreditEvent) {
-  state.credit.stage = 'analyze'
+  state.credit.stage = 'save'
   try {
     const capture = event.capture
-    if (!capture?.items.length) throw Error('没有读取到完整的学分数据')
-    const rules = normalizeCreditRules(await window.lumatile.invoke('getCreditRules'))
-    const plan = parseCreditPlan(capture.html)
-    if (plan) {
-      plan.course_map = Object.fromEntries(Object.entries(plan.node_ids).map(([key, id]) => {
-        const courses = capture.course_map[id] || []
-        if (!Array.isArray(courses) || courses.some(course => typeof course?.code !== 'string' || typeof course?.name !== 'string')) {
-          throw Error('官方课程映射格式无效')
-        }
-        return [key, courses]
-      }))
-    }
-    const report = summarizeCredits(capture.items, rules, plan)
+    if (!capture) throw Error('没有读取到完整的学业进度数据')
+    const report = analyzeAcademicProgress(capture)
     if (await window.lumatile.invoke<boolean>('finishCreditAnalysis', { taskId, success: true })) {
-      state.credit.warnings = capture.warnings
+      state.credit.warnings = report.warnings
       state.credit.report = { ...report, snapshotDir: event.path }
     }
   } catch (error) {
@@ -284,6 +306,8 @@ export const appStore = {
   refreshTasks,
   refreshSchedules,
   saveSettings,
+  loadCreditSnapshot,
+  clearCreditSnapshot,
   startScheduleImport,
   cancelScheduleImport,
   navigate(page: PageName) { state.page = page },
