@@ -75,8 +75,8 @@ internal data class GradeExportFile(
  * - `instanceFollowRedirects = false`，每跳强制校验白名单域名
  * - `HTTP 901` / 跳 SSO 或登录路径 / 200 登录 HTML 识别为会话失效，单次 SSO 静默续签
  * - `HTTP 904` 或协议异常回退受限浏览器通道
- * - 剥离 UTF-8 BOM、表单空格编码为 `+`（`queryModel.sortName= ` → `+`）
- * - 学分 `items` 裁剪个人身份字段，课表 `xsxx` 仅保留学年/学期元信息
+ * - 剥离 UTF-8 BOM、表单空格编码为 `+`
+ * - 学业进度 v2 快照经白名单裁剪去除原始 HTML 与个人身份字段，课表 `xsxx` 仅保留学年/学期元信息
  */
 internal class SchoolApiClient(
     private val origins: ApiOrigins = ApiOrigins(),
@@ -251,164 +251,65 @@ internal class SchoolApiClient(
     fun fetchCreditReport(
         onProgress: (ProgressUpdate) -> Unit = {},
     ): ApiOutcome<Map<String, Any?>> = execute {
-        val totalSteps = 5
+        val totalSteps = 4
         val warnings = ArrayList<String>()
 
-        // ① 全量成绩
-        onProgress(ProgressUpdate("grades", "正在拉取全部学期成绩…", 1, totalSteps))
-        val gradesUrl = url(CREDIT_GRADES_PATH)
-        val gradesBaseForm = encodeForm(
-            listOf(
-                "xnm" to "",
-                "xqm" to "",
-                "sfzgcj" to "",
-                "kcbj" to "",
-                "pkey" to "",
-                "_search" to "false",
-                "nd" to millisProvider().toString(),
-                // application/x-www-form-urlencoded 中 '+' 表示空格，传 " " 生成 sortName=+ 而非 %2B。
-                "queryModel.sortName" to " ",
-                "queryModel.sortOrder" to "asc",
-                "time" to "0",
-            ),
+        // ① 拉取学业情况查询主页 HTML
+        onProgress(ProgressUpdate("index", "正在获取学业情况查询页面…", 1, totalSteps))
+        val indexResp = requestWithRenew(
+            "GET",
+            url(ACADEMIC_PROGRESS_INDEX_PATH),
+            null,
+            false,
+            MAX_JSON_BYTES,
+            onProgress,
+            1,
+            totalSteps,
         )
-        val rawGrades = queryPaginated(gradesUrl, gradesBaseForm, onProgress, 1, totalSteps)
 
-        var jgId = ""
-        var njdmId = ""
-        var zyhId = ""
-        var latestXnm = ""
-        val items = ArrayList<Map<String, Any?>>()
-        val seen = HashSet<String>()
+        // ② 内存解析培养方案树（原始 HTML 与隐藏学号仅停留内存，绝不落盘或透传）
+        onProgress(ProgressUpdate("tree", "正在解析培养方案树…", 2, totalSteps))
+        val parsed = parseAcademicProgressIndexHtml(String(indexResp.body, Charsets.UTF_8))
+        if (parsed.nodes.isEmpty()) {
+            throw RequestError.Protocol("未解析到培养方案节点")
+        }
 
-        for (item in rawGrades) {
-            if (jgId.isEmpty()) jgId = JsonCodec.asTrimmedString(item["jg_id"])
-            if (njdmId.isEmpty()) njdmId = JsonCodec.asTrimmedString(item["njdm_id"])
-            if (zyhId.isEmpty()) zyhId = JsonCodec.asTrimmedString(item["zyh_id"])
-            val xnmVal = JsonCodec.asTrimmedString(item["xnm"])
-            if (xnmVal.length == 4 && xnmVal.all { it.isDigit() } && xnmVal > latestXnm) {
-                latestXnm = xnmVal
-            }
-            if (JsonCodec.asTrimmedString(item["cjsfzf"]) == "是") continue
-            val courseKey = JsonCodec.asTrimmedString(item["kch"] ?: item["kcmc"])
-            val key = JsonCodec.stringify(
-                listOf(courseKey, JsonCodec.asTrimmedString(item["xnm"]), JsonCodec.asTrimmedString(item["xqm"])),
+        val hasChild = HashSet<String>()
+        for (node in parsed.nodes) {
+            node.parentId?.let(hasChild::add)
+        }
+        val leafNodes = parsed.nodes.filter { node ->
+            node.isLeaf || (node.id !in hasChild && node.courseAttr.isNotEmpty())
+        }
+
+        // ③ 逐叶子节点拉取课程明细及计划外/创新创业区块
+        val nodeCourses = LinkedHashMap<String, List<Map<String, Any?>>>()
+        var leafSucceeded = 0
+        var leafFailed = 0
+        val kcxxUrl = url(ACADEMIC_PROGRESS_KCXX_PATH)
+        val fkcxxUrl = url(ACADEMIC_PROGRESS_FKCXX_PATH)
+
+        for ((pos, node) in leafNodes.withIndex()) {
+            onProgress(
+                ProgressUpdate(
+                    "courses",
+                    "正在读取培养方案课程（${pos + 1}/${leafNodes.size}）：${node.label}",
+                    3,
+                    totalSteps,
+                ),
             )
-            if (seen.add(key)) {
-                items.add(item)
-            }
-        }
-
-        // ② 本人培养方案列表
-        onProgress(ProgressUpdate("plan", "正在读取培养方案…", 2, totalSteps))
-        var planHtml = ""
-        val courseMap = LinkedHashMap<String, List<Map<String, String>>>()
-        val planId = resolveStudentPlanId(jgId, njdmId, zyhId, onProgress, 2, totalSteps)
-
-        // ③ 修读要求树 HTML + ④ 节点课程映射
-        if (planId != null) {
-            onProgress(ProgressUpdate("plan", "正在解析修读要求与官方课程映射…", 3, totalSteps))
-            val reqUrl = url("$PLAN_REQ_PATH?jxzxjhxx_id=${encodeFormComponent(planId)}&gnmkdm=N153540&layout=default")
-            try {
-                val resp = requestWithRenew("GET", reqUrl, null, true, MAX_JSON_BYTES, onProgress, 3, totalSteps)
-                planHtml = String(resp.body, Charsets.UTF_8).trimStart('\uFEFF').trim()
-                val nodes = extractRequirementNodes(planHtml)
-                onProgress(ProgressUpdate("plan", "正在读取官方课程映射（${nodes.size} 个模块）…", 4, totalSteps))
-                val mapUrl = url(PLAN_NODE_COURSES_PATH)
-                for ((nodeId, jdkcsx) in nodes) {
-                    val body = encodeForm(listOf("xfyqjd_id" to nodeId, "jdkcsx" to jdkcsx))
-                    try {
-                        val courseResp = requestWithRenew("POST", mapUrl, body, true, MAX_JSON_BYTES, onProgress, 4, totalSteps)
-                        val list = JsonCodec.parseArray(courseResp.body)
-                        val mapped = list.mapNotNull { entry ->
-                            val obj = JsonCodec.asMap(entry) ?: return@mapNotNull null
-                            linkedMapOf(
-                                "code" to JsonCodec.asTrimmedString(obj["KCH"]),
-                                "name" to JsonCodec.asTrimmedString(obj["KCMC"]),
-                            )
-                        }
-                        courseMap[nodeId] = mapped
-                    } catch (error: RequestError.Cancelled) {
-                        throw error
-                    } catch (error: RequestError.SessionExpired) {
-                        throw error
-                    } catch (error: RequestError.RateLimited) {
-                        throw error
-                    } catch (error: RequestError.DisallowedRedirect) {
-                        throw error
-                    } catch (_: Exception) {
-                        warnings.add("部分官方课程映射未读取到，对应课程使用关键词归类，请核对结果。")
-                    }
-                }
-            } catch (error: RequestError.Cancelled) {
-                throw error
-            } catch (error: RequestError.SessionExpired) {
-                throw error
-            } catch (error: RequestError.RateLimited) {
-                throw error
-            } catch (error: RequestError.DisallowedRedirect) {
-                throw error
-            } catch (_: Exception) {
-                warnings.add("培养方案读取失败，使用内置 24/25 级要求与已保存的调整值。")
-            }
-        } else {
-            warnings.add("未定位到本人唯一培养方案，使用内置 24/25 级要求与已保存的调整值。")
-        }
-
-        // ⑤ 最新学年在修课程（xqm 留空一次拉全年）
-        if (latestXnm.isNotEmpty()) {
-            onProgress(ProgressUpdate("grades", "正在读取 $latestXnm 学年在修课程…", 5, totalSteps))
-            val enrolledUrl = url(ENROLLED_COURSES_PATH)
-            val enrolledForm = encodeForm(
+            val targetUrl = if (node.courseAttr == "1") kcxxUrl else fkcxxUrl
+            val body = encodeForm(
                 listOf(
-                    "xnm" to latestXnm,
-                    "xqm" to "",
-                    "kkxy_id" to "",
-                    "kclbdm" to "",
-                    "kcxzmc" to "",
-                    "kch" to "",
-                    "kklxdm" to "",
-                    "kkzt" to "1",
-                    "jxbmc" to "",
-                    "jsxx" to "",
-                    "kcgsdm" to "",
-                    "xdbj" to "",
-                    "fxbj" to "",
-                    "cxbj" to "",
-                    "zxbj" to "",
-                    "sfzbh_kcflsj" to "",
-                    "cxlx" to "",
-                    "zyfx_id" to "",
-                    "xklc" to "",
-                    "xkly" to "",
-                    "_search" to "false",
-                    "nd" to millisProvider().toString(),
-                    "queryModel.sortName" to "xkbjmc,xnmc,xqmc,kkxymc,kch,jxbmc,xh ",
-                    "queryModel.sortOrder" to "asc",
-                    "time" to "0",
+                    "fromXh_id" to "",
+                    "xfyqjd_id" to node.id,
+                    "xh_id" to parsed.hidden.xhId,
                 ),
             )
             try {
-                val enrolled = queryPaginated(enrolledUrl, enrolledForm, onProgress, 5, totalSteps)
-                for (item in enrolled) {
-                    val xnmRaw = JsonCodec.asTrimmedString(item["xnm"]).ifEmpty { latestXnm }
-                    val key = JsonCodec.stringify(
-                        listOf(
-                            JsonCodec.asTrimmedString(item["kch"]),
-                            xnmRaw,
-                            JsonCodec.asTrimmedString(item["xqm"]),
-                        ),
-                    )
-                    if (seen.add(key)) {
-                        val row = LinkedHashMap<String, Any?>()
-                        for (field in listOf("kch", "kcmc", "xf", "kclbmc", "kcxzmc", "xqm")) {
-                            if (item.containsKey(field)) row[field] = item[field]
-                        }
-                        row["cj"] = ""
-                        row["xnm"] = item["xnm"] ?: latestXnm
-                        items.add(row)
-                    }
-                }
+                val list = fetchAcademicJsonArray(targetUrl, body, onProgress, 3, totalSteps)
+                nodeCourses[node.id] = list.mapNotNull(::mapRawAcademicCourse)
+                leafSucceeded++
             } catch (error: RequestError.Cancelled) {
                 throw error
             } catch (error: RequestError.SessionExpired) {
@@ -418,25 +319,124 @@ internal class SchoolApiClient(
             } catch (error: RequestError.DisallowedRedirect) {
                 throw error
             } catch (_: Exception) {
-                warnings.add("部分在修课程读取失败，在修学分与选课建议可能不完整，请核对学校选课名单。")
+                leafFailed++
             }
         }
 
-        if (items.isEmpty()) {
-            throw RequestError.Protocol("没有读取到任何成绩记录")
+        if (leafNodes.isNotEmpty() && leafSucceeded == 0) {
+            throw RequestError.Protocol("所有培养方案课程节点均读取失败")
         }
+        if (leafFailed > 0) {
+            warnings.add("部分培养方案节点的课程明细读取失败（共 $leafFailed 个），结果可能不完整。")
+        }
+
+        val extraPairs = parsed.hidden.extraPairs()
+        var outsideCourses: List<Map<String, Any?>> = emptyList()
+        if (parsed.hasOutside) {
+            onProgress(ProgressUpdate("courses", "正在读取计划外课程…", 3, totalSteps))
+            val body = encodeForm(
+                listOf(
+                    "fromXh_id" to "",
+                    "xfyqjd_id" to "qtkcxfyq",
+                    "xh_id" to parsed.hidden.xhId,
+                ) + extraPairs,
+            )
+            try {
+                outsideCourses = fetchAcademicJsonArray(kcxxUrl, body, onProgress, 3, totalSteps)
+                    .mapNotNull(::mapRawAcademicCourse)
+            } catch (error: RequestError.Cancelled) {
+                throw error
+            } catch (error: RequestError.SessionExpired) {
+                throw error
+            } catch (error: RequestError.RateLimited) {
+                throw error
+            } catch (error: RequestError.DisallowedRedirect) {
+                throw error
+            } catch (_: Exception) {
+                warnings.add("计划外「其他课程」读取失败，结果可能不完整。")
+            }
+        }
+
+        var innovationItems: List<Map<String, Any?>> = emptyList()
+        if (parsed.hasInnovation) {
+            onProgress(ProgressUpdate("courses", "正在读取创新创业情况…", 3, totalSteps))
+            val body = encodeForm(
+                listOf(
+                    "fromXh_id" to "",
+                    "xfyqjd_id" to "cxcyqkxfyq",
+                    "xh_id" to parsed.hidden.xhId,
+                ) + extraPairs,
+            )
+            try {
+                innovationItems = fetchAcademicJsonArray(kcxxUrl, body, onProgress, 3, totalSteps)
+                    .mapNotNull(::mapRawInnovationItem)
+            } catch (error: RequestError.Cancelled) {
+                throw error
+            } catch (error: RequestError.SessionExpired) {
+                throw error
+            } catch (error: RequestError.RateLimited) {
+                throw error
+            } catch (error: RequestError.DisallowedRedirect) {
+                throw error
+            } catch (_: Exception) {
+                warnings.add("「创新创业情况」读取失败，结果可能不完整。")
+            }
+        }
+
         if (cancelHandle.isCancelled()) {
             throw RequestError.Cancelled
         }
-        val sanitized = sanitizeCreditItems(items)
-        ApiOutcome.Success(
+
+        // ④ 脱敏校验并输出 v2 结构（由上层 CreditSnapshotStore 加密落盘）
+        onProgress(ProgressUpdate("save", "正在校验并加密保存学业进度快照…", 4, totalSteps))
+        val nodesJson = parsed.nodes.map { node ->
             linkedMapOf<String, Any?>(
-                "html" to planHtml,
-                "course_map" to courseMap,
-                "items" to sanitized,
-                "warnings" to warnings.distinct(),
-            ),
+                "id" to node.id,
+                "parentId" to node.parentId,
+                "label" to node.label,
+                "relationCode" to node.relationCode,
+                "courseAttr" to node.courseAttr,
+                "isLeaf" to node.isLeaf,
+                "requiredCredits" to node.requiredCredits,
+                "earnedCredits" to node.earnedCredits,
+                "passedFlag" to node.passedFlag,
+                "courseGroups" to node.courseGroups,
+                "courses" to (nodeCourses[node.id] ?: emptyList<Map<String, Any?>>()),
+            )
+        }
+        val rawCapture = linkedMapOf<String, Any?>(
+            "schemaVersion" to 2,
+            "generatedAt" to parsed.generatedAt,
+            "capturedAt" to Instant.ofEpochMilli(millisProvider()).toString(),
+            "nodes" to nodesJson,
+            "outsideCourses" to outsideCourses,
+            "innovationItems" to innovationItems,
+            "warnings" to warnings.distinct(),
         )
+        if (parsed.summaryCounts.isNotEmpty()) {
+            rawCapture["summaryCounts"] = parsed.summaryCounts
+        }
+        val sanitized = try {
+            CreditSnapshotStore.sanitizeCapture(rawCapture)
+        } catch (error: IOException) {
+            throw RequestError.Protocol(error.message ?: "学业进度数据校验失败")
+        }
+        ApiOutcome.Success(sanitized)
+    }
+
+    private fun fetchAcademicJsonArray(
+        targetUrl: URI,
+        formBody: String,
+        onProgress: (ProgressUpdate) -> Unit,
+        step: Int,
+        totalSteps: Int,
+    ): List<Any?> {
+        val resp = requestWithRenew("POST", targetUrl, formBody, true, MAX_JSON_BYTES, onProgress, step, totalSteps)
+        return try {
+            JsonCodec.parseArray(resp.body)
+        } catch (_: IOException) {
+            throw RequestError.Protocol("教务课程列表响应格式异常")
+        }
     }
 
     private fun <T> execute(block: () -> ApiOutcome<T>): ApiOutcome<T> {
@@ -464,101 +464,6 @@ internal class SchoolApiClient(
         if (keepLogin) {
             runCatching { targetVault.saveIfEpoch(jar, vaultEpoch, nowProvider()) }
         }
-    }
-
-    private fun resolveStudentPlanId(
-        jgId: String,
-        njdmId: String,
-        zyhId: String,
-        onProgress: (ProgressUpdate) -> Unit,
-        step: Int,
-        totalSteps: Int,
-    ): String? {
-        if (jgId.isEmpty() || njdmId.isEmpty() || zyhId.isEmpty()) {
-            val pageUrl = url(PLAN_PAGE_PATH)
-            try {
-                requestWithRenew("GET", pageUrl, null, false, MAX_JSON_BYTES, onProgress, step, totalSteps)
-            } catch (error: RequestError.Cancelled) {
-                throw error
-            } catch (error: RequestError.DisallowedRedirect) {
-                throw error
-            } catch (error: RequestError.SessionExpired) {
-                throw error
-            } catch (error: RequestError.RateLimited) {
-                throw error
-            } catch (_: Exception) {
-                // 新生无三元组时仅做探测，失败则回退默认规则。
-            }
-            return null
-        }
-        val form = encodeForm(
-            listOf(
-                "jg_id" to jgId,
-                "njdm_id" to njdmId,
-                "zyh_id" to zyhId,
-                "dlbs" to "",
-                "currentPage_cx" to "1",
-                "_search" to "false",
-                "nd" to millisProvider().toString(),
-                "queryModel.showCount" to "15",
-                "queryModel.currentPage" to "1",
-                "queryModel.sortName" to "",
-                "queryModel.sortOrder" to "asc",
-                "time" to "0",
-            ),
-        )
-        val resp = requestWithRenew("POST", url(PLAN_QUERY_PATH), form, true, MAX_JSON_BYTES, onProgress, step, totalSteps)
-        val data = try {
-            JsonCodec.parseObject(resp.body)
-        } catch (_: IOException) {
-            return null
-        }
-        val list = JsonCodec.asList(data["items"]) ?: return null
-        if (list.isEmpty()) return null
-        val matching = list.mapNotNull(JsonCodec::asMap).filter { item ->
-            val itemJg = JsonCodec.asTrimmedString(item["jg_id"])
-            val itemNj = JsonCodec.asTrimmedString(item["njdm_id"])
-            val itemZy = JsonCodec.asTrimmedString(item["zyh_id"])
-            (itemJg.isEmpty() || itemJg == jgId) &&
-                (itemNj.isEmpty() || itemNj == njdmId) &&
-                (itemZy.isEmpty() || itemZy == zyhId)
-        }
-        if (matching.size != 1) return null
-        return JsonCodec.asTrimmedString(matching[0]["jxzxjhxx_id"]).takeIf { it.isNotEmpty() }
-    }
-
-    private fun queryPaginated(
-        targetUrl: URI,
-        baseForm: String,
-        onProgress: (ProgressUpdate) -> Unit,
-        step: Int,
-        totalSteps: Int,
-    ): List<Map<String, Any?>> {
-        val items = ArrayList<Map<String, Any?>>()
-        for (page in 1..20) {
-            val body = "$baseForm&queryModel.showCount=1000&queryModel.currentPage=$page"
-            val resp = requestWithRenew("POST", targetUrl, body, true, MAX_JSON_BYTES, onProgress, step, totalSteps)
-            val data = try {
-                JsonCodec.parseObject(resp.body)
-            } catch (_: IOException) {
-                throw RequestError.Protocol("教务查询返回非 JSON 数据")
-            }
-            val totalResult = JsonCodec.asTrimmedString(data["totalResult"]).toLongOrNull()
-            val totalPage = JsonCodec.asTrimmedString(data["totalPage"]).toLongOrNull()
-            val rawItems = data["items"]
-            if (page == 1 && rawItems == null && totalResult == 0L && totalPage == 0L) {
-                return items
-            }
-            val pageItems = JsonCodec.asList(rawItems)
-                ?: throw RequestError.Protocol("教务分页响应缺少 items 列表")
-            for (entry in pageItems) {
-                JsonCodec.asMap(entry)?.let(items::add)
-            }
-            val maxPage = totalPage ?: 0L
-            if (pageItems.size < 1000 && maxPage <= page) return items
-            if (maxPage > 0L && page >= maxPage) return items
-        }
-        throw RequestError.Protocol("教务记录分页过多，未生成不完整统计")
     }
 
     private fun requestWithRenew(
@@ -791,12 +696,12 @@ internal class SchoolApiClient(
         private const val SCHEDULE_API_PATH = "/jwglxt/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N253508"
         private const val SCHEDULE_PROBE_PATH = "/jwglxt/kbcx/xskbcx_cxXsKb.html?gnmkdm=index"
         private const val GRADE_EXPORT_PATH = "/jwglxt/cjcx/cjcx_dcXsKccjList.html"
-        private const val CREDIT_GRADES_PATH = "/jwglxt/cjcx/cjcx_cxXsgrcj.html?doType=query&gnmkdm=N305005"
-        private const val PLAN_QUERY_PATH = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html?doType=query&gnmkdm=N153540"
-        private const val PLAN_PAGE_PATH = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html?gnmkdm=N153540&layout=default"
-        private const val PLAN_REQ_PATH = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhxdyqIndex.html"
-        private const val PLAN_NODE_COURSES_PATH = "/jwglxt/jxzxjhgl/jxzxjhxfyq_cxJxzxjhxfyqKcxx.html?gnmkdm=N153540"
-        private const val ENROLLED_COURSES_PATH = "/jwglxt/xkcx/xkmdcx_cxXkmdcxIndex.html?doType=query&gnmkdm=N255010"
+        private const val ACADEMIC_PROGRESS_INDEX_PATH =
+            "/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html?gnmkdm=N105515&layout=default"
+        private const val ACADEMIC_PROGRESS_KCXX_PATH =
+            "/jwglxt/xsxy/xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515"
+        private const val ACADEMIC_PROGRESS_FKCXX_PATH =
+            "/jwglxt/xsxy/xsxyqk_cxJxzxjhxfyqFKcxx.html?gnmkdm=N105515"
         private const val SESSION_CHECK_POST_PATH = "/jwglxt/xtgl/index_cxWdyy.html?localeKey=zh_CN&gnmkdm=index"
         private const val SESSION_CHECK_GET_PATH = "/jwglxt/xtgl/index_initMenu.html"
 
@@ -813,47 +718,411 @@ internal class SchoolApiClient(
             "xmcj@成绩",
             "xmblmc@成绩分项",
         )
-        internal val ALLOWED_GRADE_FIELDS = listOf(
-            "kch",
-            "kcbh",
-            "kcmc",
-            "xf",
-            "cj",
-            "zcjmc",
-            "xmcj",
-            "cjsfzf",
-            "kclbmc",
-            "kcflmc",
-            "kcbdlbmc",
-            "kcxzmc",
-            "kclb",
-            "kcfl",
-            "kcxz",
-            "kclbdm",
-            "xnm",
-            "xnmmc",
-            "xqm",
-            "xqmmc",
+
+        internal class AcademicHiddenParams(
+            val xhId: String,
+            val cjlrxn: String,
+            val cjlrxq: String,
+            val bkcjlrxn: String,
+            val bkcjlrxq: String,
+            val xscjcxkz: String,
+            val cjcxkzzt: String,
+            val cjztkz: String,
+            val cjzt: String,
+        ) {
+            fun extraPairs(): List<Pair<String, String>> = listOf(
+                "cjlrxn" to cjlrxn,
+                "cjlrxq" to cjlrxq,
+                "bkcjlrxn" to bkcjlrxn,
+                "bkcjlrxq" to bkcjlrxq,
+                "xscjcxkz" to xscjcxkz,
+                "cjcxkzzt" to cjcxkzzt,
+                "cjztkz" to cjztkz,
+                "cjzt" to cjzt,
+            )
+        }
+
+        internal data class ParsedAcademicNode(
+            val id: String,
+            val parentId: String?,
+            val label: String,
+            val relationCode: String,
+            val courseAttr: String,
+            val isLeaf: Boolean,
+            val requiredCredits: Double?,
+            val earnedCredits: Double?,
+            val passedFlag: Boolean?,
+            val courseGroups: List<String>,
         )
 
-        private val LI_REGEX = Regex("li id='li([0-9A-Fa-f]{32})'")
-        private val TITLE_REGEX = Regex("id='p[0-9A-Fa-f]{32}'\\s+yqzdxf='[\\d.]+'\\s*>([^<]*)")
-        private val JDKCSX_REGEX = Regex("class='more' jdkcsx='([^']*)'")
+        internal class ParsedAcademicIndex(
+            val generatedAt: String,
+            val summaryCounts: Map<String, Long>,
+            val nodes: List<ParsedAcademicNode>,
+            val hasOutside: Boolean,
+            val hasInnovation: Boolean,
+            val hidden: AcademicHiddenParams,
+        )
+
+        private val INPUT_TAG_REGEX = Regex("<input\\b[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val ALERT_BOX_REGEX = Regex(
+            """<div\b[^>]*\bid\s*=\s*['"]alertBox['"][^>]*>(.*?)</div>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val TIME_REGEX = Regex("""统计时间\s*([^<）)\r\n]+?)\s*之前有效""")
+        private val PLAN_TOTAL_REGEX = Regex("""(?:计划内)?(?:总课程|课程总数|共|总计)\s*[:：]?\s*(\d+)\s*门?""")
+        private val PASSED_REGEX = Regex("""通过\s*[:：]?\s*(\d+)""")
+        private val FAILED_REGEX = Regex("""未通过\s*[:：]?\s*(\d+)""")
+        private val UNTAKEN_REGEX = Regex("""未修\s*[:：]?\s*(\d+)""")
+        private val IN_PROGRESS_REGEX = Regex("""(?:在读|在修)\s*[:：]?\s*(\d+)""")
+        private val GROUP_DIV_REGEX = Regex(
+            """<div\b[^>]*\bid\s*=\s*\\?['"]kcxx([0-9A-Za-z_]+)\\?['"][^>]*>(.*?)</div>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val GROUP_TEXT_REGEX = Regex("""课程组\s*[:：]\s*([^;\r\n]+)""")
+        private val P_BLOCK_REGEX = Regex("<p\\b[^>]*>(.*?)</p>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val LABEL_CUT_REGEX = Regex("""^(.*?)(?:\s*(?:最低要求|要求学分|要求最低学分|课程总学分|已修学分|获得学分|还差|未修|通过|未通过|[:：])\s*)""")
+        private val LI_TOKEN_REGEX = Regex("<li\\b[^>]*>|</li>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val APPEND_TO_REGEX = Regex(
+            """appendTo\s*\(\s*\$\s*\(\s*\\?['"]#(?:li|ul)([0-9A-Za-z_]+)\\?['"]\s*\)\s*\)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val DIV_TAG_REGEX = Regex("<div\\b[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val P_TAG_REGEX = Regex("<p\\b[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val MORE_TAG_REGEX = Regex("<a\\b[^>]*jdkcsx\\s*=[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val GROUP_SPLIT_REGEX = Regex("[,，、]")
+
+        private fun firstNonEmpty(obj: Map<String, Any?>, vararg keys: String): String {
+            for (key in keys) {
+                val value = JsonCodec.asTrimmedString(obj[key])
+                if (value.isNotEmpty()) return value
+            }
+            return ""
+        }
+
+        private fun parseNonNegNumber(raw: String?): Double? {
+            val trimmed = raw?.trimStart('\uFEFF')?.trim().orEmpty()
+            if (trimmed.isEmpty() || !trimmed.all { it.isDigit() || it == '.' }) return null
+            val num = trimmed.toDoubleOrNull() ?: return null
+            if (!num.isFinite() || num < 0.0) return null
+            return kotlin.math.round(num * 100.0) / 100.0
+        }
+
+        private fun mapRawAcademicCourse(entry: Any?): Map<String, Any?>? {
+            val obj = JsonCodec.asMap(entry) ?: return null
+            val code = JsonCodec.asTrimmedString(obj["KCH"])
+            val name = JsonCodec.asTrimmedString(obj["KCMC"])
+            if (code.isEmpty() && name.isEmpty()) return null
+            val credit = parseNonNegNumber(firstNonEmpty(obj, "XF", "JHXF")) ?: 0.0
+            return linkedMapOf<String, Any?>(
+                "code" to code,
+                "name" to name.ifEmpty { code },
+                "credit" to credit,
+                "hours" to JsonCodec.asTrimmedString(obj["XSXXXX"]),
+                "statusCode" to JsonCodec.asTrimmedString(obj["XDZT"]),
+                "score" to JsonCodec.asTrimmedString(obj["CJ"]),
+                "maxScore" to JsonCodec.asTrimmedString(obj["MAXCJ"]),
+                "makeupScore" to JsonCodec.asTrimmedString(obj["MBKCJ"]),
+                "retakeScore" to JsonCodec.asTrimmedString(obj["MCXCJ"]),
+                "gradePoint" to JsonCodec.asTrimmedString(obj["JD"]),
+                "termYear" to firstNonEmpty(obj, "CJXNMC", "XNMC", "XNM"),
+                "termSemester" to firstNonEmpty(obj, "CJXQMC", "XQMMC", "XQM"),
+                "nature" to JsonCodec.asTrimmedString(obj["KCXZMC"]),
+                "category" to JsonCodec.asTrimmedString(obj["KCLBMC"]),
+                "groupName" to JsonCodec.asTrimmedString(obj["KCGSMC"]),
+                "inPlan" to JsonCodec.asTrimmedString(obj["SFJHKC"]),
+                "suggestedYear" to firstNonEmpty(obj, "JYXDXNMC", "JYXDXNM"),
+                "suggestedSemester" to firstNonEmpty(obj, "JYXDXQMC", "JYXDXQM"),
+            )
+        }
+
+        private fun mapRawInnovationItem(entry: Any?): Map<String, Any?>? {
+            val obj = JsonCodec.asMap(entry) ?: return null
+            val code = firstNonEmpty(obj, "KCH", "XMBH", "DM")
+            val name = firstNonEmpty(obj, "KCMC", "XMMC", "MC")
+            if (code.isEmpty() && name.isEmpty()) return null
+            val credit = parseNonNegNumber(firstNonEmpty(obj, "XF", "JHXF", "HDXF")) ?: 0.0
+            return linkedMapOf<String, Any?>(
+                "code" to code,
+                "name" to name.ifEmpty { code },
+                "credit" to credit,
+                "statusCode" to JsonCodec.asTrimmedString(obj["XDZT"]),
+                "score" to firstNonEmpty(obj, "CJ", "MAXCJ"),
+                "termYear" to firstNonEmpty(obj, "CJXNMC", "XNMC", "XNM"),
+                "termSemester" to firstNonEmpty(obj, "CJXQMC", "XQMMC", "XQM"),
+                "category" to firstNonEmpty(obj, "KCLBMC", "XMLBMC", "LB"),
+                "note" to firstNonEmpty(obj, "BZ", "SM"),
+            )
+        }
+
+        private fun stripHtmlTags(input: String): String {
+            val out = StringBuilder(input.length)
+            var inTag = false
+            for (ch in input) {
+                when {
+                    ch == '<' -> inTag = true
+                    ch == '>' -> {
+                        inTag = false
+                        out.append(' ')
+                    }
+                    !inTag -> out.append(ch)
+                }
+            }
+            return out.toString().replace("&nbsp;", " ").replace('\u00A0', ' ')
+        }
 
         /**
-         * 裁剪学分成绩快照，仅保留学分统计必需的 20 个字段，移除学号、姓名、班级、院系 ID 等个人身份字段。
-         * 纯接口与 WebView 两条通道共用。
+         * 严格按前置边界提取 HTML 属性值（避免 `xfyqjd_id` 误匹配 `fxfyqjd_id`），
+         * 兼容单引号、双引号及内联脚本中的 `\'` / `\"` 转义引号。
          */
-        fun sanitizeCreditItems(rawItems: List<Map<String, Any?>>): List<Map<String, Any?>> =
-            rawItems.map { item ->
-                val clean = LinkedHashMap<String, Any?>()
-                for (field in ALLOWED_GRADE_FIELDS) {
-                    if (item.containsKey(field)) {
-                        clean[field] = item[field]
+        internal fun extractHtmlAttr(snippet: String, name: String): String? {
+            val len = snippet.length
+            val needleLen = name.length
+            var pos = 0
+            while (pos + needleLen <= len) {
+                val boundaryOk = pos == 0 || snippet[pos - 1].let {
+                    it == ' ' || it == '\t' || it == '\r' || it == '\n' ||
+                        it == '<' || it == '"' || it == '\'' || it == ';'
+                }
+                if (boundaryOk && snippet.regionMatches(pos, name, 0, needleLen, ignoreCase = true)) {
+                    var cursor = pos + needleLen
+                    while (cursor < len && snippet[cursor].isWhitespace()) cursor++
+                    if (cursor < len && snippet[cursor] == '=') {
+                        cursor++
+                        while (cursor < len && snippet[cursor].isWhitespace()) cursor++
+                        if (cursor >= len) return null
+                        var escaped = false
+                        if (snippet[cursor] == '\\' && cursor + 1 < len) {
+                            escaped = true
+                            cursor++
+                        }
+                        val quote = snippet[cursor]
+                        if (quote == '\'' || quote == '"') {
+                            cursor++
+                            val start = cursor
+                            while (cursor < len) {
+                                if (escaped && snippet[cursor] == '\\' && cursor + 1 < len && snippet[cursor + 1] == quote) {
+                                    return snippet.substring(start, cursor).trimStart('\uFEFF').trim()
+                                }
+                                if (!escaped && snippet[cursor] == quote) {
+                                    return snippet.substring(start, cursor).trimStart('\uFEFF').trim()
+                                }
+                                cursor++
+                            }
+                            return null
+                        }
                     }
                 }
-                clean
+                pos++
             }
+            return null
+        }
+
+        private fun extractHiddenInput(html: String, name: String): String {
+            for (match in INPUT_TAG_REGEX.findAll(html)) {
+                val tag = match.value
+                if (extractHtmlAttr(tag, "id") == name || extractHtmlAttr(tag, "name") == name) {
+                    extractHtmlAttr(tag, "value")?.let { return it }
+                }
+            }
+            return ""
+        }
+
+        private fun extractSummaryFromAlertBox(html: String): Pair<String, Map<String, Long>> {
+            val counts = LinkedHashMap<String, Long>()
+            val match = ALERT_BOX_REGEX.find(html) ?: return "" to counts
+            val text = stripHtmlTags(match.groupValues[1])
+            val generatedAt = TIME_REGEX.find(text)?.groupValues?.get(1)?.trimStart('\uFEFF')?.trim().orEmpty()
+            val splitIdx = text.indexOf("计划外")
+            val planText = if (splitIdx >= 0) text.substring(0, splitIdx) else text
+            val outsideText = if (splitIdx >= 0) text.substring(splitIdx) else ""
+            fun grab(hay: String, regex: Regex): Long? = regex.find(hay)?.groupValues?.get(1)?.toLongOrNull()
+            grab(planText, PLAN_TOTAL_REGEX)?.let { counts["planTotal"] = it }
+            grab(planText, PASSED_REGEX)?.let { counts["planPassed"] = it }
+            grab(planText, FAILED_REGEX)?.let { counts["planFailed"] = it }
+            grab(planText, UNTAKEN_REGEX)?.let { counts["planUntaken"] = it }
+            grab(planText, IN_PROGRESS_REGEX)?.let { counts["planInProgress"] = it }
+            if (outsideText.isNotEmpty()) {
+                grab(outsideText, PASSED_REGEX)?.let { counts["outsidePassed"] = it }
+                grab(outsideText, FAILED_REGEX)?.let { counts["outsideFailed"] = it }
+            }
+            return generatedAt to counts
+        }
+
+        private fun extractCourseGroupsMap(html: String): Map<String, List<String>> {
+            val result = LinkedHashMap<String, List<String>>()
+            for (match in GROUP_DIV_REGEX.findAll(html)) {
+                val id = match.groupValues[1]
+                val text = stripHtmlTags(match.groupValues[2])
+                val rawGroups = GROUP_TEXT_REGEX.find(text)?.groupValues?.get(1) ?: continue
+                val groups = ArrayList<String>()
+                for (part in rawGroups.split(GROUP_SPLIT_REGEX)) {
+                    val clean = part.trimStart('\uFEFF').trim()
+                    if (clean.isNotEmpty() && clean !in groups) groups.add(clean)
+                }
+                if (groups.isNotEmpty()) result[id] = groups
+            }
+            return result
+        }
+
+        private fun cleanNodeLabel(chunk: String, id: String): String {
+            var raw = ""
+            for (match in P_BLOCK_REGEX.findAll(chunk)) {
+                val full = match.value
+                val expectedId = "p$id"
+                if (extractHtmlAttr(full, "id") == expectedId || raw.isEmpty()) {
+                    raw = stripHtmlTags(match.groupValues[1])
+                    if (extractHtmlAttr(full, "id") == expectedId) break
+                }
+            }
+            val beforeQuote = raw.substringBefore('"')
+            val trimmed = beforeQuote.substringBefore("+$").trimStart('\uFEFF').trim()
+            val cut = LABEL_CUT_REGEX.find(trimmed)?.groupValues?.get(1)?.trimStart('\uFEFF')?.trim()
+            return cut?.takeIf { it.isNotEmpty() } ?: trimmed.ifEmpty { "未命名模块" }
+        }
+
+        internal fun parseAcademicProgressIndexHtml(html: String): ParsedAcademicIndex {
+            val (generatedAt, summaryCounts) = extractSummaryFromAlertBox(html)
+            val groupsMap = extractCourseGroupsMap(html)
+            val hidden = AcademicHiddenParams(
+                xhId = extractHiddenInput(html, "xh_id"),
+                cjlrxn = extractHiddenInput(html, "cjlrxn"),
+                cjlrxq = extractHiddenInput(html, "cjlrxq"),
+                bkcjlrxn = extractHiddenInput(html, "bkcjlrxn"),
+                bkcjlrxq = extractHiddenInput(html, "bkcjlrxq"),
+                xscjcxkz = extractHiddenInput(html, "xscjcxkz"),
+                cjcxkzzt = extractHiddenInput(html, "cjcxkzzt"),
+                cjztkz = extractHiddenInput(html, "cjztkz"),
+                cjzt = extractHiddenInput(html, "cjzt"),
+            )
+            var hasOutside = html.contains("qtkcxfyq")
+            var hasInnovation = html.contains("cxcyqkxfyq")
+
+            val tokens = LI_TOKEN_REGEX.findAll(html).toList()
+            val nodes = ArrayList<ParsedAcademicNode>()
+            val seenIds = HashSet<String>()
+            val stack = ArrayList<String?>()
+
+            for ((idx, tok) in tokens.withIndex()) {
+                val tagStr = tok.value
+                if (tagStr.startsWith("</")) {
+                    if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+                    continue
+                }
+                val start = tok.range.first
+                val end = tokens.getOrNull(idx + 1)?.range?.first ?: minOf(html.length, start + 6000)
+                val chunk = if (end > start) html.substring(start, end) else tagStr
+
+                val titleTag = DIV_TAG_REGEX.findAll(chunk)
+                    .map { it.value }
+                    .firstOrNull {
+                        extractHtmlAttr(it, "class")?.contains("title") == true ||
+                            extractHtmlAttr(it, "xfyqjd_id") != null
+                    }.orEmpty()
+                val pTag = P_TAG_REGEX.find(chunk)?.value.orEmpty()
+                val moreTag = MORE_TAG_REGEX.find(chunk)?.value.orEmpty()
+
+                val id = extractHtmlAttr(tagStr, "xfyqjd_id")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(titleTag, "xfyqjd_id")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(tagStr, "id")?.removePrefix("li")?.takeIf { it != extractHtmlAttr(tagStr, "id") && it.isNotEmpty() }
+                    ?: ""
+
+                if (id.isEmpty()) {
+                    stack.add(null)
+                    continue
+                }
+                if (id == "qtkcxfyq") {
+                    hasOutside = true
+                    stack.add(null)
+                    continue
+                }
+                if (id == "cxcyqkxfyq") {
+                    hasInnovation = true
+                    stack.add(null)
+                    continue
+                }
+                if (!seenIds.add(id)) {
+                    stack.add(id)
+                    continue
+                }
+
+                val explicitParent = extractHtmlAttr(tagStr, "fxfyqjd_id")
+                    ?.takeIf { it.isNotEmpty() && it != id && it != "qtkcxfyq" && it != "cxcyqkxfyq" }
+                    ?: extractHtmlAttr(titleTag, "fxfyqjd_id")
+                        ?.takeIf { it.isNotEmpty() && it != id && it != "qtkcxfyq" && it != "cxcyqkxfyq" }
+                val nextTok = tokens.getOrNull(idx + 1)
+                val appendParent = if (nextTok != null && nextTok.value.startsWith("</")) {
+                    val afterClose = nextTok.range.last + 1
+                    val limit = minOf(
+                        html.length,
+                        tokens.getOrNull(idx + 2)?.range?.first ?: (afterClose + 240),
+                        afterClose + 240,
+                    )
+                    val window = if (limit > afterClose) html.substring(afterClose, limit) else ""
+                    APPEND_TO_REGEX.find(window)?.groupValues?.get(1)?.takeIf {
+                        it.isNotEmpty() && it != id && it != "jxdyq" && it != "qtkcxfyq" && it != "cxcyqkxfyq"
+                    }
+                } else {
+                    null
+                }
+                val stackParent = stack.lastOrNull { it != null }?.takeIf { it != id }
+                val parentId = explicitParent ?: appendParent ?: stackParent
+
+                val relationCode = extractHtmlAttr(titleTag, "xfyqzjdgx")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(tagStr, "xfyqzjdgx")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(pTag, "xfyqzjdgx").orEmpty()
+                val courseAttr = extractHtmlAttr(titleTag, "jdkcsx")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(tagStr, "jdkcsx")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(moreTag, "jdkcsx").orEmpty()
+                val sfmjd = extractHtmlAttr(titleTag, "sfmjd")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(tagStr, "sfmjd")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(pTag, "sfmjd").orEmpty()
+                val leafAttr = extractHtmlAttr(titleTag, "leaf")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(tagStr, "leaf").orEmpty()
+                val isLeaf = if (sfmjd.isNotEmpty()) sfmjd == "1" else leafAttr == "true"
+
+                val requiredCredits = parseNonNegNumber(extractHtmlAttr(pTag, "yqzdxf"))
+                    ?: parseNonNegNumber(extractHtmlAttr(titleTag, "yqzdxf"))
+                    ?: parseNonNegNumber(extractHtmlAttr(tagStr, "yqzdxf"))
+                val earnedCredits = parseNonNegNumber(extractHtmlAttr(pTag, "yxxf"))
+                    ?: parseNonNegNumber(extractHtmlAttr(titleTag, "yxxf"))
+                    ?: parseNonNegNumber(extractHtmlAttr(tagStr, "yxxf"))
+                    ?: parseNonNegNumber(extractHtmlAttr(tagStr, "kcxf"))
+                val sftg = extractHtmlAttr(pTag, "sftg")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(titleTag, "sftg")?.takeIf { it.isNotEmpty() }
+                    ?: extractHtmlAttr(tagStr, "sftg").orEmpty()
+                val passedFlag = when (sftg) {
+                    "1" -> true
+                    "0" -> false
+                    else -> null
+                }
+
+                nodes.add(
+                    ParsedAcademicNode(
+                        id = id,
+                        parentId = parentId,
+                        label = cleanNodeLabel(chunk, id),
+                        relationCode = relationCode,
+                        courseAttr = courseAttr,
+                        isLeaf = isLeaf,
+                        requiredCredits = requiredCredits,
+                        earnedCredits = earnedCredits,
+                        passedFlag = passedFlag,
+                        courseGroups = groupsMap[id] ?: emptyList(),
+                    ),
+                )
+                stack.add(id)
+            }
+
+            return ParsedAcademicIndex(
+                generatedAt = generatedAt,
+                summaryCounts = summaryCounts,
+                nodes = nodes,
+                hasOutside = hasOutside,
+                hasInnovation = hasInnovation,
+                hidden = hidden,
+            )
+        }
 
         internal fun resolveScheduleTermCodes(academicYear: String?, semester: String?): Pair<String?, String?> {
             val xnm = academicYear?.trim()?.substringBefore('-')?.takeIf {
@@ -920,33 +1189,6 @@ internal class SchoolApiClient(
                 end--
             }
             return end
-        }
-
-        internal fun extractRequirementNodes(html: String): List<Pair<String, String>> {
-            val matches = LI_REGEX.findAll(html).toList()
-            val seen = HashSet<String>()
-            val nodes = ArrayList<Pair<String, String>>()
-            for ((index, match) in matches.withIndex()) {
-                val nodeId = match.groupValues[1]
-                if (nodeId.isEmpty() || !seen.add(nodeId)) continue
-                val start = match.range.first
-                val end = matches.getOrNull(index + 1)?.range?.first ?: minOf(html.length, start + 6000)
-                if (end <= start) continue
-                val chunk = html.substring(start, end)
-                val title = TITLE_REGEX.find(chunk)?.groupValues?.get(1).orEmpty()
-                if (
-                    !(title.contains("思想政治理论") ||
-                        title.contains("安全教育") ||
-                        title.contains("艺术体育") ||
-                        title.contains("四史") ||
-                        title.contains("文化"))
-                ) {
-                    continue
-                }
-                val jdkcsx = JDKCSX_REGEX.find(chunk)?.groupValues?.get(1) ?: "1"
-                nodes.add(nodeId to jdkcsx)
-            }
-            return nodes
         }
 
         private fun startsWith(bytes: ByteArray, prefix: ByteArray): Boolean =

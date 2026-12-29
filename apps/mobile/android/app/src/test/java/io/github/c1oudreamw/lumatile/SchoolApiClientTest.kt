@@ -377,54 +377,71 @@ class SchoolApiClientTest {
     }
 
     @Test
-    fun creditApiUsesPlusSortNameStripsBomMergesEnrolledAndStripsPii() {
-        val nodeId = "0123456789ABCDEF0123456789ABCDEF"
-        var gradeBody = ""
+    fun creditApiParsesBothHtmlVariantsSplitsKcxxAndStripsAllPii() {
+        val indexHtml = """
+            <html><body>
+              <div id="alertBox">保密姓名（202400001） 统计时间2026-12-29 10:00之前有效 计划内总课程10门，通过6，未通过1，未修2，在读1；计划外通过1，未通过0</div>
+              <input type="hidden" id="xh_id" name="xh_id" value="SECRET_XH_ID">
+              <input type="hidden" name="cjlrxn" value="2026">
+              <input type="hidden" name="cjlrxq" value="3">
+              <input type="hidden" name="bkcjlrxn" value="2025">
+              <input type="hidden" name="bkcjlrxq" value="12">
+              <input type="hidden" name="xscjcxkz" value="1">
+              <input type="hidden" name="cjcxkzzt" value="0">
+              <input type="hidden" name="cjztkz" value="1">
+              <input type="hidden" name="cjzt" value="3">
+              <ul>
+                <li id="liROOT1" fxfyqjd_id="" xfyqjd_id="ROOT1" sfmjd="0">
+                  <div class="title" xfyqzjdgx="1" xfyqjd_id="ROOT1" sfmjd="0"><p id="pROOT1" yqzdxf="10" yxxf="8" sftg="0">主修</p></div>
+                  <ul>
+                    <li id="liLEAF1" xfyqjd_id="LEAF1" fxfyqjd_id="ROOT1" sfmjd="1" jdkcsx="1">
+                      <div class="title" jdkcsx="1" leaf="false" sfmjd="1" xfyqjd_id="LEAF1"><p id="pLEAF1" yqzdxf="6" yxxf="6" sftg="1">公共必修课&nbsp;最低要求学分:6</p></div>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+              <script>
+                ${'$'}("<ul id='ulLEAF2'><li id='liLEAF2' fxfyqjd_id='' xfyqjd_id='LEAF2' sfmjd='1'><div class='title' jdkcsx='4' xfyqjd_id='LEAF2' sfmjd='1'><p id='pLEAF2' yqzdxf='4' yxxf='2' sftg='0'>其他模块</p></div></li></ul>").appendTo(${'$'}("#liROOT1"));
+              </script>
+              <div id="kcxxLEAF2">课程组: 体育类，自然科学类,人文社科类</div>
+              <div id="qtkcxfyq"></div>
+              <div id="cxcyqkxfyq"></div>
+            </body></html>
+        """.trimIndent()
+
         MockServer { req ->
             when {
-                req.target.contains("cjcx_cxXsgrcj.html") -> {
-                    gradeBody = req.body
+                req.target.contains("xsxyqk_cxXsxyqkIndex.html") -> MockResponse(
+                    200,
+                    listOf("Content-Type" to "text/html;charset=UTF-8"),
+                    indexHtml.toByteArray(Charsets.UTF_8),
+                )
+                req.target.contains("xsxyqk_cxJxzxjhxfyqKcxx.html") && req.body.contains("xfyqjd_id=LEAF1") -> {
+                    assertTrue(req.body.contains("xh_id=SECRET_XH_ID"))
                     MockResponse.json(
-                        """
-                        {
-                          "totalPage": 1,
-                          "items": [
-                            {
-                              "kch": "C001", "kcmc": "党史", "xf": "1", "cj": "90", "cjsfzf": "否",
-                              "kclbmc": "公共选修课", "xnm": "2026", "xqm": "3",
-                              "jg_id": "JG1", "njdm_id": "2024", "zyh_id": "ZY1",
-                              "xh": "202400001", "xm": "测试姓名", "bj": "计科2401", "jgmc": "计算机学院"
-                            },
-                            {"kch": "VOID", "kcmc": "作废课", "cjsfzf": "是", "xnm": "2026", "xqm": "3"}
-                          ]
-                        }
-                        """.trimIndent(),
+                        """[{"KCH":"MATH101","KCMC":"高等数学","XF":"6","XDZT":"4","CJ":"90","XH":"202400001","XM":"保密姓名","BJMC":"计科2401"}]""",
                         withBom = true,
                     )
                 }
-                req.target.contains("jxzxjhck_cxJxzxjhckIndex.html") -> MockResponse.json(
-                    """{"items":[{"jxzxjhxx_id":"PLAN1","jg_id":"JG1","njdm_id":"2024","zyh_id":"ZY1"}]}""",
-                )
-                req.target.contains("jxzxjhck_cxJxzxjhxdyqIndex.html") -> MockResponse(
-                    200,
-                    listOf("Content-Type" to "text/html;charset=UTF-8"),
-                    """<ul><li id='li$nodeId'><p id='p$nodeId' yqzdxf='2'>思想政治理论</p><a class='more' jdkcsx='1'></a></li></ul>""".toByteArray(),
-                )
-                req.target.contains("jxzxjhxfyq_cxJxzxjhxfyqKcxx.html") -> MockResponse.json(
-                    """[{"KCH":"C001","KCMC":"党史"}]""",
-                )
-                req.target.contains("xkmdcx_cxXkmdcxIndex.html") -> MockResponse.json(
-                    """
-                    {
-                      "totalPage": 1,
-                      "items": [
-                        {"kch": "C001", "kcmc": "党史", "xnm": "2026", "xqm": "3", "xh": "202400001"},
-                        {"kch": "C002", "kcmc": "消防安全", "xf": "2", "kclbmc": "公共选修课", "xnm": "2026", "xqm": "12", "xh": "202400001", "xm": "测试姓名"}
-                      ]
-                    }
-                    """.trimIndent(),
-                )
-                else -> MockResponse.json("{}")
+                req.target.contains("xsxyqk_cxJxzxjhxfyqFKcxx.html") -> {
+                    assertTrue(req.body.contains("xfyqjd_id=LEAF2"))
+                    MockResponse.json(
+                        """[{"KCH":"GE01","KCMC":"现代科学导论","JHXF":"2","XDZT":"4","CJ":"88","KCGSMC":"自然科学类","XH_ID":"SECRET_XH_ID"}]""",
+                    )
+                }
+                req.target.contains("xsxyqk_cxJxzxjhxfyqKcxx.html") && req.body.contains("xfyqjd_id=qtkcxfyq") -> {
+                    assertTrue(req.body.contains("cjlrxn=2026"))
+                    assertTrue(req.body.contains("bkcjlrxq=12"))
+                    MockResponse.json(
+                        """[{"KCH":"OUT1","KCMC":"计划外课","XF":"1","XDZT":"4","CJ":"85","XM":"保密姓名"}]""",
+                    )
+                }
+                req.target.contains("xsxyqk_cxJxzxjhxfyqKcxx.html") && req.body.contains("xfyqjd_id=cxcyqkxfyq") -> {
+                    MockResponse.json(
+                        """[{"XMBH":"CX1","XMMC":"创新竞赛","HDXF":"2","XDZT":"4","CJ":"通过"}]""",
+                    )
+                }
+                else -> MockResponse.json("[]")
             }
         }.use { server ->
             val client = SchoolApiClient(
@@ -433,34 +450,92 @@ class SchoolApiClientTest {
             )
             val outcome = client.fetchCreditReport()
             assertTrue(outcome is ApiOutcome.Success)
-            // 验证 sortName 编码为 '+' 而非 '%2B'
-            assertTrue(gradeBody.contains("queryModel.sortName=+&"))
-            assertFalse(gradeBody.contains("queryModel.sortName=%2B"))
-
             val capture = (outcome as ApiOutcome.Success).data
-            val items = JsonCodec.asList(capture["items"])!!.map { JsonCodec.asMap(it)!! }
-            assertEquals(listOf("C001", "C002"), items.map { it["kch"] })
-            assertEquals("", items[1]["cj"])
-            for (item in items) {
-                for (forbidden in listOf("xh", "xm", "bj", "jgmc", "jg_id", "njdm_id", "zyh_id")) {
-                    assertFalse("must strip $forbidden", item.containsKey(forbidden))
-                }
+            val serialized = JsonCodec.stringify(capture)
+            for (forbidden in listOf("SECRET_XH_ID", "202400001", "保密姓名", "计科2401", "<html")) {
+                assertFalse("must strip $forbidden", serialized.contains(forbidden))
             }
-            val courseMap = JsonCodec.asMap(capture["course_map"])!!
-            assertNotNull(courseMap[nodeId])
+            assertEquals(2, capture["schemaVersion"])
+            assertEquals("2026-12-29 10:00", capture["generatedAt"])
+            val nodes = JsonCodec.asList(capture["nodes"])!!.map { JsonCodec.asMap(it)!! }
+            assertEquals(3, nodes.size)
+            assertEquals("ROOT1", nodes[1]["parentId"])
+            assertEquals(true, nodes[1]["isLeaf"])
+            assertEquals("ROOT1", nodes[2]["parentId"])
+            assertEquals(listOf("体育类", "自然科学类", "人文社科类"), nodes[2]["courseGroups"])
+            assertEquals(1, JsonCodec.asList(capture["outsideCourses"])!!.size)
+            assertEquals(1, JsonCodec.asList(capture["innovationItems"])!!.size)
         }
+
+        // 属性边界校验：xfyqjd_id 不得误匹配 fxfyqjd_id
+        val tag = """<li id="liCHILD" fxfyqjd_id="PARENT_ID" xfyqjd_id="CHILD_ID">"""
+        assertEquals("CHILD_ID", SchoolApiClient.extractHtmlAttr(tag, "xfyqjd_id"))
+        assertEquals("PARENT_ID", SchoolApiClient.extractHtmlAttr(tag, "fxfyqjd_id"))
+        assertEquals(null, SchoolApiClient.extractHtmlAttr("""<li fxfyqjd_id="PARENT_ONLY">""", "xfyqjd_id"))
     }
 
     @Test
-    fun creditReportPropagatesHttp904AndGradeExportFallsBackOnDoubleMismatch() {
-        // 学分统计在修课程遇 HTTP 904 必须触发 FallbackToWebView，不得吞掉后以残缺结果成功返回
+    fun creditReportDistinguishesPartialWarningAllLeafFailureHttp904AndGradeFallback() {
+        val twoLeafHtml = """
+            <li id="liR" xfyqjd_id="R" fxfyqjd_id="" sfmjd="0"><div class="title" xfyqjd_id="R"><p id="pR" yqzdxf="4" yxxf="2">主修</p></div>
+              <li id="liA" xfyqjd_id="A" fxfyqjd_id="R" sfmjd="1" jdkcsx="1"><div class="title" xfyqjd_id="A" jdkcsx="1"><p id="pA" yqzdxf="2" yxxf="2">模块A</p></div></li>
+              <li id="liB" xfyqjd_id="B" fxfyqjd_id="R" sfmjd="1" jdkcsx="4"><div class="title" xfyqjd_id="B" jdkcsx="4"><p id="pB" yqzdxf="2" yxxf="0">模块B</p></div></li>
+            </li>
+            <div id="qtkcxfyq"></div>
+        """.trimIndent()
+
+        // 部分节点失败 -> 成功并带显式 warnings
         MockServer { req ->
             when {
-                req.target.contains("cjcx_cxXsgrcj.html") -> MockResponse.json(
-                    """{"totalPage":1,"items":[{"kch":"C001","kcmc":"党史","xf":"1","cj":"90","cjsfzf":"否","xnm":"2026","xqm":"3"}]}""",
+                req.target.contains("xsxyqk_cxXsxyqkIndex.html") -> MockResponse(
+                    200,
+                    listOf("Content-Type" to "text/html;charset=UTF-8"),
+                    twoLeafHtml.toByteArray(Charsets.UTF_8),
                 )
-                req.target.contains("xkmdcx_cxXkmdcxIndex.html") -> MockResponse(904)
-                else -> MockResponse.json("{}")
+                req.body.contains("xfyqjd_id=A") -> MockResponse.json(
+                    """[{"KCH":"A1","KCMC":"课A","XF":"2","XDZT":"4"}]""",
+                )
+                else -> MockResponse(500)
+            }
+        }.use { server ->
+            val client = SchoolApiClient(
+                origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
+                initialJar = seedJar(),
+            )
+            val outcome = client.fetchCreditReport()
+            assertTrue(outcome is ApiOutcome.Success)
+            val warnings = JsonCodec.asList((outcome as ApiOutcome.Success).data["warnings"])!!.joinToString("")
+            assertTrue(warnings.contains("部分培养方案节点的课程明细读取失败"))
+            assertTrue(warnings.contains("其他课程"))
+        }
+
+        // 所有叶子失败 -> FallbackToWebView（不得伪装成功）
+        MockServer { req ->
+            when {
+                req.target.contains("xsxyqk_cxXsxyqkIndex.html") -> MockResponse(
+                    200,
+                    listOf("Content-Type" to "text/html;charset=UTF-8"),
+                    twoLeafHtml.toByteArray(Charsets.UTF_8),
+                )
+                else -> MockResponse(500)
+            }
+        }.use { server ->
+            val client = SchoolApiClient(
+                origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
+                initialJar = seedJar(),
+            )
+            assertTrue(client.fetchCreditReport() is ApiOutcome.FallbackToWebView)
+        }
+
+        // 学分统计叶子节点遇 HTTP 904 必须触发 FallbackToWebView
+        MockServer { req ->
+            when {
+                req.target.contains("xsxyqk_cxXsxyqkIndex.html") -> MockResponse(
+                    200,
+                    listOf("Content-Type" to "text/html;charset=UTF-8"),
+                    twoLeafHtml.toByteArray(Charsets.UTF_8),
+                )
+                else -> MockResponse(904)
             }
         }.use { server ->
             val client = SchoolApiClient(

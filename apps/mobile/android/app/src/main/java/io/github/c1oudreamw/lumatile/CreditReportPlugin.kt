@@ -17,8 +17,38 @@ import org.json.JSONObject
 @CapacitorPlugin(name = "CreditReport")
 class CreditReportPlugin : Plugin() {
     private val apiExecutor = Executors.newCachedThreadPool()
+    private val snapshotStore by lazy { CreditSnapshotStore.default(context) }
     @Volatile private var pendingTaskId: String? = null
     @Volatile private var pendingKeepLogin = true
+
+    @PluginMethod
+    fun getSnapshot(call: PluginCall) {
+        apiExecutor.execute {
+            try {
+                val snapshot = snapshotStore.load()
+                val payload = if (snapshot != null) {
+                    JSObject(JsonCodec.stringify(snapshot))
+                } else {
+                    JSONObject.NULL
+                }
+                activity.runOnUiThread { call.resolve(JSObject().put("capture", payload)) }
+            } catch (_: Exception) {
+                activity.runOnUiThread { call.resolve(JSObject().put("capture", JSONObject.NULL)) }
+            }
+        }
+    }
+
+    @PluginMethod
+    fun clearSnapshot(call: PluginCall) {
+        apiExecutor.execute {
+            try {
+                snapshotStore.clear()
+                activity.runOnUiThread { call.resolve() }
+            } catch (_: Exception) {
+                activity.runOnUiThread { call.reject("无法清除本地学业记录") }
+            }
+        }
+    }
 
     @PluginMethod
     fun start(call: PluginCall) {
@@ -91,10 +121,11 @@ class CreditReportPlugin : Plugin() {
         when (outcome) {
             is ApiOutcome.Success -> {
                 try {
-                    val captureJson = JSObject(JsonCodec.stringify(outcome.data))
+                    val saved = snapshotStore.save(outcome.data)
+                    val captureJson = JSObject(JsonCodec.stringify(saved))
                     activity.runOnUiThread { call.resolve(JSObject().put("capture", captureJson)) }
                 } catch (_: Exception) {
-                    activity.runOnUiThread { call.reject("无法解析学分统计数据，请重试") }
+                    activity.runOnUiThread { call.reject("无法保存或解析学业进度数据，请重试") }
                 } finally {
                     if (!keepLogin) clearAllSessionData(vault)
                     SchoolTaskCoordinator.release(taskId)
@@ -138,7 +169,7 @@ class CreditReportPlugin : Plugin() {
         cancelHandle: CancelHandle,
         webviewFallbackAttempted: Boolean,
     ) {
-        emitEvent(taskId, "api", "waiting_login", "请在教务窗口完成登录，成功后将自动继续快速接口…", 1, 5)
+        emitEvent(taskId, "api", "waiting_login", "请在教务窗口完成登录，成功后将自动继续快速接口…", 1, 4)
         val requestId = UUID.randomUUID().toString()
         SchoolTaskCoordinator.registerLoginCallback(requestId) { loginOutcome ->
             if (cancelHandle.isCancelled() || (!loginOutcome.succeeded && loginOutcome.errorMessage == null)) {
@@ -263,17 +294,14 @@ class CreditReportPlugin : Plugin() {
         }
         apiExecutor.execute {
             try {
-                if (file.length() !in 1..20L * 1024 * 1024) throw IllegalArgumentException("学分数据大小无效")
+                if (file.length() !in 1..20L * 1024 * 1024) throw IllegalArgumentException("学业进度数据大小无效")
                 val parsed = JsonCodec.parseObject(file.readBytes())
-                val rawItems = JsonCodec.asList(parsed["items"]) ?: throw IllegalArgumentException("学分数据格式无效")
-                if (JsonCodec.asMap(parsed["course_map"]) == null) throw IllegalArgumentException("学分数据格式无效")
-                // 双通道一致：WebView 采集回传前端前同样裁剪个人身份字段（xh/xm/bj/jgmc 等）。
-                val sanitizedItems = SchoolApiClient.sanitizeCreditItems(rawItems.mapNotNull(JsonCodec::asMap))
-                val clean = LinkedHashMap(parsed).apply { put("items", sanitizedItems) }
-                val data = JSObject(JsonCodec.stringify(clean))
+                // 双通道一致：WebView 采集回传同样经 CreditSnapshotStore 二次校验、脱敏并加密落盘。
+                val saved = snapshotStore.save(parsed)
+                val data = JSObject(JsonCodec.stringify(saved))
                 activity.runOnUiThread { call?.resolve(JSObject().put("capture", data)) }
             } catch (error: Exception) {
-                activity.runOnUiThread { call?.reject(error.message ?: "读取学分数据失败") }
+                activity.runOnUiThread { call?.reject(error.message ?: "读取学业进度数据失败") }
             } finally {
                 file.delete()
             }

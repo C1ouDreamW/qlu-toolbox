@@ -35,8 +35,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -65,10 +63,8 @@ class ScheduleImportActivity : AppCompatActivity() {
     private var completed = false
     private var resultDelivered = false
     private var temporaryFile: File? = null
-    private var creditPlan: JSONObject? = null
     private val domCaptureScript by lazy { assets.open("qlu-schedule-dom.js").bufferedReader().use { it.readText() } }
     private val creditCaptureScript by lazy { assets.open("credit-capture.js").bufferedReader().use { it.readText() } }
-    private val creditPlanObserverScript by lazy { assets.open("credit-plan-observer.js").bufferedReader().use { it.readText() } }
     private val scheduleExportInterceptorScript by lazy { assets.open("schedule-export-interceptor.js").bufferedReader().use { it.readText() } }
 
     private val accessTimeout = Runnable {
@@ -189,32 +185,19 @@ class ScheduleImportActivity : AppCompatActivity() {
         CookieManager.getInstance().apply { setAcceptCookie(true); setAcceptThirdPartyCookies(webView, false) }
         webView.webChromeClient = WebChromeClient()
         webView.webViewClient = RestrictedClient()
-        if (creditMode && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(webView, creditPlanObserverScript, setOf("https://jw.qlu.edu.cn"))
-        }
     }
 
     private inner class RestrictedClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = handleNavigation(request.url.toString(), request.isForMainFrame)
         @Deprecated("Deprecated in Android") override fun shouldOverrideUrlLoading(view: WebView, url: String) = handleNavigation(url, true)
 
-        override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-            if (creditMode && isPlanPage(url) && !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                view.evaluateJavascript(creditPlanObserverScript, null)
-            }
-        }
-
         override fun onPageFinished(view: WebView, url: String) {
             if (!GradeExportSecurity.isAllowedUrl(url) || completed) return
             if (!pageLoaded) { pageLoaded = true; handler.removeCallbacks(accessTimeout) }
-            if (creditMode && isPlanPage(url) && creditPlan == null) {
+            if (creditMode && isAcademicProgressPage(url)) {
                 actionButton.visibility = View.GONE
-                status("正在读取培养方案修读要求与官方课程映射…")
-                installExportInterceptor()
-            } else if (creditMode && isCreditPage(url) && creditPlan != null) {
-                actionButton.visibility = View.GONE
-                status("培养方案读取结束，正在准备读取全部成绩…")
-                waitForCreditPage(0)
+                status("正在读取学业情况与培养方案…")
+                waitForAcademicProgressTree(0)
             } else if (!creditMode && ScheduleImportSecurity.isSchedulePage(url)) {
                 actionButton.text = "导入当前课表"
                 actionButton.isEnabled = true
@@ -254,7 +237,7 @@ class ScheduleImportActivity : AppCompatActivity() {
     }
 
     private fun verifyLoginAndContinue(manual: Boolean) {
-        if (completed || (creditMode && polling) || (if (creditMode) isPlanPage(webView.url) || (creditPlan != null && isCreditPage(webView.url)) else ScheduleImportSecurity.isSchedulePage(webView.url))) return
+        if (completed || (creditMode && polling) || (if (creditMode) isAcademicProgressPage(webView.url) else ScheduleImportSecurity.isSchedulePage(webView.url))) return
         if (GradeExportSecurity.isLoggedInUrl(webView.url)) { openSchedulePage(); return }
         webView.evaluateJavascript("(() => Boolean(document.querySelector('#sessionUser') || document.querySelector('#sessionUserKey') || document.querySelector('a[href*=\\\"logout\\\"]')))()") { result ->
             if (result == "true" && GradeExportSecurity.isAllowedUrl(webView.url)) openSchedulePage()
@@ -265,30 +248,27 @@ class ScheduleImportActivity : AppCompatActivity() {
     private fun openSchedulePage() {
         syncCookiesToVault()
         actionButton.visibility = View.GONE
-        status("登录已验证，正在打开${if (creditMode) "培养方案" else "个人课表"}…")
-        webView.loadUrl(if (creditMode) PLAN_URL else ScheduleImportSecurity.SCHEDULE_URL)
+        status("登录已验证，正在打开${if (creditMode) "学业情况查询" else "个人课表"}…")
+        webView.loadUrl(if (creditMode) ACADEMIC_PROGRESS_URL else ScheduleImportSecurity.SCHEDULE_URL)
     }
 
-    private fun isPlanPage(url: String?) = GradeExportSecurity.isAllowedUrl(url) &&
-        url?.substringBefore('?') == PLAN_URL.substringBefore('?')
+    private fun isAcademicProgressPage(url: String?) = GradeExportSecurity.isAllowedUrl(url) &&
+        url?.substringBefore('?') == ACADEMIC_PROGRESS_URL.substringBefore('?')
 
-    private fun isCreditPage(url: String?) = GradeExportSecurity.isAllowedUrl(url) &&
-        url?.substringBefore('?') == CREDIT_URL.substringBefore('?')
-
-    private fun waitForCreditPage(attempt: Int) {
+    private fun waitForAcademicProgressTree(attempt: Int) {
         if (completed || polling) return
-        if (!isCreditPage(webView.url)) { fail("成绩页面已离开，请重新统计。"); return }
-        webView.evaluateJavascript("Boolean(document.querySelector('#xnm option[value]') && document.querySelector('#xqm option[value]') && document.querySelector('#xnm').options.length > 1 && document.querySelector('#xqm').options.length > 1)") { ready ->
+        if (!isAcademicProgressPage(webView.url)) { fail("学业情况页面已离开，请重新统计。"); return }
+        webView.evaluateJavascript("Boolean(document.querySelectorAll('li[fxfyqjd_id], li[xfyqjd_id], div.title[xfyqjd_id]').length > 0)") { ready ->
             if (completed) return@evaluateJavascript
             if (ready == "true") installExportInterceptor()
-            else if (attempt >= 60) fail("成绩页面学年学期未加载，请检查网络后重试。")
-            else handler.postDelayed({ waitForCreditPage(attempt + 1) }, 500L)
+            else if (attempt >= 60) fail("学业情况页面培养方案树未加载，请检查网络后重试。")
+            else handler.postDelayed({ waitForAcademicProgressTree(attempt + 1) }, 500L)
         }
     }
 
     private fun installExportInterceptor() {
         if (completed || (creditMode && polling)) return
-        val script = if (creditMode) "window.__LUMATILE_CREDIT_PLAN_READY__ = ${creditPlan != null};\n$creditCaptureScript" else scheduleExportInterceptorScript
+        val script = if (creditMode) creditCaptureScript else scheduleExportInterceptorScript
         webView.evaluateJavascript(script) { installed ->
             if (installed != "true") fail("无法启动$toolName，教务页面可能已更新。")
             else if (!polling) {
@@ -385,35 +365,22 @@ class ScheduleImportActivity : AppCompatActivity() {
                 if (writtenBytes != expectedBytes || file.length() != expectedBytes) throw IOException("文件长度不一致")
                 val digest = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
                 if (!digest.equals(expectedSha256, true)) throw IOException("文件摘要不一致")
-                val header = ByteArray(4)
-                file.inputStream().use { java.io.DataInputStream(it).readFully(header) }
-                val data = if (creditMode) JSONObject(file.readText(Charsets.UTF_8)) else null
-                if (data != null) {
-                    if (data.optJSONArray("items") == null || data.optJSONObject("course_map") == null || !data.has("html")) throw IOException("学分数据格式无效")
-                    creditPlan?.let { plan ->
-                        data.put("html", plan.getString("html"))
-                        data.put("course_map", plan.getJSONObject("course_map"))
-                        val warnings = data.getJSONArray("warnings")
-                        val planWarnings = plan.getJSONArray("warnings")
-                        for (index in 0 until planWarnings.length()) warnings.put(planWarnings.getString(index))
-                        file.writeText(data.toString(), Charsets.UTF_8)
-                        if (file.length() > MAX_FILE_SIZE) throw IOException("合并后的学分数据超过安全限制")
+                if (creditMode) {
+                    val data = JsonCodec.parseObject(file.readBytes())
+                    if (JsonCodec.asLongOrNull(data["schemaVersion"]) != 2L ||
+                        JsonCodec.asList(data["nodes"]).isNullOrEmpty()
+                    ) {
+                        throw IOException("学业进度数据格式无效")
                     }
-                } else if (!header.contentEquals(XLS_MAGIC) && !header.contentEquals(XLSX_MAGIC)) throw IOException("响应不是 Excel 文件")
+                } else {
+                    val header = ByteArray(4)
+                    file.inputStream().use { java.io.DataInputStream(it).readFully(header) }
+                    if (!header.contentEquals(XLS_MAGIC) && !header.contentEquals(XLSX_MAGIC)) {
+                        throw IOException("响应不是 Excel 文件")
+                    }
+                }
                 runOnUiThread {
                     if (isDestroyed || isFinishing || completed) { file.delete(); return@runOnUiThread }
-                    if (creditMode && creditPlan == null && data != null) {
-                        creditPlan = data
-                        file.delete()
-                        temporaryFile = null
-                        handler.removeCallbacks(captureTimeout)
-                        handler.removeCallbacks(transferTimeout)
-                        polling = false
-                        transferStarted = false
-                        status("培养方案读取结束，正在打开成绩查询…")
-                        webView.loadUrl(CREDIT_URL)
-                        return@runOnUiThread
-                    }
                     completed = true
                     resultDelivered = true
                     syncCookiesToVault()
@@ -493,8 +460,8 @@ class ScheduleImportActivity : AppCompatActivity() {
         const val EXTRA_VAULT_EPOCH = "vaultEpoch"
         const val EXTRA_TASK_ID = "taskId"
         const val SOURCE_QLU_DOM = "qlu-dom"
-        private const val PLAN_URL = "https://jw.qlu.edu.cn/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html?gnmkdm=N153540&layout=default"
-        private const val CREDIT_URL = "https://jw.qlu.edu.cn/jwglxt/cjcx/cjcx_cxDgXscj.html?gnmkdm=N305005&layout=default"
+        private const val ACADEMIC_PROGRESS_URL =
+            "https://jw.qlu.edu.cn/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html?gnmkdm=N105515&layout=default"
         private const val BASE_URL = "https://jw.qlu.edu.cn/"
         private const val MAX_FILE_SIZE = 20L * 1024 * 1024
         private const val MAX_DOM_BYTES = 2 * 1024 * 1024

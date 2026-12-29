@@ -188,6 +188,81 @@ class LocalCryptoAndStorageTest {
         assertThrowsIo { JsonCodec.parse("""{"ok":true} garbage""") }
     }
 
+    @Test
+    fun creditSnapshotStoreEncryptsStripsPiiBacksUpCorruptionAndClears() {
+        val root = Files.createTempDirectory("lumatile-credit-vault-").toFile()
+        try {
+            val file = File(root, CreditSnapshotStore.FILE_NAME)
+            val store = CreditSnapshotStore(file, testCrypto())
+            val raw = linkedMapOf<String, Any?>(
+                "schemaVersion" to 2,
+                "generatedAt" to "2026-12-29 10:00",
+                "capturedAt" to "2026-12-29T02:00:00Z",
+                "html" to "<html>SECRET_HTML</html>",
+                "xh_id" to "SECRET_XH_ID",
+                "summaryCounts" to linkedMapOf("planTotal" to 10, "extra" to 99),
+                "nodes" to listOf(
+                    linkedMapOf(
+                        "id" to "ROOT",
+                        "parentId" to null,
+                        "label" to "主修",
+                        "relationCode" to "1",
+                        "courseAttr" to "",
+                        "isLeaf" to false,
+                        "requiredCredits" to 10,
+                        "earnedCredits" to 6,
+                        "passedFlag" to false,
+                        "courseGroups" to listOf("人文社科类", "人文社科类"),
+                        "courses" to listOf(
+                            linkedMapOf(
+                                "code" to "G001",
+                                "name" to "合成课",
+                                "credit" to "2",
+                                "statusCode" to "4",
+                                "score" to "88",
+                                "xh" to "202400001",
+                                "xm" to "测试姓名",
+                            ),
+                        ),
+                    ),
+                ),
+                "outsideCourses" to emptyList<Any>(),
+                "innovationItems" to emptyList<Any>(),
+                "warnings" to listOf("提示A", "提示A"),
+            )
+
+            val saved = store.save(raw)
+            assertFalse(saved.containsKey("html"))
+            assertFalse(saved.containsKey("xh_id"))
+            val disk = file.readBytes()
+            assertTrue(LocalCrypto.isEncrypted(disk))
+            val diskText = disk.toString(Charsets.UTF_8)
+            for (forbidden in listOf("SECRET_HTML", "SECRET_XH_ID", "202400001", "测试姓名", "合成课")) {
+                assertFalse("must not persist $forbidden", diskText.contains(forbidden))
+            }
+            val loaded = store.load()
+            assertNotNull(loaded)
+            assertEquals(listOf("提示A"), loaded!!["warnings"])
+            assertEquals(linkedMapOf("planTotal" to 10L), loaded["summaryCounts"])
+
+            // 损坏密文自动备份为 .broken 并安全回退 null
+            val corrupted = disk.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }
+            file.writeBytes(corrupted)
+            assertNull(store.load())
+            assertTrue(File(root, "${CreditSnapshotStore.FILE_NAME}.broken").isFile)
+
+            // 拒绝旧版 schemaVersion
+            assertThrowsIo { store.save(linkedMapOf("schemaVersion" to 1, "nodes" to emptyList<Any>())) }
+
+            // clear 移除快照文件
+            store.save(raw)
+            store.clear()
+            assertFalse(file.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun assertThrowsIo(block: () -> Unit) {
         try {
             block()
