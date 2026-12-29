@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
-import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Download, Eraser, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi } from 'lucide-vue-next'
+import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Download, Eraser, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
 import { calculateGpa, defaultAcademicYear, semesterName } from '@lumatile/academic-core'
-import type { GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, SemesterCode } from '@lumatile/contracts'
+import type { ActiveSchoolChannel, GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, SchoolFetchChannel, SemesterCode } from '@lumatile/contracts'
 import { gradeExport } from './gradeExport'
 import { parseGradeWorkbook } from './gpaWorker'
+import { channelLabel, defaultSemesterCode, keepLoginState, schoolFetchChannel, setKeepLoginState, setSchoolFetchChannel, stepProgress } from './schoolPreferences'
 import { sendStatsBeacon } from './stats'
 import { appUpdate } from './update/appUpdate'
 import { ANDROID_DOWNLOAD_PAGE, fetchAnnouncement, findAvailableUpdate, isServerDistributionEnabled } from './update/updateService'
@@ -52,8 +53,12 @@ const nativeAndroid = gradeExport.isNativeAndroid()
 const currentYear = Number(defaultAcademicYear())
 const years = Array.from({ length: 8 }, (_, index) => currentYear - index)
 const academicYear = ref(String(currentYear))
-const semester = ref<SemesterCode>('12')
-const keepLoginState = ref(localStorage.getItem('keepLoginState') !== 'false')
+const semester = ref<SemesterCode>(defaultSemesterCode())
+const gradeChannel = ref<SchoolFetchChannel>(schoolFetchChannel.value)
+const gradeActiveChannel = ref<ActiveSchoolChannel | ''>('')
+const gradeStep = ref(0)
+const gradeTotalSteps = ref(0)
+const autoSaveTriggeredTaskIds = new Set<string>()
 const task = ref<GradeTaskSnapshot | null>(null)
 const tasks = ref<GradeTaskSnapshot[]>([])
 const uiError = ref('')
@@ -74,6 +79,9 @@ const autoUpdateCheck = ref(buildInformation.updatesEnabled && localStorage.getI
 const anonymousStats = ref(buildInformation.telemetryEnabled && localStorage.getItem('anonymousStats') !== 'false')
 const busy = computed(() => task.value?.outcome === 'running')
 const message = computed(() => task.value?.message || '选择范围后即可开始查询')
+const gradeChannelBadge = computed(() => channelLabel(gradeActiveChannel.value))
+const gradeStepPercent = computed(() => stepProgress(gradeStep.value, gradeTotalSteps.value))
+const gradeStepLabel = computed(() => gradeTotalSteps.value > 0 && gradeStep.value > 0 ? `第 ${gradeStep.value}/${gradeTotalSteps.value} 步` : '')
 const gpaSummary = computed(() => calculateGpa(gpaWorkbook.value?.courses ?? []))
 const calculableCourses = computed(() => gpaWorkbook.value?.courses.filter(course => !course.issue) ?? [])
 const allCoursesSelected = computed(() => calculableCourses.value.length > 0 && calculableCourses.value.every(course => course.included))
@@ -109,20 +117,43 @@ async function refreshTasks() {
 }
 
 async function receive(event: GradeEvent) {
+  if (event.channel) gradeActiveChannel.value = event.channel
+  if (typeof event.step === 'number') gradeStep.value = event.step
+  if (typeof event.totalSteps === 'number') gradeTotalSteps.value = event.totalSteps
   const next = snapshotFromEvent(event)
   if (next) task.value = next
   if (['artifact_ready', 'artifact_saved', 'error', 'cancelled', 'interrupted'].includes(event.type)) await refreshTasks()
+  if (event.type === 'artifact_ready' && event.channel === 'api' && event.artifact?.id && !autoSaveTriggeredTaskIds.has(event.taskId)) {
+    autoSaveTriggeredTaskIds.add(event.taskId)
+    try {
+      uiError.value = ''
+      await gradeExport.saveArtifact(event.artifact.id)
+    } catch (error) {
+      uiError.value = error instanceof Error ? error.message : String(error)
+    }
+  }
 }
 
 async function start() {
   if (!nativeAndroid) return
   task.value = null
   uiError.value = ''
+  gradeActiveChannel.value = gradeChannel.value === 'webview' ? 'webview' : 'api'
+  gradeStep.value = 0
+  gradeTotalSteps.value = 0
   try {
-    const { taskId } = await gradeExport.start({ academicYear: String(academicYear.value), semester: semester.value, keepLoginState: keepLoginState.value })
+    const { taskId } = await gradeExport.start({
+      academicYear: String(academicYear.value),
+      semester: semester.value,
+      keepLoginState: keepLoginState.value,
+      channel: gradeChannel.value,
+    })
     task.value = await gradeExport.getTask(taskId)
     page.value = 'grade'
-  } catch (error) { uiError.value = error instanceof Error ? error.message : String(error) }
+  } catch (error) {
+    gradeActiveChannel.value = ''
+    uiError.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 async function cancel() { if (task.value) await gradeExport.cancel(task.value.taskId) }
@@ -141,13 +172,28 @@ async function clearLogin() {
   uiError.value = ''
   try {
     await gradeExport.clearLoginState()
-    showLoginHint('已清除教务登录状态，下次使用需重新登录')
+    showLoginHint('已清除本地加密会话、Cookie 与站点数据')
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     showLoginHint(detail ? `清除失败：${detail}` : '清除失败，请稍后重试', true)
   } finally { loginClearing.value = false }
 }
-function persistKeepLoginState() { window.localStorage.setItem('keepLoginState', String(keepLoginState.value)) }
+async function toggleKeepLoginState() {
+  const next = !keepLoginState.value
+  setKeepLoginState(next)
+  if (!next && nativeAndroid) {
+    try {
+      await gradeExport.clearLoginState()
+      showLoginHint('已关闭保留登录态并清除本地会话')
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      showLoginHint(detail ? `清除失败：${detail}` : '清除失败，请稍后重试', true)
+    }
+  }
+}
+watch(schoolFetchChannel, value => {
+  if (!busy.value) gradeChannel.value = value
+})
 function acceptLegalNotice() {
   if (!legalNoticeConfirmed.value) return
   window.localStorage.setItem('legalNoticeAcceptedVersion', legalNoticeVersion)
@@ -393,17 +439,29 @@ onBeforeUnmount(() => {
     <section v-else-if="page === 'grade'" class="subpage">
       <MobileTopBar title="分项成绩查询" back-label="返回工具箱" @back="selectPage('home')" />
       <div class="page">
-        <p class="page-lead">请先通过 aTrust 或校园网确保教务系统可访问，登录后自动导出 XLSX。</p>
+        <p class="page-lead">请先通过 aTrust 或校园网确保教务系统可访问；导出校验通过后将自动弹出保存位置。</p>
         <div class="card">
           <label><span>学年</span><select v-model="academicYear" :disabled="busy"><option v-for="year in years" :key="year" :value="String(year)">{{ year }}-{{ year + 1 }}</option></select></label>
           <div class="field-label">学期</div>
           <div class="segments"><button v-for="code in (['3','12'] as SemesterCode[])" :key="code" :class="{ active: semester === code }" :disabled="busy" @click="semester = code">{{ semesterName(code) }}</button></div>
-          <label class="toggle"><span><strong>保留登录状态</strong><small>Cookie 仅保存在 Android WebView</small></span><input v-model="keepLoginState" type="checkbox" :disabled="busy" @change="persistKeepLoginState" /></label>
+          <div class="field-label">采集通道</div>
+          <div class="segments"><button type="button" :class="{ active: gradeChannel === 'auto' }" :disabled="busy" @click="gradeChannel = 'auto'">快速接口（默认）</button><button type="button" :class="{ active: gradeChannel === 'webview' }" :disabled="busy" @click="gradeChannel = 'webview'">教务浏览器</button></div>
+          <p class="field-hint">{{ gradeChannel === 'auto' ? '优先复用本地加密登录态直连后台接口，缺登录态时自动打开登录页，异常自动回退浏览器。' : '在独立受限浏览器中完成登录并导出 XLSX。' }}</p>
         </div>
         <div class="notice"><Wifi /><span><strong>网络由你控制</strong><small>工具箱不会安装、启动或配置 VPN。</small></span></div>
         <div v-if="uiError" class="notice error">{{ uiError }}</div>
-        <div class="card status"><SquareActivity /><span><strong>{{ message }}</strong><small v-if="task">{{ task.academicYear }}-{{ Number(task.academicYear)+1 }} · {{ semesterName(task.semester) }}<template v-if="task.errorCode"> · {{ task.errorCode }}</template></small></span></div>
-        <button v-if="!busy" class="primary" :disabled="!nativeAndroid" @click="start"><Play />打开教务系统并开始</button>
+        <div class="card status school-progress-card">
+          <SquareActivity />
+          <div class="school-progress-body">
+            <div class="school-progress-head">
+              <strong>{{ message }}</strong>
+              <em v-if="gradeChannelBadge" class="school-channel-badge" :data-channel="gradeActiveChannel">{{ gradeChannelBadge }}</em>
+            </div>
+            <small v-if="task">{{ task.academicYear }}-{{ Number(task.academicYear)+1 }} · {{ semesterName(task.semester) }}<template v-if="gradeStepLabel"> · {{ gradeStepLabel }}</template><template v-if="task.errorCode"> · {{ task.errorCode }}</template></small>
+            <progress v-if="busy && gradeStepPercent !== null" class="school-progress-track" :value="gradeStepPercent" max="100" />
+          </div>
+        </div>
+        <button v-if="!busy" class="primary" :disabled="!nativeAndroid" @click="start"><Play />{{ gradeChannel === 'auto' ? '开始导出分项成绩' : '打开教务系统并开始' }}</button>
         <button v-else class="secondary danger" @click="cancel">取消本次任务</button>
         <button v-if="task?.artifactState === 'temporary'" class="secondary" @click="retrySave()"><RotateCcw />重新保存文件</button>
         <button v-if="task?.artifactState === 'saved'" class="secondary" @click="openSaved(task)"><FolderOpen />打开已保存文件</button>
@@ -498,7 +556,18 @@ onBeforeUnmount(() => {
       <div class="settings-group-block">
         <h2 class="settings-group-title">数据与更新</h2>
         <div class="settings-list">
-          <button class="setting-row" type="button" :disabled="loginClearing" @click="clearLogin"><Eraser /><span class="setting-row-copy"><strong>清除教务登录状态</strong><small>{{ loginClearing ? '正在清除 Cookie、缓存与站点数据…' : '清除 Cookie、缓存与站点数据' }}</small></span></button>
+          <button class="setting-row switch-card" type="button" role="switch" :aria-checked="keepLoginState" @click="toggleKeepLoginState"><LockKeyhole /><span class="setting-row-copy"><strong>保留教务登录状态</strong><small>会话通过 Android Keystore 加密保存在本机，关闭时立即清除</small></span><span class="switch-track" :class="{ on: keepLoginState }"><i class="switch-thumb"></i></span></button>
+          <div class="setting-row setting-row-theme">
+            <div class="setting-row-theme-head">
+              <Zap />
+              <span class="setting-row-copy"><strong>教务采集通道</strong><small>默认优先快速接口，课表、成绩与学分共享此偏好</small></span>
+            </div>
+            <div class="theme-segments channel-segments" role="group" aria-label="教务采集通道">
+              <button type="button" :class="{ active: schoolFetchChannel === 'auto' }" :aria-pressed="schoolFetchChannel === 'auto'" @click="setSchoolFetchChannel('auto')">快速接口优先</button>
+              <button type="button" :class="{ active: schoolFetchChannel === 'webview' }" :aria-pressed="schoolFetchChannel === 'webview'" @click="setSchoolFetchChannel('webview')">仅使用浏览器</button>
+            </div>
+          </div>
+          <button class="setting-row" type="button" :disabled="loginClearing" @click="clearLogin"><Eraser /><span class="setting-row-copy"><strong>清除教务登录状态</strong><small>{{ loginClearing ? '正在清除本地加密会话、Cookie 与站点数据…' : '清除本地加密会话、Cookie、缓存与站点数据' }}</small></span></button>
           <button class="setting-row" type="button" :disabled="updateChecking || !buildInformation.updatesEnabled" @click="checkForUpdate(true)"><RefreshCw :class="{ spin: updateChecking }" /><span class="setting-row-copy"><strong>检查更新</strong><small>{{ updateMessage || `当前版本 v${mobilePackage.version}` }}</small></span><ChevronRight /></button>
           <a v-if="updateViaWebsite" class="setting-row" :href="ANDROID_DOWNLOAD_PAGE"><Download /><span class="setting-row-copy"><strong>前往官网下载</strong><small>通过官网选择可用下载渠道</small></span><ChevronRight /></a>
           <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>启动时访问公开更新源，获取新版本提醒</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>

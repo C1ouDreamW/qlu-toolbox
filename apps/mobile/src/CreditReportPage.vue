@@ -1,25 +1,57 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { registerPlugin } from '@capacitor/core'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { BookOpenCheck, Play, RotateCcw, Save, ShieldCheck } from 'lucide-vue-next'
-import { defaultCreditRules, normalizeCreditRules, parseCreditPlan, summarizeCredits, type CreditCapture } from '@lumatile/academic-core'
+import { defaultCreditRules, normalizeCreditRules, parseCreditPlan, summarizeCredits } from '@lumatile/academic-core'
+import type { ActiveSchoolChannel, SchoolFetchChannel } from '@lumatile/contracts'
+import { creditReport } from './creditReport'
+import { channelLabel, keepLoginState, schoolFetchChannel, stepProgress } from './schoolPreferences'
 import MobileTopBar from './MobileTopBar.vue'
 
 defineProps<{ nativeAndroid: boolean; gradeBusy: boolean }>()
 const emit = defineEmits<{ back: [] }>()
-const native = registerPlugin<{ start(): Promise<{ capture: CreditCapture | null }> }>('CreditReport')
 const storageKey = 'lumatileCreditRules'
 function loadRules() {
   try { return normalizeCreditRules(JSON.parse(localStorage.getItem(storageKey) || 'null')) }
   catch { return defaultCreditRules() }
 }
 const rules = ref(loadRules())
+const channel = ref<SchoolFetchChannel>(schoolFetchChannel.value)
+const activeChannel = ref<ActiveSchoolChannel | ''>('')
+const currentStep = ref(0)
+const totalSteps = ref(0)
 const running = ref(false), error = ref(''), status = ref('确认专业类型，然后开始统计')
 const report = ref<ReturnType<typeof summarizeCredits> | null>(null)
 const warnings = ref<string[]>([])
 const modules = computed(() => report.value?.modules.filter(module => module.required > 0 || module.earned > 0 || module.in_progress > 0) || [])
 const percent = computed(() => report.value ? Math.min(100, Math.round(report.value.total_earned / report.value.total_required * 100)) : 0)
+const activeChannelLabel = computed(() => channelLabel(activeChannel.value))
+const stepLabel = computed(() => totalSteps.value > 0 && currentStep.value > 0 ? `第 ${currentStep.value}/${totalSteps.value} 步` : '')
+const stepPercent = computed(() => stepProgress(currentStep.value, totalSteps.value))
 const display = (value: number) => Number(value.toFixed(2))
+let eventListener: { remove: () => Promise<void> } | undefined
+let disposed = false
+
+watch(schoolFetchChannel, value => {
+  if (!running.value) channel.value = value
+})
+
+onMounted(async () => {
+  const handle = await creditReport.onEvent(event => {
+    activeChannel.value = event.channel
+    currentStep.value = event.step || 0
+    totalSteps.value = event.totalSteps || 0
+    if (event.message) status.value = event.message
+  })
+  if (disposed) {
+    void handle.remove()
+    return
+  }
+  eventListener = handle
+})
+onBeforeUnmount(() => {
+  disposed = true
+  void eventListener?.remove()
+})
 
 function saveRules() {
   error.value = ''
@@ -39,9 +71,15 @@ function resetRules() { rules.value = defaultCreditRules(); saveRules() }
 function setMajor(value: boolean) { rules.value.art_major = value; saveRules() }
 async function start() {
   if (!saveRules()) return
-  running.value = true; report.value = null; warnings.value = []; status.value = '请在学校页面完成登录，可随时关闭页面取消'
+  running.value = true
+  report.value = null
+  warnings.value = []
+  activeChannel.value = channel.value === 'webview' ? 'webview' : 'api'
+  currentStep.value = 0
+  totalSteps.value = channel.value === 'webview' ? 0 : 5
+  status.value = channel.value === 'webview' ? '正在打开教务浏览器…' : '正在准备快速接口统计…'
   try {
-    const { capture } = await native.start()
+    const { capture } = await creditReport.start({ keepLoginState: keepLoginState.value, channel: channel.value })
     if (!capture) { status.value = '统计已取消，可重新开始'; return }
     if (!Array.isArray(capture.items) || capture.items.some(item => !item || typeof item !== 'object' || Array.isArray(item)) || typeof capture.html !== 'string' || !capture.course_map || typeof capture.course_map !== 'object') throw Error('学分数据格式无效，请重新统计')
     const plan = parseCreditPlan(capture.html)
@@ -55,7 +93,14 @@ async function start() {
     report.value = summarizeCredits(capture.items, rules.value, plan)
     status.value = '统计完成'
   } catch (reason) { error.value = reason instanceof Error ? reason.message : String(reason); status.value = '统计失败，请重试' }
-  finally { running.value = false }
+  finally {
+    running.value = false
+    currentStep.value = 0
+    totalSteps.value = 0
+  }
+}
+async function cancel() {
+  await creditReport.cancel()
 }
 </script>
 
@@ -75,11 +120,24 @@ async function start() {
         <label v-for="module in rules.modules" :key="module.key"><span>{{ module.label }}</span><input v-model.number="module.required" type="number" min="0" step="0.5" :disabled="running" /></label>
         <div class="credit-actions"><button class="secondary" :disabled="running" @click="resetRules"><RotateCcw />恢复默认</button><button class="secondary" :disabled="running" @click="saveRules"><Save />保存要求</button></div>
       </details>
-      <p class="credit-privacy"><ShieldCheck />请连接校园网或学校 VPN，登录在学校原始页面完成，数据仅在本机处理。</p>
-      <button class="primary" :disabled="running || !nativeAndroid || gradeBusy" @click="start"><Play />{{ running ? '正在统计…' : report ? '重新统计' : '开始统计' }}</button>
+      <div class="field-label credit-channel-label">采集通道</div>
+      <div class="segments">
+        <button type="button" :class="{ active: channel === 'auto' }" :disabled="running" @click="channel = 'auto'">快速接口（默认）</button>
+        <button type="button" :class="{ active: channel === 'webview' }" :disabled="running" @click="channel = 'webview'">教务浏览器</button>
+      </div>
+      <p class="credit-privacy"><ShieldCheck />{{ channel === 'auto' ? '优先复用本地加密登录态直连后台接口，缺登录态时自动打开登录页，异常自动回退浏览器。数据仅在本机处理，不回传个人身份字段。' : '请连接校园网或学校 VPN，登录在学校原始页面完成，数据仅在本机处理。' }}</p>
+      <button v-if="!running" class="primary" :disabled="!nativeAndroid || gradeBusy" @click="start"><Play />{{ report ? '重新统计' : '开始统计' }}</button>
+      <button v-else class="secondary danger" @click="cancel">取消统计</button>
       <p v-if="!nativeAndroid" class="credit-note">请在 Android 应用中登录教务并统计。</p>
       <p v-else-if="gradeBusy" class="credit-note">请先完成或取消分项成绩导出任务。</p>
-      <p role="status" class="credit-note">{{ status }}</p>
+      <div v-if="running || status" class="credit-status-box" role="status">
+        <div class="school-progress-head">
+          <span class="credit-note">{{ status }}</span>
+          <em v-if="running && activeChannelLabel" class="school-channel-badge" :data-channel="activeChannel">{{ activeChannelLabel }}</em>
+        </div>
+        <small v-if="running && stepLabel" class="credit-note">{{ stepLabel }}</small>
+        <progress v-if="running && stepPercent !== null" class="school-progress-track" :value="stepPercent" max="100" />
+      </div>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
     </section>
     <template v-if="report">
@@ -116,15 +174,17 @@ async function start() {
 .credit-major small{margin-top:5px;font-size:11px;color:var(--muted)}
 .credit-major button[aria-pressed=true] small{color:var(--primary);opacity:.88}
 .credit-rules{margin-top:16px}
+.credit-channel-label{margin-top:16px}
 .credit-page summary{padding:10px 0;cursor:pointer;font-size:13px;font-weight:700;color:var(--text)}
 .credit-rules summary small{display:block;margin-top:4px;color:var(--muted);font-weight:400}
 .credit-rules label{display:grid;grid-template-columns:minmax(0,1fr) 80px;align-items:center;gap:10px;margin:12px 0;font-size:13px}
 .credit-rules input{width:100%;padding:9px 10px;border:1px solid var(--line-strong);border-radius:9px;background:var(--surface-2);color:var(--text);font:inherit}
 .credit-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .credit-actions .secondary{margin:0}
-.credit-privacy{font-size:12px;line-height:1.65;color:var(--muted);margin:16px 0}
+.credit-privacy{font-size:12px;line-height:1.65;color:var(--muted);margin:10px 0 16px}
 .credit-privacy svg{width:15px;height:15px;vertical-align:middle;margin-right:5px;color:var(--primary)}
-.credit-note{font-size:12px;line-height:1.6;color:var(--muted)}
+.credit-status-box{display:flex;flex-direction:column;gap:6px;margin-top:12px}
+.credit-note{font-size:12px;line-height:1.6;color:var(--muted);margin:0}
 .credit-page .error{padding:11px 12px;border:1px solid var(--red-line);border-radius:12px;background:var(--red-soft);color:var(--red);font-size:12px;line-height:1.55}
 .credit-warning{padding:12px 14px;border:1px solid var(--amber-line);border-radius:12px;background:var(--amber-soft);color:var(--amber);font-size:13px;line-height:1.6}
 .credit-total{display:block;margin:8px 0 16px;font-size:40px;letter-spacing:-1px;color:var(--primary);font-variant-numeric:tabular-nums}

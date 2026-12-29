@@ -1,5 +1,7 @@
 export type Theme = 'light' | 'dark' | 'system'
 export type SemesterCode = '3' | '12'
+export type SchoolFetchChannel = 'auto' | 'webview'
+export type ActiveSchoolChannel = 'api' | 'webview'
 export type GradeStage =
   | 'idle'
   | 'checking_access'
@@ -23,6 +25,7 @@ export interface GradeExportOptions {
   academicYear: string
   semester: SemesterCode
   keepLoginState: boolean
+  channel?: SchoolFetchChannel
 }
 
 export interface ArtifactHandle {
@@ -65,13 +68,47 @@ export interface GradeEvent {
   code?: string
   loaded?: number
   total?: number
+  channel?: ActiveSchoolChannel
+  step?: number
+  totalSteps?: number
   artifact?: ArtifactHandle
   savedArtifact?: SavedArtifact
+}
+
+export interface ScheduleImportOptions {
+  academicYear?: string
+  semester?: SemesterCode
+  keepLoginState?: boolean
+  channel?: SchoolFetchChannel
+}
+
+export interface ScheduleImportEvent {
+  taskId: string
+  channel: ActiveSchoolChannel
+  stage: string
+  message: string
+  step?: number
+  totalSteps?: number
+}
+
+export interface CreditReportOptions {
+  keepLoginState?: boolean
+  channel?: SchoolFetchChannel
+}
+
+export interface CreditReportEvent {
+  taskId: string
+  channel: ActiveSchoolChannel
+  stage: string
+  message: string
+  step?: number
+  totalSteps?: number
 }
 
 export interface MobileSettings {
   theme: Theme
   keepLoginState: boolean
+  schoolFetchChannel?: SchoolFetchChannel
 }
 
 export interface GradeWorkbookRows {

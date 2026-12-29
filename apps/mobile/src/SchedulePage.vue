@@ -1,21 +1,25 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertCircle, BookOpen, CalendarDays, Check, Clock3, Download,
   FileSpreadsheet, FolderOpen, MapPin, MoreHorizontal, Plus, RefreshCw, School, Share2,
   SlidersHorizontal, Sparkles, Users, X,
 } from 'lucide-vue-next'
 import {
-  createShowcaseSchedule, datesForWeek, isNoClassDate, parseQluScheduleDom, parseScheduleBackup, parseScheduleRows, QLU_PERIODS,
+  createShowcaseSchedule, datesForWeek, defaultAcademicYear, isNoClassDate, parseQluScheduleApi, parseQluScheduleDom,
+  parseScheduleBackup, parseScheduleRows, QLU_PERIODS, semesterName,
   visibleWeekdays, weekForDate, validateSchedule, formatScheduleWeeks, scheduleSegments, normalizeScheduleColor,
 } from '@lumatile/academic-core'
 import type { ScheduleSegment, SchedulePlacement } from '@lumatile/academic-core'
 import { readScheduleDisplayChoices, saveScheduleDisplayChoices } from '@lumatile/schedule-ui'
 import type {
-  ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource, ScheduleMeeting, StoredSchedule,
+  ActiveSchoolChannel, ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
+  ScheduleMeeting, SchoolFetchChannel, SemesterCode, StoredSchedule,
 } from '@lumatile/contracts'
 import { scheduleStorage } from './schedule'
 import { nearbyWeeks, weekDeltaForSwipe } from './scheduleSwipe'
+import { channelLabel, defaultSemesterCode, keepLoginState, schoolFetchChannel, stepProgress } from './schoolPreferences'
+import BottomSheet from './BottomSheet.vue'
 import ScheduleEditor from './ScheduleEditor.vue'
 import ScheduleManager from './ScheduleManager.vue'
 
@@ -37,6 +41,25 @@ const importMode = ref<'create' | 'overwrite'>('create')
 const overwriteId = ref('')
 const busy = ref(false)
 const error = ref('')
+const baseYear = Number(defaultAcademicYear())
+const schoolYearOptions = Array.from({ length: 8 }, (_, index) => baseYear - index)
+const schoolImportSheetOpen = ref(false)
+const schoolImportYear = ref(String(baseYear))
+const schoolImportSemester = ref<SemesterCode>(defaultSemesterCode())
+const schoolImportChannel = ref<SchoolFetchChannel>(schoolFetchChannel.value)
+const schoolImporting = ref(false)
+const importState = ref<{ channel: ActiveSchoolChannel | ''; stage: string; message: string; step: number; totalSteps: number }>({
+  channel: '',
+  stage: '',
+  message: '',
+  step: 0,
+  totalSteps: 0,
+})
+const importChannelLabel = computed(() => channelLabel(importState.value.channel))
+const importStepLabel = computed(() => importState.value.totalSteps > 0 && importState.value.step > 0 ? `第 ${importState.value.step}/${importState.value.totalSteps} 步` : '')
+const importStepPercent = computed(() => stepProgress(importState.value.step, importState.value.totalSteps))
+let importEventListener: { remove: () => Promise<void> } | undefined
+let disposed = false
 const workspace = ref<'calendar' | 'courses' | 'settings' | 'editor'>('calendar')
 const editorReturnWorkspace = ref<'calendar' | 'courses' | 'settings'>('calendar')
 const editingCourse = ref<ScheduleCourse | null>(null)
@@ -213,16 +236,45 @@ async function chooseImport() {
   finally { busy.value = false }
 }
 
-async function importFromSchool() {
+function importFromSchool() {
   menuOpen.value = false
   importMenuOpen.value = false
+  schoolImportYear.value = String(baseYear)
+  schoolImportSemester.value = defaultSemesterCode()
+  schoolImportChannel.value = schoolFetchChannel.value
+  schoolImportSheetOpen.value = true
+}
+
+async function confirmSchoolImport() {
+  schoolImportSheetOpen.value = false
   busy.value = true
+  schoolImporting.value = true
   error.value = ''
+  importState.value = {
+    channel: schoolImportChannel.value === 'webview' ? 'webview' : 'api',
+    stage: 'environment',
+    message: schoolImportChannel.value === 'webview' ? '正在打开教务浏览器…' : '正在准备快速接口导入…',
+    step: 0,
+    totalSteps: schoolImportChannel.value === 'webview' ? 0 : 3,
+  }
   try {
-    const source = await scheduleStorage.importFromSchool()
+    const source = await scheduleStorage.importFromSchool({
+      academicYear: schoolImportYear.value,
+      semester: schoolImportSemester.value,
+      keepLoginState: keepLoginState.value,
+      channel: schoolImportChannel.value,
+    })
     if (source) previewImport(source)
   } catch (reason) { error.value = reason instanceof Error ? reason.message : String(reason) }
-  finally { busy.value = false }
+  finally {
+    busy.value = false
+    schoolImporting.value = false
+    importState.value = { channel: '', stage: '', message: '', step: 0, totalSteps: 0 }
+  }
+}
+
+async function cancelSchoolImport() {
+  await scheduleStorage.cancelSchoolImport()
 }
 
 function importShowcase() {
@@ -234,7 +286,10 @@ function importShowcase() {
 }
 
 function previewImport(source: ScheduleImportSource) {
-  if (source.kind === 'qlu-dom') {
+  if (source.kind === 'qlu-api') {
+    if (!source.api) throw new Error('教务接口课表数据为空')
+    importPreview.value = parseQluScheduleApi(source.api)
+  } else if (source.kind === 'qlu-dom') {
     if (!source.dom) throw new Error('网页课表数据为空')
     importPreview.value = parseQluScheduleDom(source.dom)
   } else if (source.kind === 'workbook' && source.rows) importPreview.value = parseScheduleRows({ fileName: source.fileName, rows: source.rows })
@@ -364,6 +419,7 @@ function touchCancel() {
 }
 
 function handleBack() {
+  if (schoolImportSheetOpen.value) { schoolImportSheetOpen.value = false; return true }
   if (importPreview.value) { importPreview.value = null; return true }
   if (selected.value) { selected.value = null; return true }
   if (switching.value) { switching.value = false; return true }
@@ -379,7 +435,27 @@ function handleBack() {
 }
 
 defineExpose({ handleBack })
-onMounted(() => { void loadSchedules() })
+onMounted(async () => {
+  const handle = await scheduleStorage.onImportEvent(event => {
+    importState.value = {
+      channel: event.channel,
+      stage: event.stage,
+      message: event.message,
+      step: event.step || 0,
+      totalSteps: event.totalSteps || 0,
+    }
+  })
+  if (disposed) {
+    void handle.remove()
+    return
+  }
+  importEventListener = handle
+  void loadSchedules()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  void importEventListener?.remove()
+})
 </script>
 
 <template>
@@ -395,6 +471,18 @@ onMounted(() => { void loadSchedules() })
       <button :disabled="!nativeAndroid || busy" @click="chooseImport"><FileSpreadsheet /><span><strong>从文件导入</strong><small>Excel 或课表备份</small></span></button>
       <button :disabled="busy" @click="importShowcase"><Sparkles /><span><strong>导入展示课表</strong><small>内置全虚拟场景样本</small></span></button>
     </section></Transition>
+
+    <div v-if="schoolImporting" class="school-progress-banner" role="status">
+      <div class="school-progress-head">
+        <strong>{{ importState.message || '正在导入课表…' }}</strong>
+        <em v-if="importChannelLabel" class="school-channel-badge" :data-channel="importState.channel">{{ importChannelLabel }}</em>
+      </div>
+      <div class="school-progress-meta">
+        <span v-if="importStepLabel">{{ importStepLabel }}</span>
+        <button type="button" class="school-progress-cancel" @click="cancelSchoolImport">取消导入</button>
+      </div>
+      <progress v-if="importStepPercent !== null" class="school-progress-track" :value="importStepPercent" max="100" />
+    </div>
 
     <div v-if="error" class="schedule-alert"><AlertCircle />{{ error }}<button @click="error = ''"><X /></button></div>
 
@@ -494,6 +582,30 @@ onMounted(() => { void loadSchedules() })
       <div class="sheet-handle" /><h2>切换课表</h2>
       <button v-for="item in stored" :key="item.id" @click="switchSchedule(item)"><span><strong>{{ item.name }}</strong><small>{{ new Date(item.updatedAt).toLocaleDateString() }} 更新</small></span><Check v-if="item.isActive" /></button>
     </section></Transition>
+
+    <BottomSheet title="从教务导入课表" :open="schoolImportSheetOpen" @close="schoolImportSheetOpen = false">
+      <div class="school-import-form">
+        <label>
+          <span>学年</span>
+          <select v-model="schoolImportYear">
+            <option v-for="year in schoolYearOptions" :key="year" :value="String(year)">{{ year }}-{{ year + 1 }} 学年</option>
+          </select>
+        </label>
+        <div class="field-label">学期</div>
+        <div class="segments">
+          <button v-for="code in (['3', '12'] as SemesterCode[])" :key="code" type="button" :class="{ active: schoolImportSemester === code }" @click="schoolImportSemester = code">{{ semesterName(code) }}</button>
+        </div>
+        <div class="field-label">采集通道</div>
+        <div class="segments">
+          <button type="button" :class="{ active: schoolImportChannel === 'auto' }" @click="schoolImportChannel = 'auto'">快速接口（默认）</button>
+          <button type="button" :class="{ active: schoolImportChannel === 'webview' }" @click="schoolImportChannel = 'webview'">教务浏览器</button>
+        </div>
+        <p class="field-hint">{{ schoolImportChannel === 'auto' ? '优先复用本地加密登录态直连后台接口，缺登录态时自动打开登录页，异常自动回退浏览器。' : '在独立受限浏览器中手动查询并导入当前课表。' }}</p>
+      </div>
+      <template #footer>
+        <button class="primary" :disabled="!nativeAndroid || busy" @click="confirmSchoolImport">开始导入</button>
+      </template>
+    </BottomSheet>
 
     <Transition name="fade"><div v-if="importPreview" class="dialog-scrim"><section class="import-dialog">
       <header><span><Download /></span><div><small>已识别课表</small><h2>{{ importPreview.schedule.name }}</h2></div><button @click="importPreview = null"><X /></button></header>
