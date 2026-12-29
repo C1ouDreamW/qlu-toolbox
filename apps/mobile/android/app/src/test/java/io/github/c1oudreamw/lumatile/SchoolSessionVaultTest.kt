@@ -204,4 +204,26 @@ class SchoolSessionVaultTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun selectsOnlySchoolOriginsForWebStorageCleanup() {
+        val selected = SchoolSessionVault.selectSchoolStorageOrigins(
+            listOf(
+                "https://localhost",
+                "http://localhost",
+                "https://example.com",
+                "https://jw.qlu.edu.cn/",
+                "https://sso.qlu.edu.cn:443",
+                "not a uri",
+            ),
+        )
+        assertTrue("https://jw.qlu.edu.cn" in selected)
+        assertTrue("https://sso.qlu.edu.cn" in selected)
+        assertTrue("https://jw.qlu.edu.cn/" in selected)
+        assertTrue("https://sso.qlu.edu.cn:443" in selected)
+        assertFalse("https://localhost" in selected)
+        assertFalse("http://localhost" in selected)
+        assertFalse("https://example.com" in selected)
+        assertFalse("not a uri" in selected)
+    }
 }

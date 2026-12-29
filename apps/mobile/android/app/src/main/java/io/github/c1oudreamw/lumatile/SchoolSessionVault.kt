@@ -642,18 +642,41 @@ internal class SchoolSessionVault internal constructor(
         }
 
         /**
-         * 清理 WebView Cookie、WebStorage 与可选缓存。必须在主线程调用或由内部切回调用方回调。
+         * 仅筛选教务与 SSO 域名的 WebStorage origin，严禁误删主 Capacitor WebView（`https://localhost`）的 localStorage。
+         */
+        internal fun selectSchoolStorageOrigins(storedOrigins: Iterable<String>): Set<String> {
+            val selected = linkedSetOf(
+                "https://$ACADEMIC_DOMAIN",
+                "https://$SSO_DOMAIN",
+            )
+            for (origin in storedOrigins) {
+                val host = runCatching { URI.create(origin).host }.getOrNull() ?: continue
+                if (normalizeAllowedDomain(host) != null) {
+                    selected.add(origin)
+                }
+            }
+            return selected
+        }
+
+        /**
+         * 清理 WebView Cookie、教务/SSO 域 WebStorage 与可选缓存。必须在主线程调用或由内部切回调用方回调。
          */
         fun clearWebViewSession(webViewToClear: WebView? = null, onComplete: (() -> Unit)? = null) {
             val manager = CookieManager.getInstance()
             manager.removeAllCookies {
                 manager.flush()
-                WebStorage.getInstance().deleteAllData()
-                webViewToClear?.apply {
-                    clearCache(true)
-                    clearHistory()
+                val storage = WebStorage.getInstance()
+                storage.getOrigins { origins ->
+                    val stored = origins?.keys?.filterIsInstance<String>().orEmpty()
+                    for (origin in selectSchoolStorageOrigins(stored)) {
+                        storage.deleteOrigin(origin)
+                    }
+                    webViewToClear?.apply {
+                        clearCache(true)
+                        clearHistory()
+                    }
+                    onComplete?.invoke()
                 }
-                onComplete?.invoke()
             }
         }
     }
