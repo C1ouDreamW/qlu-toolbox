@@ -1,9 +1,8 @@
 import { computed, reactive, watch } from 'vue'
 import { normalizeCreditRules, parseCreditPlan, summarizeCredits } from '@lumatile/academic-core'
 import type {
-  BootstrapData,
-  CreditEvent, CreditReport, GradeEvent, PageName, ScheduleImportEvent, ScheduleImportSource,
-  Settings, StoredSchedule, TaskRecord,
+  ActiveFetchChannel, BootstrapData, CreditEvent, CreditReport, GradeEvent, PageName,
+  ScheduleImportEvent, ScheduleImportSource, SchoolFetchChannel, Settings, StoredSchedule, TaskRecord,
 } from './types'
 
 const state = reactive({
@@ -15,6 +14,9 @@ const state = reactive({
   grade: {
     running: false,
     taskId: '',
+    channel: 'api' as ActiveFetchChannel | '',
+    step: 0,
+    totalSteps: 0,
     stage: 'environment',
     status: '准备就绪',
     logs: [] as string[],
@@ -24,6 +26,9 @@ const state = reactive({
   scheduleImport: {
     running: false,
     taskId: '',
+    channel: '' as ActiveFetchChannel | '',
+    step: 0,
+    totalSteps: 0,
     stage: '',
     status: '',
     failed: false,
@@ -32,6 +37,9 @@ const state = reactive({
   credit: {
     running: false,
     taskId: '',
+    channel: 'api' as ActiveFetchChannel | '',
+    step: 0,
+    totalSteps: 0,
     stage: 'environment',
     status: '准备就绪',
     logs: [] as string[],
@@ -85,6 +93,9 @@ async function initialize() {
     await window.lumatile.onEvent((name, payload) => {
       if (name === 'scheduleImport') {
         const event = (payload as { event: ScheduleImportEvent }).event
+        if (event.channel) state.scheduleImport.channel = event.channel
+        if (typeof event.step === 'number') state.scheduleImport.step = event.step
+        if (typeof event.totalSteps === 'number') state.scheduleImport.totalSteps = event.totalSteps
         if (event.type === 'status' || event.type === 'log') {
           state.scheduleImport.stage = event.stage || state.scheduleImport.stage
           state.scheduleImport.status = event.message || state.scheduleImport.status
@@ -95,6 +106,7 @@ async function initialize() {
             fileName: event.fileName || '教务课表.xls',
             rows: event.rows || [],
             dom: event.dom,
+            api: event.api,
           }
           notify('已获取教务课表，请确认导入预览', 'success')
           void refreshTasks()
@@ -114,6 +126,9 @@ async function initialize() {
       if (name === 'creditReport') {
         const message = payload as { taskId: string; event: CreditEvent }
         const event = message.event
+        if (event.channel) state.credit.channel = event.channel
+        if (typeof event.step === 'number') state.credit.step = event.step
+        if (typeof event.totalSteps === 'number') state.credit.totalSteps = event.totalSteps
         if (event.type === 'status') {
           state.credit.stage = event.stage || state.credit.stage
           state.credit.status = event.message || '正在处理…'
@@ -145,6 +160,9 @@ async function initialize() {
       if (name !== 'gradeExport') return
       const message = payload as { taskId: string; event: GradeEvent }
       const event = message.event
+      if (event.channel) state.grade.channel = event.channel
+      if (typeof event.step === 'number') state.grade.step = event.step
+      if (typeof event.totalSteps === 'number') state.grade.totalSteps = event.totalSteps
       if (event.type === 'status') {
         state.grade.stage = event.stage || state.grade.stage
         state.grade.status = event.message || '正在处理…'
@@ -209,14 +227,21 @@ async function finishCreditReport(taskId: string, event: CreditEvent) {
   }
 }
 
-async function startScheduleImport() {
+async function startScheduleImport(options: {
+  academicYear?: string
+  semester?: string
+  channel?: SchoolFetchChannel
+} = {}) {
   state.scheduleImport.running = true
-  state.scheduleImport.stage = 'login'
-  state.scheduleImport.status = '正在打开教务窗口…'
+  state.scheduleImport.channel = options.channel === 'webview' ? 'webview' : 'api'
+  state.scheduleImport.step = 0
+  state.scheduleImport.totalSteps = 0
+  state.scheduleImport.stage = 'environment'
+  state.scheduleImport.status = options.channel === 'webview' ? '正在打开教务窗口…' : '正在准备快速接口导入…'
   state.scheduleImport.failed = false
   state.scheduleImport.result = null
   try {
-    const response = await window.lumatile.invoke<{ taskId: string }>('startScheduleImport')
+    const response = await window.lumatile.invoke<{ taskId: string }>('startScheduleImport', options)
     state.scheduleImport.taskId = response.taskId
   } catch (error) {
     state.scheduleImport.running = false

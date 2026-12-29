@@ -7,19 +7,25 @@ import {
 } from 'lucide-vue-next'
 import { appStore } from '@/store'
 import { normalizeCreditRules, type CreditRules } from '@lumatile/academic-core'
-import type { BootstrapData, CreditModuleStat, PageName } from '@/types'
+import type { BootstrapData, CreditModuleStat, PageName, SchoolFetchChannel } from '@/types'
 
-defineProps<{ data: BootstrapData }>()
+const props = defineProps<{ data: BootstrapData }>()
 const api = window.lumatile
 const emit = defineEmits<{ navigate: [page: PageName] }>()
 const credit = appStore.state.credit
+const channel = ref<SchoolFetchChannel>(props.data.settings.school_fetch_channel || 'auto')
 const showLogs = ref(false)
 const showCourses = ref<string | null>(null)
 const showUnmatched = ref(false)
 const showExtra = ref(false)
 const rules = ref<CreditRules | null>(null)
 
-const stages = [
+const apiStages = [
+  { id: 'grades', label: '拉取成绩与在修' },
+  { id: 'plan', label: '解析培养方案' },
+  { id: 'analyze', label: '统计学分' },
+]
+const webviewStages = [
   { id: 'environment', label: '检查环境' },
   { id: 'browser', label: '打开教务窗口' },
   { id: 'login', label: '登录教务系统' },
@@ -27,7 +33,12 @@ const stages = [
   { id: 'grades', label: '读取全部成绩' },
   { id: 'analyze', label: '统计学分' },
 ]
-const activeIndex = computed(() => stages.findIndex(stage => stage.id === credit.stage))
+const usingApiChannel = computed(() => credit.running || credit.report
+  ? credit.channel === 'api'
+  : channel.value === 'auto')
+const stages = computed(() => usingApiChannel.value ? apiStages : webviewStages)
+const channelBadgeLabel = computed(() => credit.channel === 'webview' ? '教务浏览器' : '快速接口')
+const activeIndex = computed(() => stages.value.findIndex(stage => stage.id === credit.stage))
 
 function stageState(index: number) {
   if (credit.stage === 'success') return 'done'
@@ -97,14 +108,17 @@ async function resetRules() {
 
 async function start() {
   credit.running = true
+  credit.channel = channel.value === 'webview' ? 'webview' : 'api'
+  credit.step = 0
+  credit.totalSteps = 0
   credit.failed = false
   credit.logs = []
   credit.warnings = []
   credit.report = null
-  credit.stage = 'environment'
-  credit.status = '正在启动任务…'
+  credit.stage = channel.value === 'webview' ? 'environment' : 'grades'
+  credit.status = channel.value === 'webview' ? '正在打开教务窗口…' : '正在准备快速接口统计…'
   try {
-    const result = await api.invoke<{ taskId: string }>('startCreditReport', {})
+    const result = await api.invoke<{ taskId: string }>('startCreditReport', { channel: channel.value })
     credit.taskId = result.taskId
   } catch (error) {
     credit.running = false
@@ -178,12 +192,19 @@ function moduleWidth(module: CreditModuleStat) {
             <button class="primary-button" :disabled="credit.running" @click="saveRules()"><Save :size="14" /> 保存要求</button>
           </div>
         </details>
-        <div class="privacy-strip"><ShieldCheck :size="19" /><p><strong>成绩与培养方案数据仅在本机处理</strong><span>你将在独立浏览器窗口中完成登录。</span></p></div>
+        <div class="field">
+          <span>采集通道</span>
+          <div class="segmented theme-segments">
+            <button type="button" :disabled="credit.running" :class="{ active: channel === 'auto' }" @click="channel = 'auto'">快速接口（默认）</button>
+            <button type="button" :disabled="credit.running" :class="{ active: channel === 'webview' }" @click="channel = 'webview'">教务浏览器</button>
+          </div>
+        </div>
+        <div class="privacy-strip"><ShieldCheck :size="19" /><p><strong>成绩与培养方案数据仅在本机加密处理</strong><span>{{ channel === 'auto' ? '优先复用本地加密登录态直连后台接口，需要登录或异常时自动打开独立教务窗口。' : '你将在独立浏览器窗口中完成登录。' }}</span></p></div>
         <button v-if="!credit.running && !credit.report" class="primary-button wide large-button" @click="start"><Play :size="18" fill="currentColor" /> 开始统计</button>
         <button v-if="credit.running" class="cancel-button wide" @click="command('cancel')"><Square :size="16" fill="currentColor" /> 取消任务</button>
       </section>
       <section class="status-panel" :data-state="credit.failed ? 'error' : credit.report ? 'success' : credit.running ? 'running' : 'idle'">
-        <div class="panel-heading"><span>02</span><div><h2>任务进度</h2><p>{{ credit.status }}</p></div></div>
+        <div class="panel-heading"><span>02</span><div><h2>任务进度 <em v-if="credit.running && credit.channel" class="channel-badge" :data-channel="credit.channel">{{ channelBadgeLabel }}</em></h2><p><template v-if="credit.running && credit.totalSteps > 0">第 {{ credit.step }}/{{ credit.totalSteps }} 步 · </template>{{ credit.status }}</p></div></div>
         <div class="steps">
           <div v-for="(stage, index) in stages" :key="stage.id" class="step" :data-state="stageState(index)">
             <div class="step-line" />
@@ -191,7 +212,7 @@ function moduleWidth(module: CreditModuleStat) {
             <div><strong>{{ stage.label }}</strong><span>{{ stageState(index) === 'done' ? '已完成' : stageState(index) === 'active' ? '正在进行' : '等待中' }}</span></div>
           </div>
         </div>
-        <button v-if="credit.running && credit.stage === 'login'" class="login-button" @click="command('continue')"><LogIn :size="18" /> 我已完成登录，继续</button>
+        <button v-if="credit.running && credit.channel === 'webview' && credit.stage === 'login'" class="login-button" @click="command('continue')"><LogIn :size="18" /> 我已完成登录，继续</button>
 
         <template v-if="report">
           <section v-if="credit.warnings.length" class="credit-gaps">

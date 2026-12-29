@@ -4584,6 +4584,41 @@ select {
     flex: 1
 }
 
+.channel-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-style: normal;
+    font-size: 11px;
+    font-weight: 600;
+    vertical-align: middle;
+    margin-left: 6px
+}
+
+.channel-badge[data-channel="webview"] {
+    background: var(--surface-2);
+    color: var(--muted);
+    border: 1px solid var(--line)
+}
+
+.school-import-status .channel-badge {
+    margin-left: 0
+}
+
+.school-import-form {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px
+}
+
+.school-import-form .field:last-child {
+    margin-bottom: 0
+}
+
 /* In-app feedback: the two choices echo LumaTile's paired tile language. */
 .sidebar-feedback {
     display: flex;

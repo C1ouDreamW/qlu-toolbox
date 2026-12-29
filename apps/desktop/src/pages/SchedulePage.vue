@@ -11,14 +11,15 @@ import ScheduleCourseEditor from '@/pages/schedule/ScheduleCourseEditor.vue'
 import ScheduleManager from '@/pages/schedule/ScheduleManager.vue'
 import { appStore } from '@/store'
 import {
-  createShowcaseSchedule, datesForWeek, isNoClassDate, parseQluScheduleDom, parseScheduleBackup, parseScheduleRows, QLU_PERIODS,
-  visibleWeekdays, weekForDate, validateSchedule, scheduleSegments, normalizeScheduleColor,
+  createShowcaseSchedule, datesForWeek, isNoClassDate, parseQluScheduleApi, parseQluScheduleDom,
+  parseScheduleBackup, parseScheduleRows, QLU_PERIODS, visibleWeekdays, weekForDate, validateSchedule,
+  scheduleSegments, normalizeScheduleColor,
 } from '@lumatile/academic-core'
 import type { ScheduleSegment, SchedulePlacement } from '@lumatile/academic-core'
 import { readScheduleDisplayChoices, saveScheduleDisplayChoices } from '@lumatile/schedule-ui'
 import type {
   ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
-  ScheduleMeeting, StoredSchedule,
+  ScheduleMeeting, SchoolFetchChannel, StoredSchedule,
 } from '@/types'
 import type { BootstrapData, PageName } from '@/types'
 
@@ -42,6 +43,18 @@ const returnToManager = ref(false)
 const managerOpen = ref(false)
 const managerTab = ref<'courses' | 'settings'>('courses')
 const menu = ref<'import' | 'more' | null>(null)
+const schoolImportOpen = ref(false)
+const baseYear = Number(props.data.defaultAcademicYear)
+const schoolYearOptions = Array.from({ length: 8 }, (_, index) => {
+  const year = baseYear - index
+  return { value: `${year}-${year + 1}`, label: `${year}-${year + 1} 学年` }
+})
+const currentSemesterCode = new Date().getMonth() >= 7 ? props.data.semesters['1'] : props.data.semesters['2']
+const schoolImportForm = ref<{ academicYear: string; semester: string; channel: SchoolFetchChannel }>({
+  academicYear: `${baseYear}-${baseYear + 1}`,
+  semester: currentSemesterCode || '3',
+  channel: props.data.settings.school_fetch_channel || 'auto',
+})
 const importPreview = ref<ScheduleImportPreview | null>(null)
 const importMode = ref<'create' | 'overwrite'>('create')
 const overwriteId = ref('')
@@ -303,7 +316,10 @@ function toggleMenu(target: 'import' | 'more') {
 }
 
 function openImportPreview(source: ScheduleImportSource) {
-  if (source.kind === 'qlu-dom') {
+  if (source.kind === 'qlu-api') {
+    if (!source.api) throw new Error('教务接口课表数据为空')
+    importPreview.value = parseQluScheduleApi(source.api)
+  } else if (source.kind === 'qlu-dom') {
     if (!source.dom) throw new Error('网页课表数据为空')
     importPreview.value = parseQluScheduleDom(source.dom)
   } else if (source.kind === 'backup') {
@@ -344,11 +360,24 @@ function importShowcase() {
 }
 
 const importState = appStore.state.scheduleImport
+const importChannelLabel = computed(() => importState.channel === 'webview' ? '教务浏览器' : '快速接口')
+const importStepLabel = computed(() => importState.totalSteps > 0 ? `第 ${importState.step}/${importState.totalSteps} 步` : '')
 
 function importFromSchool() {
   menu.value = null
+  schoolImportForm.value = {
+    academicYear: `${baseYear}-${baseYear + 1}`,
+    semester: currentSemesterCode || '3',
+    channel: props.data.settings.school_fetch_channel || 'auto',
+  }
+  schoolImportOpen.value = true
+}
+
+function confirmSchoolImport() {
+  const { academicYear, semester, channel } = schoolImportForm.value
+  schoolImportOpen.value = false
   void run(async () => {
-    await appStore.startScheduleImport()
+    await appStore.startScheduleImport({ academicYear, semester, channel })
   })
 }
 
@@ -432,7 +461,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   <div class="page schedule-page">
     <div v-if="importState.running" class="school-import-status">
       <Loader2 class="spin" :size="15" />
-      <span>{{ importState.status || '正在导入课表…' }}</span>
+      <em v-if="importState.channel" class="channel-badge" :data-channel="importState.channel">{{ importChannelLabel }}</em>
+      <span><template v-if="importStepLabel">{{ importStepLabel }} · </template>{{ importState.status || '正在导入课表…' }}</span>
       <button class="text-button" @click="cancelSchoolImport">取消</button>
     </div>
 
@@ -609,6 +639,40 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       <div class="modal-actions">
         <button class="secondary-button" @click="confirmDelete = false">取消</button>
         <button class="danger-ghost" :disabled="busy" @click="removeBook"><Trash2 :size="15" /> 确认删除</button>
+      </div>
+    </BaseModal>
+
+    <BaseModal v-if="schoolImportOpen" title="从教务导入课表" dismissible @close="schoolImportOpen = false">
+      <div class="school-import-form">
+        <div class="field">
+          <span>学年</span>
+          <BaseSelect v-model="schoolImportForm.academicYear" :options="schoolYearOptions" aria-label="选择学年" />
+        </div>
+        <div class="field">
+          <span>学期</span>
+          <div class="semester-options">
+            <button
+              v-for="(value, label) in data.semesters"
+              :key="value"
+              type="button"
+              :class="{ active: schoolImportForm.semester === value }"
+              @click="schoolImportForm.semester = value"
+            >
+              <strong>第 {{ label }} 学期</strong><small>{{ label === '1' ? '秋季学期' : '春季学期' }}</small>
+            </button>
+          </div>
+        </div>
+        <div class="field">
+          <span>采集通道</span>
+          <div class="segmented theme-segments">
+            <button type="button" :class="{ active: schoolImportForm.channel === 'auto' }" @click="schoolImportForm.channel = 'auto'">快速接口（默认）</button>
+            <button type="button" :class="{ active: schoolImportForm.channel === 'webview' }" @click="schoolImportForm.channel = 'webview'">教务浏览器</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="secondary-button" @click="schoolImportOpen = false">取消</button>
+        <button class="primary-button" :disabled="busy" @click="confirmSchoolImport">开始导入</button>
       </div>
     </BaseModal>
 

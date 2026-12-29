@@ -7,7 +7,7 @@ import {
 } from 'lucide-vue-next'
 import BaseSelect from '@/components/BaseSelect.vue'
 import { appStore } from '@/store'
-import type { BootstrapData, PageName } from '@/types'
+import type { BootstrapData, PageName, SchoolFetchChannel } from '@/types'
 
 const props = defineProps<{ data: BootstrapData }>()
 const api = window.lumatile
@@ -22,10 +22,16 @@ const form = reactive({
   academicYear: academicYears[0],
   semester: props.data.semesters['1'],
   outputDir: props.data.settings.default_output_dir,
+  channel: (props.data.settings.school_fetch_channel || 'auto') as SchoolFetchChannel,
 })
 const showLogs = ref(false)
 const grade = appStore.state.grade
-const stages = [
+const apiStages = [
+  { id: 'query', label: '直拉分项成绩' },
+  { id: 'validate', label: '校验 Excel' },
+  { id: 'save', label: '保存结果' },
+]
+const webviewStages = [
   { id: 'environment', label: '检查环境' },
   { id: 'browser', label: '打开教务窗口' },
   { id: 'login', label: '登录教务系统' },
@@ -33,7 +39,12 @@ const stages = [
   { id: 'validate', label: '校验文件' },
   { id: 'save', label: '保存结果' },
 ]
-const activeIndex = computed(() => stages.findIndex(stage => stage.id === grade.stage))
+const usingApiChannel = computed(() => grade.running || grade.resultPath
+  ? grade.channel === 'api'
+  : form.channel === 'auto')
+const stages = computed(() => usingApiChannel.value ? apiStages : webviewStages)
+const channelBadgeLabel = computed(() => grade.channel === 'webview' ? '教务浏览器' : '快速接口')
+const activeIndex = computed(() => stages.value.findIndex(stage => stage.id === grade.stage))
 
 function stageState(index: number) {
   if (grade.stage === 'success') return 'done'
@@ -50,16 +61,20 @@ async function browse() {
 
 async function start() {
   grade.running = true
+  grade.channel = form.channel === 'webview' ? 'webview' : 'api'
+  grade.step = 0
+  grade.totalSteps = 0
   grade.failed = false
   grade.logs = []
   grade.resultPath = ''
-  grade.stage = 'environment'
-  grade.status = '正在启动任务…'
+  grade.stage = form.channel === 'webview' ? 'environment' : 'query'
+  grade.status = form.channel === 'webview' ? '正在打开教务窗口…' : '正在准备快速接口导出…'
   try {
     const params = {
       academicYear: form.academicYear,
       semester: form.semester,
       outputDir: form.outputDir,
+      channel: form.channel,
     }
     const result = await api.invoke<{ taskId: string }>('startGradeExport', params)
     grade.taskId = result.taskId
@@ -113,12 +128,19 @@ function reset() {
           <span>保存位置</span>
           <div class="path-picker large"><input v-model="form.outputDir" :disabled="grade.running" /><button :disabled="grade.running" @click="browse"><FolderOpen :size="17" /></button></div>
         </label>
-        <div class="privacy-strip"><ShieldCheck :size="19" /><p><strong>账号信息不会被工具箱收集</strong><span>你将在独立浏览器窗口中完成登录。</span></p></div>
+        <div class="field">
+          <span>采集通道</span>
+          <div class="segmented theme-segments">
+            <button type="button" :disabled="grade.running" :class="{ active: form.channel === 'auto' }" @click="form.channel = 'auto'">快速接口（默认）</button>
+            <button type="button" :disabled="grade.running" :class="{ active: form.channel === 'webview' }" @click="form.channel = 'webview'">教务浏览器</button>
+          </div>
+        </div>
+        <div class="privacy-strip"><ShieldCheck :size="19" /><p><strong>账号信息不会被工具箱收集</strong><span>{{ form.channel === 'auto' ? '优先复用本地加密登录态直连后台接口，需要登录或异常时自动打开独立教务窗口。' : '你将在独立浏览器窗口中完成登录。' }}</span></p></div>
         <button v-if="!grade.running && !grade.resultPath" class="primary-button wide large-button" @click="start"><Play :size="18" fill="currentColor" /> 开始导出</button>
         <button v-if="grade.running" class="cancel-button wide" @click="command('cancel')"><Square :size="16" fill="currentColor" /> 取消任务</button>
       </section>
       <section class="status-panel" :data-state="grade.failed ? 'error' : grade.resultPath ? 'success' : grade.running ? 'running' : 'idle'">
-        <div class="panel-heading"><span>02</span><div><h2>任务进度</h2><p>{{ grade.status }}</p></div></div>
+        <div class="panel-heading"><span>02</span><div><h2>任务进度 <em v-if="grade.running && grade.channel" class="channel-badge" :data-channel="grade.channel">{{ channelBadgeLabel }}</em></h2><p><template v-if="grade.running && grade.totalSteps > 0">第 {{ grade.step }}/{{ grade.totalSteps }} 步 · </template>{{ grade.status }}</p></div></div>
         <div class="steps">
           <div v-for="(stage, index) in stages" :key="stage.id" class="step" :data-state="stageState(index)">
             <div class="step-line" />
@@ -126,7 +148,7 @@ function reset() {
             <div><strong>{{ stage.label }}</strong><span>{{ stageState(index) === 'done' ? '已完成' : stageState(index) === 'active' ? '正在进行' : '等待中' }}</span></div>
           </div>
         </div>
-        <button v-if="grade.running && grade.stage === 'login'" class="login-button" @click="command('continue')"><LogIn :size="18" /> 我已完成登录，继续</button>
+        <button v-if="grade.running && grade.channel === 'webview' && grade.stage === 'login'" class="login-button" @click="command('continue')"><LogIn :size="18" /> 我已完成登录，继续</button>
         <div v-if="grade.resultPath" class="result-card">
           <div class="success-orb"><Check :size="28" /></div><h3>导出完成</h3><p>{{ grade.resultPath }}</p>
           <div><button class="primary-button" @click="api.openPath(grade.resultPath)"><ExternalLink :size="16" /> 打开文件</button><button class="secondary-button" @click="api.showItem(grade.resultPath)"><FolderOpen :size="16" /> 所在文件夹</button></div>

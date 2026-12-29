@@ -1,12 +1,14 @@
 export type PageName = 'home' | 'tools' | 'tasks' | 'settings' | 'about' | 'grade' | 'gpa' | 'schedule' | 'credit'
 export type Theme = 'light' | 'dark' | 'system'
+export type SchoolFetchChannel = 'auto' | 'webview'
+export type ActiveFetchChannel = 'api' | 'webview'
 
-import type { QluScheduleDomPayload, StoredSchedule } from '@lumatile/contracts'
+import type { QluScheduleApiPayload, QluScheduleDomPayload, StoredSchedule } from '@lumatile/contracts'
 import type { CreditCapture, summarizeCredits } from '@lumatile/academic-core'
 
 export type {
-  NoClassDate, PeriodTime, QluScheduleDomPayload, ScheduleBook, ScheduleCourse, ScheduleImportPreview,
-  ScheduleImportSource, ScheduleMeeting, StoredSchedule, WeekendMode,
+  NoClassDate, PeriodTime, QluScheduleApiPayload, QluScheduleDomPayload, ScheduleBook, ScheduleCourse,
+  ScheduleImportPreview, ScheduleImportSource, ScheduleMeeting, StoredSchedule, WeekendMode,
 } from '@lumatile/contracts'
 
 export interface Settings {
@@ -14,6 +16,7 @@ export interface Settings {
   welcome_accepted: boolean
   default_output_dir: string
   keep_login_state: boolean
+  school_fetch_channel: SchoolFetchChannel
   theme: Theme
   check_updates: boolean
   anonymous_stats: boolean
@@ -57,12 +60,15 @@ export interface BootstrapData {
 export interface GradeEvent {
   type: 'status' | 'log' | 'success' | 'error' | 'cancelled' | 'interrupted'
   stage?: string; message?: string; path?: string; code?: string
+  channel?: ActiveFetchChannel; step?: number; totalSteps?: number
 }
 
 export interface ScheduleImportEvent {
   type: GradeEvent['type']
   stage?: string; message?: string; code?: string
-  kind?: 'workbook' | 'qlu-dom'; fileName?: string; rows?: string[][]; dom?: QluScheduleDomPayload
+  channel?: ActiveFetchChannel; step?: number; totalSteps?: number
+  kind?: 'workbook' | 'qlu-dom' | 'qlu-api'; fileName?: string; rows?: string[][]
+  dom?: QluScheduleDomPayload; api?: QluScheduleApiPayload
 }
 
 export type CreditReport = ReturnType<typeof summarizeCredits> & { snapshotDir?: string }
@@ -71,6 +77,7 @@ export type CreditModuleStat = CreditReport['modules'][number]
 export interface CreditEvent {
   type: GradeEvent['type'] | 'captured'
   stage?: string; message?: string; code?: string; capture?: CreditCapture; path?: string
+  channel?: ActiveFetchChannel; step?: number; totalSteps?: number
 }
 
 export interface CreditRulesSub {
