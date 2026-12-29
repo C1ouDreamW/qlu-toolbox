@@ -39,8 +39,16 @@ internal class CreditSnapshotStore(
     }
 
     fun clear() {
-        if (file.exists()) {
-            file.delete()
+        if (file.exists() && !file.delete()) {
+            throw IOException("无法删除本地学业快照")
+        }
+        val parent = file.parentFile ?: return
+        val base = file.name
+        parent.listFiles()?.forEach { candidate ->
+            val suffix = candidate.name.removePrefix(base)
+            if (suffix != candidate.name && (suffix == ".broken" || suffix.startsWith(".broken."))) {
+                candidate.delete()
+            }
         }
     }
 
@@ -115,11 +123,13 @@ internal class CreditSnapshotStore(
         }
 
         private fun parseOptNonNegLong(raw: Any?): Long? = when (raw) {
-            is Number -> {
-                val v = raw.toDouble()
-                if (v.isFinite() && v >= 0.0) v.toLong() else null
-            }
-            is String -> raw.trim().toLongOrNull()?.takeIf { it >= 0L }
+            is Long -> raw.takeIf { it >= 0L }
+            is Int -> raw.toLong().takeIf { it >= 0L }
+            is Short -> raw.toLong().takeIf { it >= 0L }
+            is Byte -> raw.toLong().takeIf { it >= 0L }
+            is Double -> if (raw.isFinite() && raw >= 0.0 && raw % 1.0 == 0.0) raw.toLong() else null
+            is Float -> if (raw.isFinite() && raw >= 0f && raw % 1f == 0f) raw.toLong() else null
+            is String -> raw.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }?.toLongOrNull()
             else -> null
         }
 
@@ -205,6 +215,30 @@ internal class CreditSnapshotStore(
             }
             if (nodes.isEmpty()) {
                 throw IOException("未解析到有效的培养方案节点")
+            }
+            // 校验 parentId 不存在循环引用，防止坏快照落盘后每次打开页面静默失败。
+            val parentMap = LinkedHashMap<String, String?>(nodes.size)
+            for (node in nodes) {
+                val nodeId = node["id"] as String
+                parentMap[nodeId] = node["parentId"] as? String
+            }
+            val visitState = HashMap<String, Int>(nodes.size)
+            for (id in parentMap.keys) {
+                var cursor: String? = id
+                val visitedPath = ArrayList<String>()
+                while (cursor != null) {
+                    when (visitState[cursor]) {
+                        2 -> break
+                        1 -> throw IOException("培养方案树存在循环父子关系")
+                        else -> {
+                            visitState[cursor] = 1
+                            visitedPath.add(cursor)
+                            val nextParent = parentMap[cursor]
+                            cursor = if (nextParent != null && parentMap.containsKey(nextParent)) nextParent else null
+                        }
+                    }
+                }
+                for (done in visitedPath) visitState[done] = 2
             }
 
             val outsideCourses = JsonCodec.asList(raw["outsideCourses"])?.mapNotNull(::sanitizeCourse) ?: emptyList()

@@ -176,15 +176,15 @@
     let cursor = el ? el.parentElement : null;
     while (cursor) {
       const direct = getAttr(cursor, 'xfyqjd_id');
-      if (direct && direct !== selfId && direct !== 'qtkcxfyq' && direct !== 'cxcyqkxfyq') return direct;
+      if (direct && direct !== selfId && direct !== 'jxdyq' && direct !== 'qtkcxfyq' && direct !== 'cxcyqkxfyq') return direct;
       const domId = getAttr(cursor, 'id');
       if (domId && domId.indexOf('li') === 0 && domId.length > 2) {
         const candidate = domId.slice(2);
-        if (candidate && candidate !== selfId && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
+        if (candidate && candidate !== selfId && candidate !== 'jxdyq' && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
       }
       if (domId && domId.indexOf('ul') === 0 && domId.length > 2) {
         const candidate = domId.slice(2);
-        if (candidate && candidate !== selfId && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
+        if (candidate && candidate !== selfId && candidate !== 'jxdyq' && candidate !== 'qtkcxfyq' && candidate !== 'cxcyqkxfyq') return candidate;
       }
       cursor = cursor.parentElement;
     }
@@ -250,8 +250,8 @@
     }
 
     if (document.getElementById) {
-      if (document.getElementById('qtkcxfyq') || document.getElementById('liqtkcxfyq')) hasOutside = true;
-      if (document.getElementById('cxcyqkxfyq') || document.getElementById('licxcyqkxfyq')) hasInnovation = true;
+      if (document.getElementById('qtkcxfyq') || document.getElementById('liqtkcxfyq') || document.getElementById('ulqtkcxfyq') || document.getElementById('kcxxqtkcxfyq') || document.getElementById('tab_qtkcxfyq')) hasOutside = true;
+      if (document.getElementById('cxcyqkxfyq') || document.getElementById('licxcyqkxfyq') || document.getElementById('ulcxcyqkxfyq') || document.getElementById('kcxxcxcyqkxfyq') || document.getElementById('tab_cxcyqkxfyq')) hasInnovation = true;
     }
     if (document.querySelector) {
       if (!hasOutside && document.querySelector('[xfyqjd_id="qtkcxfyq"]')) hasOutside = true;

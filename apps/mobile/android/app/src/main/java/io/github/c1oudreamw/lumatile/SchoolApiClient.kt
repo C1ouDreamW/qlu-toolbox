@@ -764,6 +764,14 @@ internal class SchoolApiClient(
             val hidden: AcademicHiddenParams,
         )
 
+        private val OUTSIDE_MARKER_REGEX = Regex(
+            """\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?qtkcxfyq\\?['"]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val INNOVATION_MARKER_REGEX = Regex(
+            """\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?cxcyqkxfyq\\?['"]""",
+            RegexOption.IGNORE_CASE,
+        )
         private val INPUT_TAG_REGEX = Regex("<input\\b[^>]*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val ALERT_BOX_REGEX = Regex(
             """<div\b[^>]*\bid\s*=\s*['"]alertBox['"][^>]*>(.*?)</div>""",
@@ -995,8 +1003,8 @@ internal class SchoolApiClient(
                 cjztkz = extractHiddenInput(html, "cjztkz"),
                 cjzt = extractHiddenInput(html, "cjzt"),
             )
-            var hasOutside = html.contains("qtkcxfyq")
-            var hasInnovation = html.contains("cxcyqkxfyq")
+            var hasOutside = OUTSIDE_MARKER_REGEX.containsMatchIn(html)
+            var hasInnovation = INNOVATION_MARKER_REGEX.containsMatchIn(html)
 
             val tokens = LI_TOKEN_REGEX.findAll(html).toList()
             val nodes = ArrayList<ParsedAcademicNode>()

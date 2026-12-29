@@ -1559,8 +1559,20 @@ fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
         cjzt: extract_hidden_input(html, "cjzt"),
     };
 
-    let mut has_outside = html.contains("qtkcxfyq");
-    let mut has_innovation = html.contains("cxcyqkxfyq");
+    static HAS_OUTSIDE_RE: OnceLock<Regex> = OnceLock::new();
+    static HAS_INNOVATION_RE: OnceLock<Regex> = OnceLock::new();
+    let mut has_outside = HAS_OUTSIDE_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?i)\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?qtkcxfyq\\?['"]"#)
+                .expect("valid regex")
+        })
+        .is_match(html);
+    let mut has_innovation = HAS_INNOVATION_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?i)\b(?:id|xfyqjd_id)\s*=\s*\\?['"](?:li|ul|kcxx|tab_)?cxcyqkxfyq\\?['"]"#)
+                .expect("valid regex")
+        })
+        .is_match(html);
 
     let token_re = TOKEN_RE.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>|</li>").expect("valid regex"));
     let append_re = APPEND_RE.get_or_init(|| {
@@ -2539,6 +2551,15 @@ mod tests {
             &mut |_| {},
         ));
         assert!(matches!(outcome, ApiOutcome::FallbackToWebView { reason } if reason.contains("904")));
+
+        let has_extra_html = r#"
+            <li id="liR" xfyqjd_id="R" fxfyqjd_id="" sfmjd="0"><div class="title" xfyqjd_id="R"><p id="pR" yqzdxf="2" yxxf="2">主修</p></div>
+              <li id="liA" xfyqjd_id="A" fxfyqjd_id="R" sfmjd="1" jdkcsx="1"><div class="title" xfyqjd_id="A" jdkcsx="1"><p id="pA" yqzdxf="2" yxxf="2">模块A</p></div></li>
+            </li>
+            <script>if (id === 'qtkcxfyq' || id === 'cxcyqkxfyq') { /* 仅脚本字面量，不得触发请求 */ }</script>
+        "#;
+        assert!(!parse_academic_progress_index_html(has_extra_html).has_outside);
+        assert!(!parse_academic_progress_index_html(has_extra_html).has_innovation);
 
         // 属性边界校验：xfyqjd_id 不得误匹配 fxfyqjd_id
         let tag = r#"<li id="liCHILD" fxfyqjd_id="PARENT_ID" xfyqjd_id="CHILD_ID">"#;

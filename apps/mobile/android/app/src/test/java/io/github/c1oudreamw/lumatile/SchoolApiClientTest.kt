@@ -467,6 +467,14 @@ class SchoolApiClientTest {
             assertEquals(1, JsonCodec.asList(capture["innovationItems"])!!.size)
         }
 
+        // 脚本字面量中出现 qtkcxfyq/cxcyqkxfyq 不得误触发请求
+        val scriptOnlyHtml = """
+            <li id="liR" xfyqjd_id="R" fxfyqjd_id="" sfmjd="0"><div class="title" xfyqjd_id="R"><p id="pR" yqzdxf="2" yxxf="2">主修</p></div></li>
+            <script>if (id === 'qtkcxfyq' || id === 'cxcyqkxfyq') {}</script>
+        """.trimIndent()
+        assertFalse(SchoolApiClient.parseAcademicProgressIndexHtml(scriptOnlyHtml).hasOutside)
+        assertFalse(SchoolApiClient.parseAcademicProgressIndexHtml(scriptOnlyHtml).hasInnovation)
+
         // 属性边界校验：xfyqjd_id 不得误匹配 fxfyqjd_id
         val tag = """<li id="liCHILD" fxfyqjd_id="PARENT_ID" xfyqjd_id="CHILD_ID">"""
         assertEquals("CHILD_ID", SchoolApiClient.extractHtmlAttr(tag, "xfyqjd_id"))

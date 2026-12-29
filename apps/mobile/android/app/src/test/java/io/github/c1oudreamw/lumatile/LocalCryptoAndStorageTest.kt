@@ -251,13 +251,25 @@ class LocalCryptoAndStorageTest {
             assertNull(store.load())
             assertTrue(File(root, "${CreditSnapshotStore.FILE_NAME}.broken").isFile)
 
-            // 拒绝旧版 schemaVersion
+            // 拒绝旧版 schemaVersion 与循环 parentId
             assertThrowsIo { store.save(linkedMapOf("schemaVersion" to 1, "nodes" to emptyList<Any>())) }
+            assertThrowsIo {
+                store.save(
+                    linkedMapOf(
+                        "schemaVersion" to 2,
+                        "nodes" to listOf(
+                            linkedMapOf("id" to "A", "parentId" to "B", "label" to "A"),
+                            linkedMapOf("id" to "B", "parentId" to "A", "label" to "B"),
+                        ),
+                    ),
+                )
+            }
 
-            // clear 移除快照文件
+            // clear 同时移除快照文件及 .broken 备份
             store.save(raw)
             store.clear()
             assertFalse(file.exists())
+            assertFalse(File(root, "${CreditSnapshotStore.FILE_NAME}.broken").exists())
         } finally {
             root.deleteRecursively()
         }

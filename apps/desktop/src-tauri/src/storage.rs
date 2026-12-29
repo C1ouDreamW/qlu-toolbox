@@ -399,6 +399,40 @@ pub fn sanitize_academic_progress_capture(value: &Value) -> Result<Value, String
     if nodes.is_empty() {
         return Err("未解析到有效的培养方案节点".into());
     }
+    // 校验 parentId 不存在循环引用，防止坏快照落盘后每次打开页面静默失败。
+    let parent_map: std::collections::HashMap<String, Option<String>> = nodes
+        .iter()
+        .filter_map(|value| {
+            let id = value.get("id")?.as_str()?.to_string();
+            let parent = value
+                .get("parentId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some((id, parent))
+        })
+        .collect();
+    let mut visit_state: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    for id in parent_map.keys() {
+        let mut cursor = Some(id.as_str());
+        let mut path_ids = Vec::new();
+        while let Some(curr) = cursor {
+            match visit_state.get(curr).copied() {
+                Some(2) => break,
+                Some(1) => return Err("培养方案树存在循环父子关系".into()),
+                _ => {
+                    visit_state.insert(curr.to_string(), 1);
+                    path_ids.push(curr.to_string());
+                    cursor = parent_map
+                        .get(curr)
+                        .and_then(|p| p.as_deref())
+                        .filter(|p| parent_map.contains_key(*p));
+                }
+            }
+        }
+        for done in path_ids {
+            visit_state.insert(done, 2);
+        }
+    }
 
     let outside_courses = obj
         .get("outsideCourses")
@@ -724,12 +758,32 @@ impl CreditRulesStore {
     }
 
     pub fn progress_snapshot(&self) -> io::Result<Option<Value>> {
-        load_encrypted_json(
-            &self.crypto,
-            &self.progress_snapshot_path(),
-            ACADEMIC_PROGRESS_PURPOSE,
-            |value| sanitize_academic_progress_capture(&value).map_err(serde::de::Error::custom),
-        )
+        let path = self.progress_snapshot_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // v2 快照为全新文件，拒绝未加密明文篡改并自动备份损坏文件。
+        if !CryptoBox::is_encrypted(&bytes) {
+            backup_broken(&path)?;
+            return Ok(None);
+        }
+        let Ok(plaintext) = self.crypto.decrypt(ACADEMIC_PROGRESS_PURPOSE, &bytes) else {
+            backup_broken(&path)?;
+            return Ok(None);
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&plaintext) else {
+            backup_broken(&path)?;
+            return Ok(None);
+        };
+        match sanitize_academic_progress_capture(&parsed) {
+            Ok(clean) => Ok(Some(clean)),
+            Err(_) => {
+                backup_broken(&path)?;
+                Ok(None)
+            }
+        }
     }
 
     pub fn save_progress_snapshot(&self, capture: &Value) -> io::Result<Value> {
@@ -754,6 +808,26 @@ impl CreditRulesStore {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
+            }
+        }
+        // 一并清理同前缀的 .broken / .broken.* 备份文件，确保清除彻底。
+        if let Ok(entries) = fs::read_dir(&self.directory) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                let is_backup = [
+                    ACADEMIC_PROGRESS_FILE,
+                    "plan_snapshot.json",
+                    "grades_snapshot.json",
+                ]
+                .iter()
+                .any(|base| {
+                    name.strip_prefix(base)
+                        .is_some_and(|rest| rest == ".broken" || rest.starts_with(".broken."))
+                });
+                if is_backup {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
         Ok(())
@@ -1111,13 +1185,25 @@ mod tests {
         assert_eq!(store.progress_snapshot().unwrap(), None);
         assert_eq!(fs::read(disk_path.with_extension("json.broken")).unwrap(), corrupted);
 
-        // 非法 schemaVersion 拒绝保存
-        assert!(store.save_progress_snapshot(&json!({"schemaVersion": 1, "nodes": []})).is_err());
+        // 明文篡改文件拒绝直接读取并自动备份
+        fs::write(&disk_path, br#"{"schemaVersion":2,"nodes":[{"id":"R","label":"x"}]}"#).unwrap();
+        assert_eq!(store.progress_snapshot().unwrap(), None);
 
-        // 清除快照同时移除遗留快照文件
+        // 拒绝旧版 schemaVersion 与循环 parentId
+        assert!(store.save_progress_snapshot(&json!({"schemaVersion": 1, "nodes": []})).is_err());
+        assert!(store.save_progress_snapshot(&json!({
+            "schemaVersion": 2,
+            "nodes": [
+                {"id": "A", "parentId": "B", "label": "A"},
+                {"id": "B", "parentId": "A", "label": "B"}
+            ]
+        })).is_err());
+
+        // 清除快照同时移除遗留快照与 .broken 备份文件
         store.save_progress_snapshot(&capture).unwrap();
         store.clear_progress_snapshot().unwrap();
         assert!(!disk_path.exists());
+        assert!(!disk_path.with_extension("json.broken").exists());
         assert!(!plan_path.exists());
         assert!(!grades_path.exists());
     }

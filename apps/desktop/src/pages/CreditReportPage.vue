@@ -114,13 +114,21 @@ onMounted(async () => {
   }
 })
 
+function collectNodeIds(root: AcademicProgressNode | null, out: Set<string>) {
+  if (!root) return
+  out.add(root.id)
+  for (const child of root.children) collectNodeIds(child, out)
+}
+
 watch(report, next => {
   if (!next) return
   if (!next.roots.some(root => root.id === activeRootId.value)) {
     activeRootId.value = next.primaryRootId
   }
-  const hasExpanded = Object.keys(expandedIds).some(key => expandedIds[key])
-  if (!hasExpanded) {
+  const validIds = new Set<string>()
+  for (const root of next.roots) collectNodeIds(root, validIds)
+  const hasValidExpanded = Object.keys(expandedIds).some(key => expandedIds[key] && validIds.has(key))
+  if (!hasValidExpanded) {
     const target = next.roots.find(root => root.id === activeRootId.value) || next.roots[0] || null
     seedDefaultExpanded(target)
   }
