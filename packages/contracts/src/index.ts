@@ -212,10 +212,55 @@ export interface QluScheduleDomPayload {
   pendingItems?: string[]
 }
 
+export interface QluScheduleApiMeta {
+  XNM?: string | number | null
+  XQM?: string | number | null
+  XNMC?: string | null
+  XQMMC?: string | number | null
+  [key: string]: unknown
+}
+
+export interface QluScheduleApiCourse {
+  kcmc?: string | null
+  kch?: string | null
+  jxbmc?: string | null
+  xqj?: string | number | null
+  jcs?: string | null
+  jcor?: string | null
+  zcd?: string | null
+  oldzc?: string | number | null
+  cdmc?: string | null
+  xqmc?: string | null
+  xm?: string | null
+  xf?: string | number | null
+  xkbz?: string | null
+  [key: string]: unknown
+}
+
+export interface QluScheduleApiPractice {
+  kcmc?: string | null
+  jsxm?: string | null
+  qsjsz?: string | null
+  qtkcgs?: string | null
+  sjkcgs?: string | null
+  xf?: string | number | null
+  [key: string]: unknown
+}
+
+export interface QluScheduleApiPayload {
+  academicYear?: string
+  semester?: string
+  xsxx?: QluScheduleApiMeta | null
+  zs?: string | number | null
+  kbList?: QluScheduleApiCourse[]
+  sjkList?: QluScheduleApiPractice[]
+}
+
 export interface ScheduleImportSource {
-  kind: 'workbook' | 'backup' | 'qlu-dom'
+  kind: 'workbook' | 'backup' | 'qlu-dom' | 'qlu-api'
   fileName: string
   rows?: string[][]
   payload?: string
   dom?: QluScheduleDomPayload
+  api?: QluScheduleApiPayload
 }

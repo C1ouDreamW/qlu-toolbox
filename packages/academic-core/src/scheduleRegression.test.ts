@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { datesForWeek, parseQluScheduleDom, parseScheduleBackup, parseScheduleRows, parseWeekExpression, validateSchedule, weekForDate } from './index'
+import {
+  datesForWeek,
+  parseQluScheduleApi,
+  parseQluScheduleDom,
+  parseScheduleBackup,
+  parseScheduleRows,
+  parseWeekExpression,
+  validateSchedule,
+  weekForDate,
+} from './index'
 
 const cell = (name: string, weeks = '1-16') => `${name}◇${weeks}周(1-2节)◇教室◇教师◇教学班：${name}`
 const preview = (value = cell('甲'), term = '2026-2027年第1学期') => parseScheduleRows({fileName:'test.xls',rows:[[term],['','星期一'],['',value]]})
@@ -147,5 +156,148 @@ it('splits wrapped course names in multi-course cells', () => {
     expect(datesForWeek(book,1)[0]).toEqual(new Date(2026,7,31))
     expect(weekForDate(book,new Date(2026,8,7))).toBe(2)
     expect(preview(cell('甲'),'2025-2026年第2学期').schedule.startDate).toBe('2026-03-01')
+  })
+})
+
+describe('parseQluScheduleApi', () => {
+  it('parses kbList with multi-range odd/even zcd, validates oldzc, ignores zcmc and parses sjkList', () => {
+    // 5-7周(单)=[5,7] => bits 4,6 (16+64=80); 8-15周 => bits 7..14 (32640); total=32720
+    const mask = (1 << 4) | (1 << 6) | (((1 << 8) - 1) << 7)
+    expect(mask).toBe(32720)
+    const previewResult = parseQluScheduleApi({
+      xsxx: { XNM: '2026', XQM: '3', XNMC: '2026-2027', XQMMC: '1' },
+      zs: '3',
+      kbList: [
+        {
+          kcmc: '操作系统',
+          kch: 'B034910',
+          jxbmc: '操作系统-01',
+          xqj: '2',
+          jcs: '3-4',
+          zcd: '5-7周(单),8-15周',
+          oldzc: String(mask),
+          cdmc: '彩石北201',
+          xm: '张老师,李老师',
+          zcmc: '教授（不得当作周次）',
+          xf: '3.5',
+          xkbz: '专业核心',
+        },
+        {
+          kcmc: '大学体育',
+          kch: 'T1001',
+          jxbmc: '体育-02',
+          xqj: '4',
+          jcor: '7',
+          zcd: '',
+          oldzc: '65535',
+          cdmc: '无',
+          xm: '王老师',
+          xf: '1',
+          xkbz: '无',
+        },
+        {
+          kcmc: '实验物理',
+          kch: 'P2001',
+          jxbmc: '实验物理-01',
+          xqj: '5',
+          jcs: '1-2，5～6',
+          zcd: '1-4周',
+          oldzc: '7',
+          cdmc: '实验楼102',
+          xm: '赵老师',
+          xf: '1.5',
+        },
+      ],
+      sjkList: [
+        {
+          kcmc: '操作系统',
+          jsxm: '张老师',
+          qsjsz: '16-17周',
+          xf: '3.5',
+        },
+        {
+          qtkcgs: '综合设计周老师(共1周)/第18周/实训室A',
+        },
+        {
+          kcmc: '坏实践课',
+          jsxm: '刘老师',
+          qsjsz: '错误周次',
+        },
+      ],
+    }, new Date('2026-09-02T08:00:00Z'))
+
+    expect(previewResult.schedule).toMatchObject({
+      academicYear: '2026-2027',
+      semester: '1',
+      startDate: '2026-09-07',
+      totalWeeks: 19,
+    })
+    expect(previewResult.scheduledMeetings).toBe(4)
+    expect(previewResult.pendingMeetings).toBe(2)
+
+    const os = previewResult.schedule.courses.find(course => course.name === '操作系统')!
+    expect(os.teachers).toEqual(['张老师', '李老师'])
+    expect(os.note).toBe('专业核心')
+    expect(os.credit).toBe(3.5)
+    expect(os.meetings[0]).toMatchObject({
+      weekday: 2,
+      startPeriod: 3,
+      endPeriod: 4,
+      location: '彩石北201',
+      weeks: [5, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    })
+    expect(os.meetings[1]).toMatchObject({ weekday: null, weeks: [16, 17] })
+
+    const pe = previewResult.schedule.courses.find(course => course.name === '大学体育')!
+    expect(pe.meetings[0]).toMatchObject({
+      weekday: 4,
+      startPeriod: 7,
+      endPeriod: 7,
+      location: '',
+      weeks: Array.from({ length: 16 }, (_, i) => i + 1),
+    })
+
+    const physics = previewResult.schedule.courses.find(course => course.name === '实验物理')!
+    expect(physics.meetings).toHaveLength(2)
+    expect(physics.meetings[0]).toMatchObject({ startPeriod: 1, endPeriod: 2, weeks: [1, 2, 3, 4] })
+    expect(physics.meetings[1]).toMatchObject({ startPeriod: 5, endPeriod: 6, weeks: [1, 2, 3, 4] })
+
+    expect(previewResult.warnings.some(item => item.includes('位掩码不一致'))).toBe(true)
+    expect(previewResult.warnings.some(item => item.includes('坏实践课'))).toBe(true)
+    expect(previewResult.schedule.courses.find(course => course.name === '综合设计')?.meetings[0]?.weeks).toEqual([18])
+  })
+
+  it('parses sjkList fallback weeks from sjkcgs and rejects invalid terms or kbList items', () => {
+    const valid = parseQluScheduleApi({
+      academicYear: '2025-2026',
+      semester: '12',
+      kbList: [],
+      sjkList: [{ kcmc: '金工实习', jsxm: '孙老师', sjkcgs: '金工实习/第3-4周/工程中心', xf: '2' }],
+    })
+    expect(valid.schedule.academicYear).toBe('2025-2026')
+    expect(valid.schedule.semester).toBe('2')
+    expect(valid.schedule.courses[0].meetings[0]).toMatchObject({ weekday: null, weeks: [3, 4], location: '工程中心' })
+
+    expect(() => parseQluScheduleApi({ xsxx: {}, kbList: [] })).toThrow('学年或学期无效')
+    expect(() => parseQluScheduleApi({
+      academicYear: '2026-2027',
+      semester: '1',
+      kbList: [{ kcmc: '', xqj: '1', jcs: '1-2', zcd: '1-4周' }],
+    })).toThrow('课程名称为空')
+    expect(() => parseQluScheduleApi({
+      academicYear: '2026-2027',
+      semester: '1',
+      kbList: [{ kcmc: '越界课', xqj: '8', jcs: '1-2', zcd: '1-4周' }],
+    })).toThrow('星期无效')
+    expect(() => parseQluScheduleApi({
+      academicYear: '2026-2027',
+      semester: '1',
+      kbList: [{ kcmc: '越界节次', xqj: '1', jcs: '1-12', zcd: '1-4周' }],
+    })).toThrow('节次需在 1-11 内')
+    expect(() => parseQluScheduleApi({
+      academicYear: '2026-2027',
+      semester: '1',
+      kbList: [{ kcmc: '无周次', xqj: '1', jcs: '1-2', zcd: '', oldzc: '' }],
+    })).toThrow('周次为空')
   })
 })

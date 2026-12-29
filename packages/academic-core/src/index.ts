@@ -6,6 +6,8 @@ import type {
   GradeWorkbookRows,
   NoClassDate,
   PeriodTime,
+  QluScheduleApiMeta,
+  QluScheduleApiPayload,
   QluScheduleDomPayload,
   ScheduleBook,
   ScheduleCourse,
@@ -355,7 +357,7 @@ export class ScheduleParseError extends Error {
   }
 }
 
-function addPendingCourses(courses: ScheduleCourse[], items: string[], warnings: string[], meetingNumber: number): void {
+function addPendingCourses(courses: ScheduleCourse[], items: string[], warnings: string[], meetingNumber: number): number {
   for (const item of items) {
     try {
       const [identity = '', weeksText = '', location = ''] = item.split('/').map(part => part.trim())
@@ -390,6 +392,7 @@ function addPendingCourses(courses: ScheduleCourse[], items: string[], warnings:
       })
     } catch (error) { warnings.push(`${item.slice(0, 40)}：${error instanceof Error ? error.message : String(error)}`) }
   }
+  return meetingNumber
 }
 
 function mergeAdjacentMeetings(courses: ScheduleCourse[]): void {
@@ -501,6 +504,203 @@ export function parseQluScheduleDom(dom: QluScheduleDomPayload, now = new Date()
   const warnings: string[] = []
   addPendingCourses(courses, Array.isArray(dom.pendingItems) ? dom.pendingItems : [], warnings, meetingNumber)
   return schedulePreview(courses, warnings, dom.academicYear, dom.semester, now)
+}
+
+function apiText(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+function normalizeApiAcademicYear(raw: string): string {
+  const value = raw.trim()
+  const range = value.match(/^(20\d{2})\s*[-－—]\s*(20\d{2})$/)
+  if (range && Number(range[2]) === Number(range[1]) + 1) return `${range[1]}-${range[2]}`
+  if (/^20\d{2}$/.test(value)) return `${value}-${Number(value) + 1}`
+  return ''
+}
+
+function normalizeApiSemester(raw: string): string {
+  const value = raw.trim()
+  if (!value) return ''
+  if (value === '3' || value === '1' || value === '一' || value.includes('第一')) return '1'
+  if (value === '12' || value === '2' || value === '二' || value.includes('第二')) return '2'
+  return ''
+}
+
+function resolveApiTerm(payload: QluScheduleApiPayload): { academicYear: string; semester: string } {
+  const meta: QluScheduleApiMeta = payload.xsxx && typeof payload.xsxx === 'object' ? payload.xsxx : {}
+  const academicYear = [payload.academicYear, meta.XNMC, meta.XNM]
+    .map(item => normalizeApiAcademicYear(apiText(item)))
+    .find(Boolean) || ''
+  const semester = [payload.semester, meta.XQMMC, meta.XQM]
+    .map(item => normalizeApiSemester(apiText(item)))
+    .find(Boolean) || ''
+  if (!academicYear || !semester) throw new ScheduleParseError('教务课表学年或学期无效')
+  return { academicYear, semester }
+}
+
+function parseApiPeriodRanges(raw: string, maxPeriod = QLU_PERIODS.length): Array<[number, number]> {
+  const normalizedValue = raw.replace(/[－—~～]/g, '-').replace(/第|节|\s+/g, '')
+  if (!normalizedValue) return []
+  return normalizedValue.split(/[,，、;；]+/).filter(Boolean).map(token => {
+    const match = token.match(/^(\d+)(?:-(\d+))?$/)
+    if (!match) throw new ScheduleParseError(`无法识别节次：${token}`)
+    const start = Number(match[1])
+    const end = Number(match[2] || match[1])
+    if (start < 1 || end > maxPeriod || start > end) {
+      throw new ScheduleParseError(`节次需在 1-${maxPeriod} 内：${token}`)
+    }
+    return [start, end]
+  })
+}
+
+function parseOldzcBitmask(raw: unknown, totalWeeks = 30): number[] | null {
+  const text = apiText(raw)
+  if (!/^\d+$/.test(text)) return null
+  const mask = BigInt(text)
+  if (mask <= 0n) return null
+  const weeks: number[] = []
+  for (let week = 1; week <= totalWeeks; week += 1) {
+    if ((mask & (1n << BigInt(week - 1))) !== 0n) weeks.push(week)
+  }
+  return weeks.length ? weeks : null
+}
+
+function cleanApiOptionalText(raw: unknown): string {
+  const value = apiText(raw)
+  return value === '无' ? '' : value
+}
+
+export function parseQluScheduleApi(payload: QluScheduleApiPayload, now = new Date()): ScheduleImportPreview {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new ScheduleParseError('教务接口课表数据不完整')
+  }
+  const hasKbList = payload.kbList !== undefined
+  const hasSjkList = payload.sjkList !== undefined
+  if ((hasKbList && !Array.isArray(payload.kbList)) || (hasSjkList && !Array.isArray(payload.sjkList))) {
+    throw new ScheduleParseError('教务接口课表数据格式无效')
+  }
+  if (!Array.isArray(payload.kbList) && !Array.isArray(payload.sjkList)) {
+    throw new ScheduleParseError('教务接口课表数据不完整')
+  }
+  const { academicYear, semester } = resolveApiTerm(payload)
+  const kbList = payload.kbList ?? []
+  const sjkList = payload.sjkList ?? []
+  const courses: ScheduleCourse[] = []
+  const warnings: string[] = []
+  const failures: string[] = []
+  let meetingNumber = 0
+
+  for (const item of kbList) {
+    try {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new ScheduleParseError('课程条目无效')
+      }
+      const name = apiText(item.kcmc)
+      if (!name) throw new ScheduleParseError('课程名称为空')
+      const weekdayRaw = apiText(item.xqj)
+      const weekday = /^[1-7]$/.test(weekdayRaw) ? Number(weekdayRaw) : NaN
+      if (!Number.isInteger(weekday)) throw new ScheduleParseError(`星期无效：${weekdayRaw || '空'}`)
+      const periodText = apiText(item.jcs) || apiText(item.jcor)
+      const ranges = parseApiPeriodRanges(periodText)
+      if (!ranges.length) throw new ScheduleParseError('节次为空')
+      const zcdText = apiText(item.zcd)
+      const oldzcWeeks = parseOldzcBitmask(item.oldzc, 30)
+      let weeks: number[] = []
+      if (zcdText) {
+        weeks = parseWeekExpression(zcdText, 30)
+        if (oldzcWeeks && JSON.stringify(weeks) !== JSON.stringify(oldzcWeeks)) {
+          warnings.push(`${name}：周次文本「${zcdText}」与位掩码不一致，已采用周次文本。`)
+        }
+      } else if (oldzcWeeks) {
+        weeks = oldzcWeeks
+      }
+      if (!weeks.length) throw new ScheduleParseError('周次为空')
+      // 仅使用 xm 字段作为授课教师；zcmc 为教师职称，绝不能误作周次或教师。
+      const teachers = splitTeachers(apiText(item.xm))
+      const parsed: ParsedCourseCell = {
+        course: {
+          name,
+          code: apiText(item.kch),
+          teachingClass: apiText(item.jxbmc),
+          teachers,
+          credit: finiteNumber(apiText(item.xf)),
+          note: cleanApiOptionalText(item.xkbz),
+        },
+        meetings: ranges.map(([startPeriod, endPeriod]) => ({
+          weeks,
+          weekday,
+          startPeriod,
+          endPeriod,
+          location: cleanApiOptionalText(item.cdmc),
+          teachers,
+          source: 'imported',
+        })),
+      }
+      const meetings = parsed.meetings.map(meeting => ({ ...meeting, id: `meeting-${++meetingNumber}` }))
+      mergeCourse(courses, parsed, meetings)
+    } catch (error) {
+      const label = item && typeof item === 'object' ? (apiText(item.kcmc) || '未知课程') : '未知课程'
+      failures.push(`${label.slice(0, 40)}：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (failures.length) {
+    throw new ScheduleParseError(`教务接口课表有 ${failures.length} 个课程条目解析失败：${failures.join('；')}`)
+  }
+
+  for (const item of sjkList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const name = apiText(item.kcmc)
+    const rawFallback = apiText(item.sjkcgs) || apiText(item.qtkcgs)
+    if (!name) {
+      if (rawFallback) {
+        meetingNumber = addPendingCourses(courses, [rawFallback], warnings, meetingNumber)
+      }
+      continue
+    }
+    try {
+      const teachers = splitTeachers(apiText(item.jsxm))
+      const credit = finiteNumber(apiText(item.xf))
+      const parts = rawFallback ? rawFallback.split('/').map(part => part.trim()) : []
+      const weeksText = apiText(item.qsjsz) || parts[1] || ''
+      const location = cleanApiOptionalText(parts[2] || '')
+      const weeks = weeksText ? parseWeekExpression(weeksText, 30) : []
+      if (!weeks.length) throw new ScheduleParseError('实践课周次为空')
+      let course = courses.find(candidate => candidate.name === name)
+      if (!course) {
+        course = {
+          id: `course-${courses.length + 1}`,
+          name,
+          code: '',
+          teachingClass: '',
+          teachers,
+          credit,
+          color: SCHEDULE_COLORS[courses.length % SCHEDULE_COLORS.length],
+          note: '',
+          meetings: [],
+        }
+        courses.push(course)
+      } else if (course.credit === null && credit !== null) {
+        course.credit = credit
+      }
+      course.teachers = unique([...course.teachers, ...teachers])
+      course.meetings.push({
+        id: `meeting-${++meetingNumber}`,
+        weeks,
+        weekday: null,
+        startPeriod: null,
+        endPeriod: null,
+        location,
+        teachers,
+        source: 'imported',
+      })
+    } catch (error) {
+      warnings.push(`${name.slice(0, 40)}：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  return schedulePreview(courses, warnings, academicYear, semester, now)
 }
 
 export function parseScheduleRows(source: GradeWorkbookRows, now = new Date()): ScheduleImportPreview {
