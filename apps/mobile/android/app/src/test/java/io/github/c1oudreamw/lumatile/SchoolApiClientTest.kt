@@ -501,6 +501,7 @@ class SchoolApiClientTest {
                   "<tr><th>修读状态</th></tr></thead><tbody id='tbodyLEAF2'></tbody></table>").appendTo(${'$'}("#kcxxLEAF2"));
                 if (${'$'}("#xxdm").val() == '10005' || ${'$'}("#xxdm").val() == '10144') {
                   ${'$'}("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况</p></div></li>").appendTo(${'$'}("#ul2024000001start"));
+                  ${'$'}("<table><tbody id='tbodycxcyqkxfyq'></tbody></table>").appendTo(${'$'}("#kcxxcxcyqkxfyq"));
                 } else {
                   ${'$'}("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况" + ${'$'}.i18n.get('swsjxx') + "</p></div></li>").appendTo(${'$'}("#ul2024000001start"));
                 }

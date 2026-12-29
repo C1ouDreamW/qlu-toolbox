@@ -1100,9 +1100,8 @@ internal class SchoolApiClient(
             val hasInnovationMarker = INNOVATION_MARKER_REGEX.containsMatchIn(html)
             val hasInnovationTbody = INNOVATION_TBODY_REGEX.containsMatchIn(html)
             var hasInnovation = when {
-                hasInnovationTbody -> true
-                isJspInnovationBranch -> hasInnovationMarker && (xxdm == "10005" || xxdm == "10144" || xxdm == "10346")
-                else -> hasInnovationMarker
+                isJspInnovationBranch -> (hasInnovationMarker || hasInnovationTbody) && (xxdm == "10005" || xxdm == "10144" || xxdm == "10346")
+                else -> hasInnovationTbody || hasInnovationMarker
             }
 
             val tokens = LI_TOKEN_REGEX.findAll(html).toList()

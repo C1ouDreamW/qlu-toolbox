@@ -1714,12 +1714,11 @@ fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
             Regex::new(r#"(?i)\bid\s*=\s*\\?['"]tbodycxcyqkxfyq\\?['"]"#).expect("valid regex")
         })
         .is_match(html);
-    let mut has_innovation = if has_innovation_tbody {
-        true
-    } else if is_jsp_innovation_branch {
-        has_innovation_marker && matches!(xxdm.as_str(), "10005" | "10144" | "10346")
+    let mut has_innovation = if is_jsp_innovation_branch {
+        (has_innovation_marker || has_innovation_tbody)
+            && matches!(xxdm.as_str(), "10005" | "10144" | "10346")
     } else {
-        has_innovation_marker
+        has_innovation_tbody || has_innovation_marker
     };
 
     let token_re = TOKEN_RE.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>|</li>").expect("valid regex"));
@@ -2765,6 +2764,7 @@ mod tests {
                   "<tr><th>修读状态</th></tr></thead><tbody id='tbodyLEAF2'></tbody></table>").appendTo($("#kcxxLEAF2"));
                 if ($("#xxdm").val() == '10005' || $("#xxdm").val() == '10144') {{
                   $("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况</p></div></li>").appendTo($("#ul2024000001start"));
+                  $("<table><tbody id='tbodycxcyqkxfyq'></tbody></table>").appendTo($("#kcxxcxcyqkxfyq"));
                 }} else {{
                   $("<li id='licxcyqkxfyq'><div class='title' xfyqjd_id='cxcyqkxfyq'><p id='pcxcyqkxfyq'>创新创业情况" + $.i18n.get('swsjxx') + "</p></div></li>").appendTo($("#ul2024000001start"));
                 }}
