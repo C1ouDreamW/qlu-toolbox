@@ -37,10 +37,9 @@ impl Desktop {
         if !rehearsal {
             let keep_login = settings.load().map(|s| s.keep_login_state).unwrap_or(false);
             let _ = vault.set_enabled(keep_login);
-            // 主动迁移旧版明文课表、培养方案与成绩快照（同时剥离 grades_snapshot 中的个人身份字段）。
+            // 主动迁移旧版明文课表与遗留学分快照。
             let _ = schedules.list();
-            let _ = credit_rules.plan_draft();
-            let _ = credit_rules.grades_snapshot();
+            credit_rules.migrate_legacy_snapshots();
         }
         Ok(Self {
             paths,
@@ -150,16 +149,8 @@ pub fn desktop_invoke(
         "parseGradeWorkbook" => response(workbook::read_grade_file(Path::new(string(
             &params, "filePath",
         )?))),
-        "getCreditRules" => response(state.credit_rules.load()),
-        "saveCreditRules" => response(state.credit_rules.save(params)),
-        "resetCreditRules" => response(state.credit_rules.reset()),
-        "getCreditPlanDraft" => {
-            let snapshot = state.credit_rules.plan_draft().map_err(err)?;
-            Ok(
-                json!({"exists": snapshot.is_some(), "path": state.credit_rules.directory.join("plan_snapshot.json"),
-                "snapshot": snapshot.unwrap_or_else(|| json!({}))}),
-            )
-        }
+        "getCreditSnapshot" => response(state.credit_rules.progress_snapshot()),
+        "clearCreditSnapshot" => response(state.credit_rules.clear_progress_snapshot().map(|()| true)),
         "startGradeExport" | "startScheduleImport" | "startCreditReport" => {
             let requested_channel = params["channel"]
                 .as_str()

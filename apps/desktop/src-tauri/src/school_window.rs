@@ -43,13 +43,12 @@ const SCHEDULE_PATH: &str = "/jwglxt/kbcx/xskbcx_cxXskbcxIndex.html";
 const SCHEDULE_EXPORT_PATH: &str = "/jwglxt/kbcx/xskbcx_cxDcExcelXskb.html";
 const SCORE_PATH: &str = "/jwglxt/cjcx/cjcx_cxDgXscj.html";
 pub(crate) const GRADE_EXPORT_PATH: &str = "/jwglxt/cjcx/cjcx_dcXsKccjList.html";
-const PLAN_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html";
+const ACADEMIC_PROGRESS_PATH: &str = "/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html";
 const SCHEDULE_SCRIPT: &str = include_str!("../../../../packages/school-web/qlu-schedule-dom.js");
 const SCHEDULE_EXPORT: &str =
     include_str!("../../../../packages/school-web/schedule-export-interceptor.js");
 const GRADE_SCRIPT: &str = include_str!("../../../../packages/school-web/grade-export.js");
 const CREDIT_SCRIPT: &str = include_str!("../../../../packages/school-web/credit-capture.js");
-const PLAN_OBSERVER: &str = include_str!("../../../../packages/school-web/credit-plan-observer.js");
 const TRANSPORT: &str = include_str!("school_window/transport.js");
 const NETWORK_ERROR: &str = "访问教务超时，请检查校园网或学校 VPN 后重试";
 const DOWNLOAD_FAILED: &str = "教务下载未完成";
@@ -223,7 +222,6 @@ enum Phase {
     Login,
     Schedule,
     Grade,
-    Plan,
     Credit,
 }
 
@@ -233,8 +231,7 @@ impl Phase {
             Self::Login => None,
             Self::Schedule => Some((SCHEDULE_PATH, "N253508", "schedule")),
             Self::Grade => Some((SCORE_PATH, "N305005", "gradeFile")),
-            Self::Plan => Some((PLAN_PATH, "N153540", "creditPlan")),
-            Self::Credit => Some((SCORE_PATH, "N305005", "creditGrades")),
+            Self::Credit => Some((ACADEMIC_PROGRESS_PATH, "N105515", "academicProgress")),
         }
     }
 
@@ -245,8 +242,7 @@ impl Phase {
                 Self::Schedule,
                 PayloadKind::ScheduleDom | PayloadKind::ScheduleFile
             ) | (Self::Grade, PayloadKind::GradeFile)
-                | (Self::Plan, PayloadKind::CreditPlan)
-                | (Self::Credit, PayloadKind::CreditGrades)
+                | (Self::Credit, PayloadKind::AcademicProgress)
         )
     }
 }
@@ -280,23 +276,8 @@ struct Session {
     vault: SessionVault,
     vault_epoch: u64,
     keep_login: bool,
-    credit_plan: Option<CreditCapture>,
     awaiting_credit_analysis: bool,
     grade_attempt: usize,
-}
-
-#[derive(Deserialize)]
-struct CreditCapture {
-    html: String,
-    course_map: std::collections::BTreeMap<String, Vec<CreditCourse>>,
-    items: Vec<serde_json::Map<String, Value>>,
-    warnings: Vec<String>,
-}
-
-#[derive(Deserialize, serde::Serialize)]
-struct CreditCourse {
-    code: String,
-    name: String,
 }
 
 enum NativeEvent {
@@ -824,18 +805,12 @@ fn start_webview_with_task(
         let config = macos::configuration(&app.config().identifier, keep, events.clone())?;
         WebViewBuilder::new().with_webview_configuration(config)
     };
-    let observer = format!(
-        "if (location.origin === '{}' && location.pathname === '{}') {{\n{PLAN_OBSERVER}\n}}",
-        transfer::ACADEMIC_ORIGIN,
-        PLAN_PATH
-    );
     let builder = builder
         .with_incognito(!keep)
         .with_devtools(false)
         .with_permission_handler(|_| wry::PermissionResponse::Deny)
         .with_navigation_handler(|raw| Url::parse(&raw).is_ok_and(|url| navigation_allowed(&url)))
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_initialization_script(observer);
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
     #[cfg(target_os = "windows")]
     let builder = {
         let loaded = events.clone();
@@ -903,7 +878,6 @@ fn start_webview_with_task(
         vault,
         vault_epoch,
         keep_login: keep,
-        credit_plan: None,
         awaiting_credit_analysis: false,
         grade_attempt: 0,
     };
@@ -1648,7 +1622,7 @@ impl Session {
                 self.navigate(match self.request {
                     Request::Schedule(_) => Phase::Schedule,
                     Request::Grade(_) => Phase::Grade,
-                    Request::Credit => Phase::Plan,
+                    Request::Credit => Phase::Credit,
                 })?;
             }
             Message::Ready if self.phase == Phase::Schedule => self.status(
@@ -1686,8 +1660,7 @@ impl Session {
         let (stage, status) = match phase {
             Phase::Schedule => ("query", "正在打开个人课表"),
             Phase::Grade => ("query", "正在查询所选学期的成绩"),
-            Phase::Plan => ("plan", "正在读取培养方案"),
-            Phase::Credit => ("grades", "正在读取全部学期的成绩"),
+            Phase::Credit => ("courses", "正在读取学业情况与培养方案"),
             Phase::Login => unreachable!(),
         };
         self.status(stage, status);
@@ -1823,43 +1796,19 @@ impl Session {
                 }
                 json!({"path": file})
             }
-            PayloadKind::CreditPlan => {
-                self.credit_plan =
-                    Some(serde_json::from_slice(bytes).map_err(|_| "培养方案格式无效")?);
-                self.navigate(Phase::Credit)?;
-                return Ok(None);
-            }
-            PayloadKind::CreditGrades => {
-                let mut result: CreditCapture =
-                    serde_json::from_slice(bytes).map_err(|_| "学分数据格式无效")?;
-                if result.items.is_empty() {
-                    return Err("没有读取到任何成绩记录".into());
-                }
-                let plan = self.credit_plan.take().ok_or("培养方案阶段未完成")?;
-                result.warnings.extend(plan.warnings);
-                let directory = &self.credit_store.directory;
-                self.credit_store
-                    .save_plan_snapshot(&json!({
-                        "html": plan.html,
-                        "course_map": plan.course_map,
-                        "items": plan.items,
-                    }))
-                    .map_err(|err| err.to_string())?;
-                let sanitized_items = self
+            PayloadKind::AcademicProgress => {
+                let raw: Value =
+                    serde_json::from_slice(bytes).map_err(|_| "学业进度数据格式无效")?;
+                let capture = self
                     .credit_store
-                    .save_grades_snapshot(&result.items)
+                    .save_progress_snapshot(&raw)
                     .map_err(|err| err.to_string())?;
-                let capture = json!({
-                    "html": plan.html,
-                    "course_map": plan.course_map,
-                    "items": sanitized_items,
-                    "warnings": result.warnings,
-                });
+                let directory = &self.credit_store.directory;
                 #[cfg(debug_assertions)]
                 if std::env::args().any(|arg| arg == "--school-rehearsal") {
                     return Ok(Some(DispatchAction::Finish(
                         TaskEnd::Success,
-                        json!({"message": "已接收并校验两阶段学分数据"}),
+                        json!({"message": "已接收并校验 N105515 学业进度数据"}),
                     )));
                 }
                 self.awaiting_credit_analysis = true;

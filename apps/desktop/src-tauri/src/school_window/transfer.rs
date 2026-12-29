@@ -50,8 +50,7 @@ pub enum PayloadKind {
     ScheduleDom,
     ScheduleFile,
     GradeFile,
-    CreditPlan,
-    CreditGrades,
+    AcademicProgress,
 }
 
 pub struct Gate {
@@ -168,10 +167,10 @@ mod tests {
         let wrong = json!({"taskToken": Uuid::new_v4(), "type": "ready"}).to_string();
         assert!(gate.accept(ACADEMIC_ORIGIN, &wrong).is_none());
         assert!(gate.accept(ACADEMIC_ORIGIN, &raw).is_some());
-        gate.begin(PayloadKind::GradeFile, 3, &digest(b"xls"))
+        gate.begin(PayloadKind::AcademicProgress, 2, &digest(b"{}"))
             .unwrap();
-        gate.chunk(0, &STANDARD.encode(b"xls")).unwrap();
-        assert_eq!(gate.end().unwrap().1, b"xls");
+        gate.chunk(0, &STANDARD.encode(b"{}")).unwrap();
+        assert_eq!(gate.end().unwrap(), (PayloadKind::AcademicProgress, b"{}".to_vec()));
         assert!(gate.accept(ACADEMIC_ORIGIN, &raw).is_none());
     }
 

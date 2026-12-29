@@ -15,8 +15,8 @@ use std::{
 use uuid::Uuid;
 
 const MAX_SCHEDULE_BYTES: usize = 2 * 1024 * 1024;
-const CREDIT_DEFAULTS: &str =
-    include_str!("../../../../packages/academic-core/src/credit-defaults.json");
+const ACADEMIC_PROGRESS_FILE: &str = "academic_progress_v2.json";
+const ACADEMIC_PROGRESS_PURPOSE: &str = "academic-progress-v2";
 const ALLOWED_GRADE_FIELDS: &[&str] = &[
     "kch",
     "kcbh",
@@ -162,7 +162,7 @@ pub fn load_encrypted_json<T: Serialize>(
     }
 }
 
-/// 裁剪学分成绩快照，仅保留学分统计必需的 20 个字段，移除学号、姓名、班级等个人身份字段。
+/// 裁剪旧版学分成绩快照，仅保留学分统计必需的 20 个字段，移除学号、姓名、班级等个人身份字段。
 pub fn sanitize_grade_items(items: &[Map<String, Value>]) -> Vec<Map<String, Value>> {
     items
         .iter()
@@ -176,6 +176,281 @@ pub fn sanitize_grade_items(items: &[Map<String, Value>]) -> Vec<Map<String, Val
             clean
         })
         .collect()
+}
+
+fn json_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.trim_start_matches('\u{feff}').trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn json_credit(value: Option<&Value>) -> f64 {
+    let parsed = match value {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                trimmed.parse::<f64>().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match parsed {
+        Some(v) if v.is_finite() && v >= 0.0 => (v * 100.0).round() / 100.0,
+        _ => 0.0,
+    }
+}
+
+fn json_opt_credit(value: Option<&Value>) -> Option<f64> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 100.0).round() / 100.0),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| (v * 100.0).round() / 100.0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_opt_u64(value: Option<&Value>) -> Option<u64> {
+    match value {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn sanitize_progress_course(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let code = json_text(obj.get("code"));
+    let name = json_text(obj.get("name"));
+    if code.is_empty() && name.is_empty() {
+        return None;
+    }
+    let mut clean = Map::new();
+    clean.insert("code".into(), Value::String(code.clone()));
+    clean.insert(
+        "name".into(),
+        Value::String(if name.is_empty() { code } else { name }),
+    );
+    clean.insert("credit".into(), serde_json::json!(json_credit(obj.get("credit"))));
+    for field in [
+        "hours",
+        "statusCode",
+        "score",
+        "maxScore",
+        "makeupScore",
+        "retakeScore",
+        "gradePoint",
+        "termYear",
+        "termSemester",
+        "nature",
+        "category",
+        "groupName",
+        "inPlan",
+        "suggestedYear",
+        "suggestedSemester",
+    ] {
+        clean.insert(field.into(), Value::String(json_text(obj.get(field))));
+    }
+    Some(Value::Object(clean))
+}
+
+fn sanitize_innovation_item(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let code = json_text(obj.get("code"));
+    let name = json_text(obj.get("name"));
+    if code.is_empty() && name.is_empty() {
+        return None;
+    }
+    let mut clean = Map::new();
+    clean.insert("code".into(), Value::String(code.clone()));
+    clean.insert(
+        "name".into(),
+        Value::String(if name.is_empty() { code } else { name }),
+    );
+    clean.insert("credit".into(), serde_json::json!(json_credit(obj.get("credit"))));
+    for field in [
+        "statusCode",
+        "score",
+        "termYear",
+        "termSemester",
+        "category",
+        "note",
+    ] {
+        clean.insert(field.into(), Value::String(json_text(obj.get(field))));
+    }
+    Some(Value::Object(clean))
+}
+
+/// 二次结构校验与白名单脱敏（v2 学业进度快照）：剥离原始 HTML 与一切个人身份字段。
+pub fn sanitize_academic_progress_capture(value: &Value) -> Result<Value, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "学业进度数据格式无效".to_string())?;
+    if obj.get("schemaVersion").and_then(Value::as_u64) != Some(2) {
+        return Err("不支持的学业进度数据版本".into());
+    }
+    let raw_nodes = obj
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "培养方案树缺失".to_string())?;
+    if raw_nodes.is_empty() {
+        return Err("培养方案树为空".into());
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut nodes = Vec::with_capacity(raw_nodes.len());
+    for entry in raw_nodes {
+        let Some(node) = entry.as_object() else {
+            continue;
+        };
+        let id = json_text(node.get("id"));
+        if id.is_empty() || id == "qtkcxfyq" || id == "cxcyqkxfyq" || !seen_ids.insert(id.clone())
+        {
+            continue;
+        }
+        let parent_raw = json_text(node.get("parentId"));
+        let parent_id = if parent_raw.is_empty()
+            || parent_raw == id
+            || parent_raw == "qtkcxfyq"
+            || parent_raw == "cxcyqkxfyq"
+        {
+            Value::Null
+        } else {
+            Value::String(parent_raw)
+        };
+        let label = {
+            let text = json_text(node.get("label"));
+            if text.is_empty() {
+                "未命名模块".into()
+            } else {
+                text
+            }
+        };
+        let mut groups = Vec::new();
+        if let Some(raw_groups) = node.get("courseGroups").and_then(Value::as_array) {
+            for item in raw_groups {
+                let text = json_text(Some(item));
+                if !text.is_empty() && !groups.contains(&text) {
+                    groups.push(text);
+                }
+            }
+        }
+        let courses = node
+            .get("courses")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(sanitize_progress_course).collect())
+            .unwrap_or_else(Vec::new);
+        let mut clean_node = Map::new();
+        clean_node.insert("id".into(), Value::String(id));
+        clean_node.insert("parentId".into(), parent_id);
+        clean_node.insert("label".into(), Value::String(label));
+        clean_node.insert("relationCode".into(), Value::String(json_text(node.get("relationCode"))));
+        clean_node.insert("courseAttr".into(), Value::String(json_text(node.get("courseAttr"))));
+        clean_node.insert("isLeaf".into(), Value::Bool(node.get("isLeaf").and_then(Value::as_bool).unwrap_or(false)));
+        clean_node.insert(
+            "requiredCredits".into(),
+            json_opt_credit(node.get("requiredCredits"))
+                .map(|v| serde_json::json!(v))
+                .unwrap_or(Value::Null),
+        );
+        clean_node.insert(
+            "earnedCredits".into(),
+            json_opt_credit(node.get("earnedCredits"))
+                .map(|v| serde_json::json!(v))
+                .unwrap_or(Value::Null),
+        );
+        clean_node.insert(
+            "passedFlag".into(),
+            node.get("passedFlag")
+                .and_then(Value::as_bool)
+                .map(Value::Bool)
+                .unwrap_or(Value::Null),
+        );
+        clean_node.insert(
+            "courseGroups".into(),
+            Value::Array(groups.into_iter().map(Value::String).collect()),
+        );
+        clean_node.insert("courses".into(), Value::Array(courses));
+        nodes.push(Value::Object(clean_node));
+    }
+    if nodes.is_empty() {
+        return Err("未解析到有效的培养方案节点".into());
+    }
+
+    let outside_courses = obj
+        .get("outsideCourses")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(sanitize_progress_course).collect())
+        .unwrap_or_else(Vec::new);
+    let innovation_items = obj
+        .get("innovationItems")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(sanitize_innovation_item).collect())
+        .unwrap_or_else(Vec::new);
+    let mut warnings = Vec::new();
+    if let Some(raw_warnings) = obj.get("warnings").and_then(Value::as_array) {
+        for item in raw_warnings {
+            let text = json_text(Some(item));
+            if !text.is_empty() && !warnings.contains(&text) {
+                warnings.push(text);
+            }
+        }
+    }
+
+    let mut clean = Map::new();
+    clean.insert("schemaVersion".into(), Value::Number(2.into()));
+    clean.insert("generatedAt".into(), Value::String(json_text(obj.get("generatedAt"))));
+    clean.insert("capturedAt".into(), Value::String(json_text(obj.get("capturedAt"))));
+    if let Some(summary) = obj.get("summaryCounts").and_then(Value::as_object) {
+        let mut clean_summary = Map::new();
+        for field in [
+            "planTotal",
+            "planPassed",
+            "planFailed",
+            "planUntaken",
+            "planInProgress",
+            "outsidePassed",
+            "outsideFailed",
+        ] {
+            if let Some(n) = json_opt_u64(summary.get(field)) {
+                clean_summary.insert(field.into(), Value::Number(n.into()));
+            }
+        }
+        if !clean_summary.is_empty() {
+            clean.insert("summaryCounts".into(), Value::Object(clean_summary));
+        }
+    }
+    clean.insert("nodes".into(), Value::Array(nodes));
+    clean.insert("outsideCourses".into(), Value::Array(outside_courses));
+    clean.insert("innovationItems".into(), Value::Array(innovation_items));
+    clean.insert(
+        "warnings".into(),
+        Value::Array(warnings.into_iter().map(Value::String).collect()),
+    );
+    Ok(Value::Object(clean))
 }
 
 fn default_school_fetch_channel() -> String {
@@ -425,59 +700,15 @@ impl CreditRulesStore {
         }
     }
 
-    pub fn load(&self) -> io::Result<Value> {
-        let rules = load_json(&self.directory.join("rules.json"), require_object)?;
-        Ok(rules.unwrap_or_else(|| {
-            serde_json::from_str(CREDIT_DEFAULTS).expect("嵌入的默认学分规则应为 JSON")
-        }))
-    }
-
-    pub fn save(&self, rules: Value) -> io::Result<Value> {
-        let rules = require_object(rules)?;
-        atomic_json(&self.directory.join("rules.json"), &rules)?;
-        Ok(rules)
-    }
-
-    pub fn reset(&self) -> io::Result<Value> {
-        match fs::remove_file(self.directory.join("rules.json")) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        self.load()
-    }
-
-    pub fn plan_draft(&self) -> io::Result<Option<Value>> {
-        load_encrypted_json(
+    pub fn migrate_legacy_snapshots(&self) {
+        // 启动时静默加密遗留的明文快照并剥离 grades_snapshot 中的个人身份字段。
+        let _ = load_encrypted_json(
             &self.crypto,
             &self.directory.join("plan_snapshot.json"),
             "credit-plan-snapshot",
             require_object,
-        )
-    }
-
-    pub fn save_plan_snapshot(&self, snapshot: &Value) -> io::Result<()> {
-        atomic_encrypted_json(
-            &self.crypto,
-            &self.directory.join("plan_snapshot.json"),
-            "credit-plan-snapshot",
-            snapshot,
-        )
-    }
-
-    pub fn save_grades_snapshot(&self, items: &[Map<String, Value>]) -> io::Result<Vec<Map<String, Value>>> {
-        let sanitized = sanitize_grade_items(items);
-        atomic_encrypted_json(
-            &self.crypto,
-            &self.directory.join("grades_snapshot.json"),
-            "credit-grades-snapshot",
-            &sanitized,
-        )?;
-        Ok(sanitized)
-    }
-
-    pub fn grades_snapshot(&self) -> io::Result<Option<Vec<Map<String, Value>>>> {
-        load_encrypted_json(
+        );
+        let _ = load_encrypted_json(
             &self.crypto,
             &self.directory.join("grades_snapshot.json"),
             "credit-grades-snapshot",
@@ -485,7 +716,47 @@ impl CreditRulesStore {
                 let raw: Vec<Map<String, Value>> = serde_json::from_value(value)?;
                 Ok(sanitize_grade_items(&raw))
             },
+        );
+    }
+
+    pub fn progress_snapshot_path(&self) -> PathBuf {
+        self.directory.join(ACADEMIC_PROGRESS_FILE)
+    }
+
+    pub fn progress_snapshot(&self) -> io::Result<Option<Value>> {
+        load_encrypted_json(
+            &self.crypto,
+            &self.progress_snapshot_path(),
+            ACADEMIC_PROGRESS_PURPOSE,
+            |value| sanitize_academic_progress_capture(&value).map_err(serde::de::Error::custom),
         )
+    }
+
+    pub fn save_progress_snapshot(&self, capture: &Value) -> io::Result<Value> {
+        let sanitized = sanitize_academic_progress_capture(capture)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        atomic_encrypted_json(
+            &self.crypto,
+            &self.progress_snapshot_path(),
+            ACADEMIC_PROGRESS_PURPOSE,
+            &sanitized,
+        )?;
+        Ok(sanitized)
+    }
+
+    pub fn clear_progress_snapshot(&self) -> io::Result<()> {
+        for name in [
+            ACADEMIC_PROGRESS_FILE,
+            "plan_snapshot.json",
+            "grades_snapshot.json",
+        ] {
+            match fs::remove_file(self.directory.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -763,60 +1034,92 @@ mod tests {
     }
 
     #[test]
-    fn legacy_credit_rules_stay_plain_while_snapshots_encrypt_and_strip_pii() {
+    fn academic_progress_v2_encrypts_strips_pii_backs_up_corruption_and_migrates_legacy() {
         let root = TempDir::new().unwrap();
         let paths = paths(&root);
         let crypto = CryptoBox::for_test(&paths.config_dir, "student.qlu.toolbox.debug");
         let store = CreditRulesStore::new(&paths, crypto);
-        let path = store.directory.join("rules.json");
-        let sample = json!({"schema_version": 1, "art_major": true, "total_required": 11.5});
-        atomic_json(&path, &sample).unwrap();
-        assert_eq!(store.load().unwrap(), sample);
 
+        // 旧明文快照迁移与 PII 剥离
         let plan_path = store.directory.join("plan_snapshot.json");
         let plan = json!({"plan": null, "course_map": {}, "items": [{"kcmc": "合成通识课"}]});
         atomic_json(&plan_path, &plan).unwrap();
-        assert_eq!(store.plan_draft().unwrap(), Some(plan.clone()));
-        let plan_bytes = fs::read(&plan_path).unwrap();
-        assert!(CryptoBox::is_encrypted(&plan_bytes));
-        assert!(!String::from_utf8_lossy(&plan_bytes).contains("合成通识课"));
-
         let grades_path = store.directory.join("grades_snapshot.json");
-        let raw_item: Map<String, Value> = serde_json::from_value(json!({
-            "kch": "C001", "kcbh": "CB001", "kcmc": "合成艺术鉴赏", "xf": "2",
-            "cj": "92", "zcjmc": "92", "xmcj": "92", "cjsfzf": "否",
-            "kclbmc": "公选", "kcflmc": "人文", "kcbdlbmc": "通识", "kcxzmc": "通识选修",
-            "kclb": "G", "kcfl": "R", "kcxz": "X", "kclbdm": "10",
-            "xnm": "2025", "xnmmc": "2025-2026", "xqm": "3", "xqmmc": "1",
-            "xh": "2024000001", "xm": "测试姓名", "bj": "计科2401", "jgmc": "计算机学院",
-            "jg_id": "JG1", "njdm_id": "2024", "zyh_id": "ZY1"
-        }))
-        .unwrap();
-        atomic_json(&grades_path, &vec![raw_item.clone()]).unwrap();
-        let migrated_grades = store.grades_snapshot().unwrap().unwrap();
-        assert_eq!(migrated_grades.len(), 1);
-        assert_eq!(migrated_grades[0].len(), ALLOWED_GRADE_FIELDS.len());
-        for forbidden in ["xh", "xm", "bj", "jgmc", "jg_id", "njdm_id", "zyh_id"] {
-            assert!(!migrated_grades[0].contains_key(forbidden), "{forbidden}");
-        }
+        let raw_item = json!({
+            "kch": "C001", "kcmc": "合成艺术鉴赏", "xf": "2", "cj": "92",
+            "xh": "2024000001", "xm": "测试姓名", "bj": "计科2401", "jgmc": "计算机学院"
+        });
+        atomic_json(&grades_path, &vec![raw_item]).unwrap();
+        store.migrate_legacy_snapshots();
+        assert!(CryptoBox::is_encrypted(&fs::read(&plan_path).unwrap()));
         let encrypted_grades = fs::read(&grades_path).unwrap();
         assert!(CryptoBox::is_encrypted(&encrypted_grades));
         assert!(!String::from_utf8_lossy(&encrypted_grades).contains("2024000001"));
-        assert!(!String::from_utf8_lossy(&encrypted_grades).contains("合成艺术鉴赏"));
 
-        let saved_sanitized = store.save_grades_snapshot(&[raw_item]).unwrap();
-        assert!(!saved_sanitized[0].contains_key("xh"));
-        assert_eq!(saved_sanitized[0]["kcmc"], json!("合成艺术鉴赏"));
+        // v2 快照保存、校验、去敏与加密
+        let capture = json!({
+            "schemaVersion": 2,
+            "generatedAt": "2026-12-29 10:00",
+            "capturedAt": "2026-12-29T02:00:00Z",
+            "html": "<html>SECRET_HTML_SHOULD_DROP</html>",
+            "xh_id": "SECRET_XH_ID",
+            "summaryCounts": {"planTotal": 8, "planPassed": 5, "extra": 99},
+            "nodes": [{
+                "id": "ROOT",
+                "parentId": null,
+                "label": "主修",
+                "relationCode": "1",
+                "courseAttr": "",
+                "isLeaf": false,
+                "requiredCredits": 10,
+                "earnedCredits": 6,
+                "passedFlag": false,
+                "courseGroups": ["人文社科类", "人文社科类"],
+                "xh": "2024000001",
+                "courses": [{
+                    "code": "G001", "name": "合成课程", "credit": "2", "statusCode": "4",
+                    "score": "88", "xh": "2024000001", "xm": "测试姓名", "bjmc": "软件2401"
+                }]
+            }],
+            "outsideCourses": [],
+            "innovationItems": [],
+            "warnings": ["提示A", "提示A"]
+        });
+        let sanitized = store.save_progress_snapshot(&capture).unwrap();
+        assert!(sanitized.get("html").is_none());
+        assert!(sanitized.get("xh_id").is_none());
+        assert!(sanitized["summaryCounts"].get("extra").is_none());
+        assert_eq!(sanitized["nodes"][0]["courseGroups"], json!(["人文社科类"]));
+        assert!(sanitized["nodes"][0]["courses"][0].get("xm").is_none());
+        assert!(sanitized["nodes"][0]["courses"][0].get("bjmc").is_none());
+        assert_eq!(sanitized["warnings"], json!(["提示A"]));
 
-        store.save(json!({"art_major": false})).unwrap();
-        assert!(!CryptoBox::is_encrypted(&fs::read(&path).unwrap()));
-        fs::write(&path, b"{noop").unwrap();
-        assert_eq!(store.load().unwrap()["art_major"], false);
-        assert_eq!(
-            fs::read(path.with_extension("json.broken")).unwrap(),
-            b"{noop"
-        );
-        assert_eq!(store.plan_draft().unwrap(), Some(plan));
+        let disk_path = store.progress_snapshot_path();
+        let disk_bytes = fs::read(&disk_path).unwrap();
+        assert!(CryptoBox::is_encrypted(&disk_bytes));
+        let disk_text = String::from_utf8_lossy(&disk_bytes);
+        for forbidden in ["SECRET_HTML", "SECRET_XH_ID", "2024000001", "测试姓名", "合成课程"] {
+            assert!(!disk_text.contains(forbidden), "{forbidden}");
+        }
+        assert_eq!(store.progress_snapshot().unwrap(), Some(sanitized));
+
+        // 损坏密文自动备份并安全回退 None
+        let mut corrupted = disk_bytes.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xff;
+        fs::write(&disk_path, &corrupted).unwrap();
+        assert_eq!(store.progress_snapshot().unwrap(), None);
+        assert_eq!(fs::read(disk_path.with_extension("json.broken")).unwrap(), corrupted);
+
+        // 非法 schemaVersion 拒绝保存
+        assert!(store.save_progress_snapshot(&json!({"schemaVersion": 1, "nodes": []})).is_err());
+
+        // 清除快照同时移除遗留快照文件
+        store.save_progress_snapshot(&capture).unwrap();
+        store.clear_progress_snapshot().unwrap();
+        assert!(!disk_path.exists());
+        assert!(!plan_path.exists());
+        assert!(!grades_path.exists());
     }
 
     #[test]

@@ -82,15 +82,6 @@
       runCapture()
       await readCapture('gradeFile', () => window.__LUMATILE_GRADE_EXPORT__?.[config.taskId])
     } else {
-      if (workflow === 'creditGrades') {
-        for (let attempt = 0; attempt < 60; attempt++) {
-          const year = document.querySelector('#xnm')
-          const term = document.querySelector('#xqm')
-          if (year?.options.length > 1 && term?.options.length > 1) break
-          await sleep(500)
-        }
-        window.__LUMATILE_CREDIT_PLAN_READY__ = true
-      }
       runCapture()
       await readCapture(workflow, () => window.__LUMATILE_SCHEDULE_IMPORT__)
     }

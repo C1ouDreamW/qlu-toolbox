@@ -28,12 +28,12 @@ const MAX_REDIRECT_HOPS: usize = 10;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SCHEDULE_API_PATH: &str = "/jwglxt/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N253508";
 const SCHEDULE_PROBE_PATH: &str = "/jwglxt/kbcx/xskbcx_cxXsKb.html?gnmkdm=index";
-const CREDIT_GRADES_PATH: &str = "/jwglxt/cjcx/cjcx_cxXsgrcj.html?doType=query&gnmkdm=N305005";
-const PLAN_QUERY_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html?doType=query&gnmkdm=N153540";
-const PLAN_PAGE_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html?gnmkdm=N153540&layout=default";
-const PLAN_REQ_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhxdyqIndex.html";
-const PLAN_NODE_COURSES_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhxfyq_cxJxzxjhxfyqKcxx.html?gnmkdm=N153540";
-const ENROLLED_COURSES_PATH: &str = "/jwglxt/xkcx/xkmdcx_cxXkmdcxIndex.html?doType=query&gnmkdm=N255010";
+const ACADEMIC_PROGRESS_INDEX_PATH: &str =
+    "/jwglxt/xsxy/xsxyqk_cxXsxyqkIndex.html?gnmkdm=N105515&layout=default";
+const ACADEMIC_PROGRESS_KCXX_PATH: &str =
+    "/jwglxt/xsxy/xsxyqk_cxJxzxjhxfyqKcxx.html?gnmkdm=N105515";
+const ACADEMIC_PROGRESS_FKCXX_PATH: &str =
+    "/jwglxt/xsxy/xsxyqk_cxJxzxjhxfyqFKcxx.html?gnmkdm=N105515";
 const SESSION_CHECK_POST_PATH: &str = "/jwglxt/xtgl/index_cxWdyy.html?localeKey=zh_CN&gnmkdm=index";
 const SESSION_CHECK_GET_PATH: &str = "/jwglxt/xtgl/index_initMenu.html";
 
@@ -888,434 +888,860 @@ async fn fetch_grade_export(
     Err(RequestError::Protocol("未能完成分项成绩导出".into()))
 }
 
+struct AcademicHiddenParams {
+    xh_id: String,
+    cjlrxn: String,
+    cjlrxq: String,
+    bkcjlrxn: String,
+    bkcjlrxq: String,
+    xscjcxkz: String,
+    cjcxkzzt: String,
+    cjztkz: String,
+    cjzt: String,
+}
+
+impl AcademicHiddenParams {
+    fn extra_pairs(&self) -> [(&'static str, &str); 8] {
+        [
+            ("cjlrxn", &self.cjlrxn),
+            ("cjlrxq", &self.cjlrxq),
+            ("bkcjlrxn", &self.bkcjlrxn),
+            ("bkcjlrxq", &self.bkcjlrxq),
+            ("xscjcxkz", &self.xscjcxkz),
+            ("cjcxkzzt", &self.cjcxkzzt),
+            ("cjztkz", &self.cjztkz),
+            ("cjzt", &self.cjzt),
+        ]
+    }
+}
+
+struct ParsedAcademicNode {
+    id: String,
+    parent_id: Option<String>,
+    label: String,
+    relation_code: String,
+    course_attr: String,
+    is_leaf: bool,
+    required_credits: Option<f64>,
+    earned_credits: Option<f64>,
+    passed_flag: Option<bool>,
+    course_groups: Vec<String>,
+}
+
+struct ParsedAcademicIndex {
+    generated_at: String,
+    summary_counts: Map<String, Value>,
+    nodes: Vec<ParsedAcademicNode>,
+    has_outside: bool,
+    has_innovation: bool,
+    hidden: AcademicHiddenParams,
+}
+
 async fn fetch_credit_report(
     session: &mut ApiSession,
     credit_store: &CreditRulesStore,
     on_progress: &mut impl FnMut(ProgressUpdate),
 ) -> Result<ApiOutcome, RequestError> {
-    let total_steps = 5;
+    let total_steps = 4;
     let mut warnings = Vec::<String>::new();
 
-    // ① 全量成绩
+    // ① 拉取学业情况主页 HTML
     on_progress(ProgressUpdate {
-        stage: "grades",
-        message: "正在拉取全部学期成绩…".into(),
+        stage: "index",
+        message: "正在获取学业情况查询页面…".into(),
         step: 1,
         total_steps,
     });
-    let grades_url = session.url(CREDIT_GRADES_PATH)?;
-    let nd = chrono::Utc::now().timestamp_millis().to_string();
-    let grades_base_form = encode_form(&[
-        ("xnm", ""),
-        ("xqm", ""),
-        ("sfzgcj", ""),
-        ("kcbj", ""),
-        ("pkey", ""),
-        ("_search", "false"),
-        ("nd", &nd),
-        // application/x-www-form-urlencoded 中 '+' 表示空格，不能传字面 "+" 以免被编码成 %2B。
-        ("queryModel.sortName", " "),
-        ("queryModel.sortOrder", "asc"),
-        ("time", "0"),
-    ]);
-    let raw_grades = query_paginated(session, &grades_url, &grades_base_form, on_progress, 1, total_steps).await?;
+    let index_url = session.url(ACADEMIC_PROGRESS_INDEX_PATH)?;
+    let index_resp = session
+        .request_with_renew(
+            Method::GET,
+            &index_url,
+            None,
+            false,
+            MAX_JSON_BYTES,
+            on_progress,
+            1,
+            total_steps,
+        )
+        .await?;
 
-    let mut jg_id = String::new();
-    let mut njdm_id = String::new();
-    let mut zyh_id = String::new();
-    let mut latest_xnm = String::new();
-    let mut items: Vec<Map<String, Value>> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for item in &raw_grades {
-        if jg_id.is_empty() {
-            jg_id = value_as_trimmed_string(item.get("jg_id"));
-        }
-        if njdm_id.is_empty() {
-            njdm_id = value_as_trimmed_string(item.get("njdm_id"));
-        }
-        if zyh_id.is_empty() {
-            zyh_id = value_as_trimmed_string(item.get("zyh_id"));
-        }
-        let xnm_val = value_as_trimmed_string(item.get("xnm"));
-        if xnm_val.len() == 4 && xnm_val.bytes().all(|b| b.is_ascii_digit()) && xnm_val > latest_xnm {
-            latest_xnm = xnm_val;
-        }
-        if value_as_trimmed_string(item.get("cjsfzf")) == "是" {
-            continue;
-        }
-        let key = json!([
-            value_as_trimmed_string(item.get("kch").or_else(|| item.get("kcmc"))),
-            value_as_trimmed_string(item.get("xnm")),
-            value_as_trimmed_string(item.get("xqm")),
-        ])
-        .to_string();
-        if seen.insert(key) {
-            items.push(item.clone());
-        }
-    }
-
-    // ② 本人培养方案列表
+    // ② 内存解析培养方案树（原始 HTML 与隐藏学号仅停留内存，绝不落盘或透传）
     on_progress(ProgressUpdate {
-        stage: "plan",
-        message: "正在读取培养方案…".into(),
+        stage: "tree",
+        message: "正在解析培养方案树…".into(),
         step: 2,
         total_steps,
     });
-    let mut plan_html = String::new();
-    let mut course_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let plan_id = resolve_student_plan_id(session, &jg_id, &njdm_id, &zyh_id, on_progress, 2, total_steps).await?;
+    let html = String::from_utf8_lossy(&index_resp.body);
+    let parsed = parse_academic_progress_index_html(&html);
+    drop(html);
+    drop(index_resp);
+    if parsed.nodes.is_empty() {
+        return Err(RequestError::Protocol("未解析到培养方案节点".into()));
+    }
 
-    // ③ 修读要求树 HTML + ④ 节点课程映射
-    if let Some(id) = plan_id {
+    let ParsedAcademicIndex {
+        generated_at,
+        summary_counts,
+        nodes: parsed_nodes,
+        has_outside,
+        has_innovation,
+        hidden,
+    } = parsed;
+
+    let has_child: HashSet<String> = parsed_nodes
+        .iter()
+        .filter_map(|node| node.parent_id.clone())
+        .collect();
+    let leaf_indices: Vec<usize> = parsed_nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.is_leaf || (!has_child.contains(&node.id) && !node.course_attr.is_empty())
+        })
+        .map(|(index, _)| index)
+        .collect();
+
+    // ③ 逐叶子节点拉取课程明细及计划外/创新创业区块
+    let mut node_courses: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut leaf_succeeded = 0usize;
+    let mut leaf_failed = 0usize;
+    let kcxx_url = session.url(ACADEMIC_PROGRESS_KCXX_PATH)?;
+    let fkcxx_url = session.url(ACADEMIC_PROGRESS_FKCXX_PATH)?;
+
+    for (pos, &node_idx) in leaf_indices.iter().enumerate() {
+        let node = &parsed_nodes[node_idx];
         on_progress(ProgressUpdate {
-            stage: "plan",
-            message: "正在解析修读要求与官方课程映射…".into(),
+            stage: "courses",
+            message: format!(
+                "正在读取培养方案课程（{}/{}）：{}",
+                pos + 1,
+                leaf_indices.len(),
+                node.label
+            ),
             step: 3,
             total_steps,
         });
-        let req_url = session.url(&format!(
-            "{PLAN_REQ_PATH}?jxzxjhxx_id={}&gnmkdm=N153540&layout=default",
-            encode_form_component(&id)
-        ))?;
-        match session
-            .request_with_renew(Method::GET, &req_url, None, true, MAX_JSON_BYTES, on_progress, 3, total_steps)
-            .await
+        let target_url = if node.course_attr == "1" {
+            &kcxx_url
+        } else {
+            &fkcxx_url
+        };
+        let body = encode_form(&[
+            ("fromXh_id", ""),
+            ("xfyqjd_id", &node.id),
+            ("xh_id", &hidden.xh_id),
+        ]);
+        match fetch_academic_json_array(
+            session,
+            target_url,
+            &body,
+            on_progress,
+            3,
+            total_steps,
+        )
+        .await
         {
-            Ok(resp) => {
-                plan_html = edge_trim(&String::from_utf8_lossy(&resp.body)).to_string();
-                let nodes = extract_requirement_nodes(&plan_html);
-                on_progress(ProgressUpdate {
-                    stage: "plan",
-                    message: format!("正在读取官方课程映射（{} 个模块）…", nodes.len()),
-                    step: 4,
-                    total_steps,
-                });
-                let map_url = session.url(PLAN_NODE_COURSES_PATH)?;
-                for (node_id, jdkcsx) in nodes {
-                    let body = encode_form(&[("xfyqjd_id", &node_id), ("jdkcsx", &jdkcsx)]);
-                    match session
-                        .request_with_renew(Method::POST, &map_url, Some(&body), true, MAX_JSON_BYTES, on_progress, 4, total_steps)
-                        .await
-                    {
-                        Ok(course_resp) => {
-                            if let Ok(Value::Array(list)) = parse_json_bytes(&course_resp.body) {
-                                let mapped: Vec<Value> = list
-                                    .into_iter()
-                                    .filter_map(|entry| {
-                                        let obj = entry.as_object()?;
-                                        Some(json!({
-                                            "code": value_as_trimmed_string(obj.get("KCH")),
-                                            "name": value_as_trimmed_string(obj.get("KCMC")),
-                                        }))
-                                    })
-                                    .collect();
-                                course_map.insert(node_id, mapped);
-                            } else {
-                                warnings.push("部分官方课程映射未读取到，对应课程使用关键词归类，请核对结果。".into());
-                            }
-                        }
-                        Err(RequestError::Cancelled) => return Err(RequestError::Cancelled),
-                        Err(RequestError::SessionExpired) => return Err(RequestError::SessionExpired),
-                        Err(RequestError::DisallowedRedirect) => return Err(RequestError::DisallowedRedirect),
-                        Err(_) => {
-                            warnings.push("部分官方课程映射未读取到，对应课程使用关键词归类，请核对结果。".into());
-                        }
-                    }
-                }
+            Ok(list) => {
+                let courses = list.iter().filter_map(map_raw_academic_course).collect();
+                node_courses.insert(node.id.clone(), courses);
+                leaf_succeeded += 1;
             }
-            Err(RequestError::Cancelled) => return Err(RequestError::Cancelled),
-            Err(RequestError::SessionExpired) => return Err(RequestError::SessionExpired),
-            Err(RequestError::DisallowedRedirect) => return Err(RequestError::DisallowedRedirect),
+            Err(
+                error @ (RequestError::Cancelled
+                | RequestError::SessionExpired
+                | RequestError::RateLimited
+                | RequestError::DisallowedRedirect),
+            ) => return Err(error),
             Err(_) => {
-                warnings.push("培养方案读取失败，使用内置 24/25 级要求与已保存的调整值。".into());
+                leaf_failed += 1;
             }
         }
-    } else {
-        warnings.push("未定位到本人唯一培养方案，使用内置 24/25 级要求与已保存的调整值。".into());
     }
 
-    // ⑤ 最新学年在修课程（xqm 留空一次拉全年）
-    if !latest_xnm.is_empty() {
+    if !leaf_indices.is_empty() && leaf_succeeded == 0 {
+        return Err(RequestError::Protocol("所有培养方案课程节点均读取失败".into()));
+    }
+    if leaf_failed > 0 {
+        warnings.push(format!(
+            "部分培养方案节点的课程明细读取失败（共 {leaf_failed} 个），结果可能不完整。"
+        ));
+    }
+
+    let mut outside_courses = Vec::new();
+    if has_outside {
         on_progress(ProgressUpdate {
-            stage: "grades",
-            message: format!("正在读取 {latest_xnm} 学年在修课程…"),
-            step: 5,
+            stage: "courses",
+            message: "正在读取计划外课程…".into(),
+            step: 3,
             total_steps,
         });
-        let enrolled_url = session.url(ENROLLED_COURSES_PATH)?;
-        let nd_enrolled = chrono::Utc::now().timestamp_millis().to_string();
-        let enrolled_form = encode_form(&[
-            ("xnm", &latest_xnm),
-            ("xqm", ""),
-            ("kkxy_id", ""),
-            ("kclbdm", ""),
-            ("kcxzmc", ""),
-            ("kch", ""),
-            ("kklxdm", ""),
-            ("kkzt", "1"),
-            ("jxbmc", ""),
-            ("jsxx", ""),
-            ("kcgsdm", ""),
-            ("xdbj", ""),
-            ("fxbj", ""),
-            ("cxbj", ""),
-            ("zxbj", ""),
-            ("sfzbh_kcflsj", ""),
-            ("cxlx", ""),
-            ("zyfx_id", ""),
-            ("xklc", ""),
-            ("xkly", ""),
-            ("_search", "false"),
-            ("nd", &nd_enrolled),
-            ("queryModel.sortName", "xkbjmc,xnmc,xqmc,kkxymc,kch,jxbmc,xh "),
-            ("queryModel.sortOrder", "asc"),
-            ("time", "0"),
-        ]);
-        match query_paginated(session, &enrolled_url, &enrolled_form, on_progress, 5, total_steps).await {
-            Ok(enrolled) => {
-                for item in enrolled {
-                    let key = json!([
-                        value_as_trimmed_string(item.get("kch")),
-                        if value_as_trimmed_string(item.get("xnm")).is_empty() {
-                            latest_xnm.clone()
-                        } else {
-                            value_as_trimmed_string(item.get("xnm"))
-                        },
-                        value_as_trimmed_string(item.get("xqm")),
-                    ])
-                    .to_string();
-                    if seen.insert(key) {
-                        let mut row = Map::new();
-                        for field in ["kch", "kcmc", "xf", "kclbmc", "kcxzmc", "xqm"] {
-                            if let Some(val) = item.get(field) {
-                                row.insert(field.to_string(), val.clone());
-                            }
-                        }
-                        row.insert("cj".into(), Value::String(String::new()));
-                        row.insert(
-                            "xnm".into(),
-                            item.get("xnm")
-                                .cloned()
-                                .unwrap_or_else(|| Value::String(latest_xnm.clone())),
-                        );
-                        items.push(row);
-                    }
-                }
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("fromXh_id", ""),
+            ("xfyqjd_id", "qtkcxfyq"),
+            ("xh_id", &hidden.xh_id),
+        ];
+        pairs.extend_from_slice(&hidden.extra_pairs());
+        let body = encode_form(&pairs);
+        match fetch_academic_json_array(session, &kcxx_url, &body, on_progress, 3, total_steps)
+            .await
+        {
+            Ok(list) => {
+                outside_courses = list.iter().filter_map(map_raw_academic_course).collect();
             }
-            Err(RequestError::Cancelled) => return Err(RequestError::Cancelled),
-            Err(RequestError::SessionExpired) => return Err(RequestError::SessionExpired),
-            Err(RequestError::DisallowedRedirect) => return Err(RequestError::DisallowedRedirect),
+            Err(
+                error @ (RequestError::Cancelled
+                | RequestError::SessionExpired
+                | RequestError::RateLimited
+                | RequestError::DisallowedRedirect),
+            ) => return Err(error),
             Err(_) => {
-                warnings.push("部分在修课程读取失败，在修学分与选课建议可能不完整，请核对学校选课名单。".into());
+                warnings.push("计划外「其他课程」读取失败，结果可能不完整。".into());
             }
         }
     }
 
-    if items.is_empty() {
-        return Err(RequestError::Protocol("没有读取到任何成绩记录".into()));
+    let mut innovation_items = Vec::new();
+    if has_innovation {
+        on_progress(ProgressUpdate {
+            stage: "courses",
+            message: "正在读取创新创业情况…".into(),
+            step: 3,
+            total_steps,
+        });
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("fromXh_id", ""),
+            ("xfyqjd_id", "cxcyqkxfyq"),
+            ("xh_id", &hidden.xh_id),
+        ];
+        pairs.extend_from_slice(&hidden.extra_pairs());
+        let body = encode_form(&pairs);
+        match fetch_academic_json_array(session, &kcxx_url, &body, on_progress, 3, total_steps)
+            .await
+        {
+            Ok(list) => {
+                innovation_items = list.iter().filter_map(map_raw_innovation_item).collect();
+            }
+            Err(
+                error @ (RequestError::Cancelled
+                | RequestError::SessionExpired
+                | RequestError::RateLimited
+                | RequestError::DisallowedRedirect),
+            ) => return Err(error),
+            Err(_) => {
+                warnings.push("「创新创业情况」读取失败，结果可能不完整。".into());
+            }
+        }
     }
 
+    drop(hidden);
     if session.cancel.is_cancelled() {
         return Err(RequestError::Cancelled);
     }
-    let mut deduped_warnings = Vec::new();
-    for w in warnings {
-        if !deduped_warnings.contains(&w) {
-            deduped_warnings.push(w);
-        }
-    }
-    let plan_snapshot = json!({ "html": plan_html, "course_map": course_map, "items": [] });
-    credit_store
-        .save_plan_snapshot(&plan_snapshot)
-        .map_err(|err| RequestError::Transport(err.to_string()))?;
-    let sanitized_items = credit_store
-        .save_grades_snapshot(&items)
-        .map_err(|err| RequestError::Transport(err.to_string()))?;
-    let capture = json!({
-        "html": plan_html,
-        "course_map": course_map,
-        "items": sanitized_items,
-        "warnings": deduped_warnings,
+
+    // ④ 脱敏校验并加密保存本地快照
+    on_progress(ProgressUpdate {
+        stage: "save",
+        message: "正在校验并加密保存学业进度快照…".into(),
+        step: 4,
+        total_steps,
     });
+    let mut nodes_json = Vec::with_capacity(parsed_nodes.len());
+    for node in parsed_nodes {
+        let courses = node_courses.remove(&node.id).unwrap_or_default();
+        nodes_json.push(json!({
+            "id": node.id,
+            "parentId": node.parent_id,
+            "label": node.label,
+            "relationCode": node.relation_code,
+            "courseAttr": node.course_attr,
+            "isLeaf": node.is_leaf,
+            "requiredCredits": node.required_credits,
+            "earnedCredits": node.earned_credits,
+            "passedFlag": node.passed_flag,
+            "courseGroups": node.course_groups,
+            "courses": courses,
+        }));
+    }
+
+    let mut raw_capture = Map::new();
+    raw_capture.insert("schemaVersion".into(), Value::Number(2.into()));
+    raw_capture.insert("generatedAt".into(), Value::String(generated_at));
+    raw_capture.insert(
+        "capturedAt".into(),
+        Value::String(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    );
+    if !summary_counts.is_empty() {
+        raw_capture.insert("summaryCounts".into(), Value::Object(summary_counts));
+    }
+    raw_capture.insert("nodes".into(), Value::Array(nodes_json));
+    raw_capture.insert("outsideCourses".into(), Value::Array(outside_courses));
+    raw_capture.insert("innovationItems".into(), Value::Array(innovation_items));
+    raw_capture.insert(
+        "warnings".into(),
+        Value::Array(warnings.into_iter().map(Value::String).collect()),
+    );
+
+    let capture = credit_store
+        .save_progress_snapshot(&Value::Object(raw_capture))
+        .map_err(|err| RequestError::Transport(err.to_string()))?;
     Ok(ApiOutcome::CreditCaptured {
         capture,
         directory: credit_store.directory.clone(),
     })
 }
 
-async fn resolve_student_plan_id(
-    session: &mut ApiSession,
-    jg_id: &str,
-    njdm_id: &str,
-    zyh_id: &str,
-    on_progress: &mut impl FnMut(ProgressUpdate),
-    step: u32,
-    total_steps: u32,
-) -> Result<Option<String>, RequestError> {
-    if jg_id.is_empty() || njdm_id.is_empty() || zyh_id.is_empty() {
-        // 新生无成绩时仅做轻量探测，无法唯一定位则回退默认规则；致命错误仍须向上传递。
-        let page_url = session.url(PLAN_PAGE_PATH)?;
-        match session
-            .request_with_renew(Method::GET, &page_url, None, false, MAX_JSON_BYTES, on_progress, step, total_steps)
-            .await
-        {
-            Ok(_) => return Ok(None),
-            Err(
-                error @ (RequestError::Cancelled
-                | RequestError::DisallowedRedirect
-                | RequestError::SessionExpired
-                | RequestError::RateLimited),
-            ) => return Err(error),
-            Err(_) => return Ok(None),
-        }
-    }
-    let plan_url = session.url(PLAN_QUERY_PATH)?;
-    let nd = chrono::Utc::now().timestamp_millis().to_string();
-    let form = encode_form(&[
-        ("jg_id", jg_id),
-        ("njdm_id", njdm_id),
-        ("zyh_id", zyh_id),
-        ("dlbs", ""),
-        ("currentPage_cx", "1"),
-        ("_search", "false"),
-        ("nd", &nd),
-        ("queryModel.showCount", "15"),
-        ("queryModel.currentPage", "1"),
-        ("queryModel.sortName", ""),
-        ("queryModel.sortOrder", "asc"),
-        ("time", "0"),
-    ]);
-    let resp = session
-        .request_with_renew(Method::POST, &plan_url, Some(&form), true, MAX_JSON_BYTES, on_progress, step, total_steps)
-        .await?;
-    let Ok(data) = parse_json_bytes(&resp.body) else {
-        return Ok(None);
-    };
-    let Some(list) = data.get("items").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    if list.is_empty() {
-        return Ok(None);
-    }
-    // 校验返回列表是否匹配本人（避免服务端忽略过滤返回全校方案）。
-    let matching: Vec<&Map<String, Value>> = list
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|item| {
-            let item_jg = value_as_trimmed_string(item.get("jg_id"));
-            let item_nj = value_as_trimmed_string(item.get("njdm_id"));
-            let item_zy = value_as_trimmed_string(item.get("zyh_id"));
-            (item_jg.is_empty() || item_jg == jg_id)
-                && (item_nj.is_empty() || item_nj == njdm_id)
-                && (item_zy.is_empty() || item_zy == zyh_id)
-        })
-        .collect();
-    if matching.len() != 1 {
-        return Ok(None);
-    }
-    let id = Some(value_as_trimmed_string(matching[0].get("jxzxjhxx_id")))
-        .filter(|id| !id.is_empty());
-    Ok(id)
-}
-
-async fn query_paginated(
+async fn fetch_academic_json_array(
     session: &mut ApiSession,
     url: &Url,
-    base_form: &str,
+    form_body: &str,
     on_progress: &mut impl FnMut(ProgressUpdate),
     step: u32,
     total_steps: u32,
-) -> Result<Vec<Map<String, Value>>, RequestError> {
-    let mut items = Vec::new();
-    for page in 1..=20 {
-        let body = format!("{base_form}&queryModel.showCount=1000&queryModel.currentPage={page}");
-        let resp = session
-            .request_with_renew(Method::POST, url, Some(&body), true, MAX_JSON_BYTES, on_progress, step, total_steps)
-            .await?;
-        let data: Value = parse_json_bytes(&resp.body)
-            .map_err(|_| RequestError::Protocol("教务查询返回非 JSON 数据".into()))?;
-        let total_result = data.get("totalResult");
-        let total_page = data.get("totalPage");
-        if page == 1
-            && data.get("items").is_none_or(Value::is_null)
-            && matches!(total_result.and_then(|v| value_as_trimmed_string(Some(v)).parse::<u64>().ok()), Some(0))
-            && matches!(total_page.and_then(|v| value_as_trimmed_string(Some(v)).parse::<u64>().ok()), Some(0))
-        {
-            return Ok(items);
-        }
-        let Some(page_items) = data.get("items").and_then(Value::as_array) else {
-            return Err(RequestError::Protocol("教务分页响应缺少 items 列表".into()));
-        };
-        for entry in page_items {
-            if let Some(obj) = entry.as_object() {
-                items.push(obj.clone());
-            }
-        }
-        let max_page = total_page
-            .and_then(|v| value_as_trimmed_string(Some(v)).parse::<u32>().ok())
-            .unwrap_or(0);
-        if page_items.len() < 1000 && !(max_page > page) {
-            return Ok(items);
-        }
-        if max_page > 0 && page >= max_page {
-            return Ok(items);
-        }
+) -> Result<Vec<Value>, RequestError> {
+    let resp = session
+        .request_with_renew(
+            Method::POST,
+            url,
+            Some(form_body),
+            true,
+            MAX_JSON_BYTES,
+            on_progress,
+            step,
+            total_steps,
+        )
+        .await?;
+    let value: Value = parse_json_bytes(&resp.body)
+        .map_err(|_| RequestError::Protocol("教务课程列表返回非 JSON 数据".into()))?;
+    match value {
+        Value::Array(list) => Ok(list),
+        _ => Err(RequestError::Protocol("教务课程列表响应格式异常".into())),
     }
-    Err(RequestError::Protocol("教务记录分页过多，未生成不完整统计".into()))
 }
 
-fn extract_requirement_nodes(html: &str) -> Vec<(String, String)> {
-    static LI_RE: OnceLock<Regex> = OnceLock::new();
-    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
-    static JDKCSX_RE: OnceLock<Regex> = OnceLock::new();
-
-    let li_re = LI_RE.get_or_init(|| Regex::new(r"li id='li([0-9A-Fa-f]{32})'").expect("valid regex"));
-    let title_re = TITLE_RE
-        .get_or_init(|| Regex::new(r"id='p[0-9A-Fa-f]{32}'\s+yqzdxf='[\d.]+'\s*>([^<]*)").expect("valid regex"));
-    let jdkcsx_re = JDKCSX_RE.get_or_init(|| Regex::new(r"class='more' jdkcsx='([^']*)'").expect("valid regex"));
-
-    let matches: Vec<_> = li_re.captures_iter(html).collect();
-    let mut seen = HashSet::new();
-    let mut nodes = Vec::new();
-    for (index, cap) in matches.iter().enumerate() {
-        let Some(whole) = cap.get(0) else { continue };
-        let node_id = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
-        if node_id.is_empty() || !seen.insert(node_id.to_string()) {
-            continue;
+fn first_non_empty_field(obj: &Map<String, Value>, keys: &[&str]) -> String {
+    for &key in keys {
+        let val = value_as_trimmed_string(obj.get(key));
+        if !val.is_empty() {
+            return val;
         }
-        let start = ceil_char_boundary(html, whole.start());
-        let raw_end = matches
-            .get(index + 1)
-            .and_then(|next| next.get(0))
-            .map(|m| m.start())
-            .unwrap_or_else(|| whole.start().saturating_add(6000));
-        let end = floor_char_boundary(html, raw_end);
-        if end <= start {
-            continue;
-        }
-        let chunk = &html[start..end];
-        let title = title_re
-            .captures(chunk)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or_default();
-        if !(title.contains("思想政治理论")
-            || title.contains("安全教育")
-            || title.contains("艺术体育")
-            || title.contains("四史")
-            || title.contains("文化"))
-        {
-            continue;
-        }
-        let jdkcsx = jdkcsx_re
-            .captures(chunk)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("1");
-        nodes.push((node_id.to_string(), jdkcsx.to_string()));
     }
-    nodes
+    String::new()
+}
+
+fn parse_non_neg_number(raw: &str) -> Option<f64> {
+    let trimmed = edge_trim(raw);
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v * 100.0).round() / 100.0)
+}
+
+fn map_raw_academic_course(entry: &Value) -> Option<Value> {
+    let obj = entry.as_object()?;
+    let code = value_as_trimmed_string(obj.get("KCH"));
+    let name = value_as_trimmed_string(obj.get("KCMC"));
+    if code.is_empty() && name.is_empty() {
+        return None;
+    }
+    let credit = parse_non_neg_number(&first_non_empty_field(obj, &["XF", "JHXF"])).unwrap_or(0.0);
+    Some(json!({
+        "code": code,
+        "name": if name.is_empty() { code } else { name },
+        "credit": credit,
+        "hours": value_as_trimmed_string(obj.get("XSXXXX")),
+        "statusCode": value_as_trimmed_string(obj.get("XDZT")),
+        "score": value_as_trimmed_string(obj.get("CJ")),
+        "maxScore": value_as_trimmed_string(obj.get("MAXCJ")),
+        "makeupScore": value_as_trimmed_string(obj.get("MBKCJ")),
+        "retakeScore": value_as_trimmed_string(obj.get("MCXCJ")),
+        "gradePoint": value_as_trimmed_string(obj.get("JD")),
+        "termYear": first_non_empty_field(obj, &["CJXNMC", "XNMC", "XNM"]),
+        "termSemester": first_non_empty_field(obj, &["CJXQMC", "XQMMC", "XQM"]),
+        "nature": value_as_trimmed_string(obj.get("KCXZMC")),
+        "category": value_as_trimmed_string(obj.get("KCLBMC")),
+        "groupName": value_as_trimmed_string(obj.get("KCGSMC")),
+        "inPlan": value_as_trimmed_string(obj.get("SFJHKC")),
+        "suggestedYear": first_non_empty_field(obj, &["JYXDXNMC", "JYXDXNM"]),
+        "suggestedSemester": first_non_empty_field(obj, &["JYXDXQMC", "JYXDXQM"]),
+    }))
+}
+
+fn map_raw_innovation_item(entry: &Value) -> Option<Value> {
+    let obj = entry.as_object()?;
+    let code = first_non_empty_field(obj, &["KCH", "XMBH", "DM"]);
+    let name = first_non_empty_field(obj, &["KCMC", "XMMC", "MC"]);
+    if code.is_empty() && name.is_empty() {
+        return None;
+    }
+    let credit =
+        parse_non_neg_number(&first_non_empty_field(obj, &["XF", "JHXF", "HDXF"])).unwrap_or(0.0);
+    Some(json!({
+        "code": code,
+        "name": if name.is_empty() { code } else { name },
+        "credit": credit,
+        "statusCode": value_as_trimmed_string(obj.get("XDZT")),
+        "score": first_non_empty_field(obj, &["CJ", "MAXCJ"]),
+        "termYear": first_non_empty_field(obj, &["CJXNMC", "XNMC", "XNM"]),
+        "termSemester": first_non_empty_field(obj, &["CJXQMC", "XQMMC", "XQM"]),
+        "category": first_non_empty_field(obj, &["KCLBMC", "XMLBMC", "LB"]),
+        "note": first_non_empty_field(obj, &["BZ", "SM"]),
+    }))
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ").replace('\u{a0}', " ")
+}
+
+/// 在标签/HTML 片段内按属性名提取值，严格校验前置边界（避免 `xfyqjd_id` 误匹配 `fxfyqjd_id`），
+/// 兼容单引号、双引号及内联脚本中的 `\'` / `\"` 转义引号。
+fn extract_html_attr(snippet: &str, name: &str) -> Option<String> {
+    let bytes = snippet.as_bytes();
+    let needle = name.as_bytes();
+    let mut pos = 0usize;
+    while pos + needle.len() <= bytes.len() {
+        let matched = bytes[pos..pos + needle.len()].eq_ignore_ascii_case(needle);
+        let boundary_ok = pos == 0
+            || matches!(
+                bytes[pos - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'"' | b'\'' | b';'
+            );
+        if matched && boundary_ok {
+            let mut cursor = pos + needle.len();
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'=' {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor >= bytes.len() {
+                    return None;
+                }
+                let mut escaped = false;
+                if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
+                    escaped = true;
+                    cursor += 1;
+                }
+                let quote = bytes[cursor];
+                if quote == b'\'' || quote == b'"' {
+                    cursor += 1;
+                    let start = cursor;
+                    while cursor < bytes.len() {
+                        if escaped
+                            && bytes[cursor] == b'\\'
+                            && cursor + 1 < bytes.len()
+                            && bytes[cursor + 1] == quote
+                        {
+                            let end = floor_char_boundary(snippet, cursor);
+                            let begin = ceil_char_boundary(snippet, start);
+                            if end >= begin {
+                                return Some(edge_trim(&snippet[begin..end]).to_string());
+                            }
+                            return None;
+                        }
+                        if !escaped && bytes[cursor] == quote {
+                            let end = floor_char_boundary(snippet, cursor);
+                            let begin = ceil_char_boundary(snippet, start);
+                            if end >= begin {
+                                return Some(edge_trim(&snippet[begin..end]).to_string());
+                            }
+                            return None;
+                        }
+                        cursor += 1;
+                    }
+                    return None;
+                }
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn extract_hidden_input(html: &str, name: &str) -> String {
+    static INPUT_RE: OnceLock<Regex> = OnceLock::new();
+    let input_re = INPUT_RE.get_or_init(|| Regex::new(r"(?is)<input\b[^>]*>").expect("valid regex"));
+    for m in input_re.find_iter(html) {
+        let tag = m.as_str();
+        let id_hit = extract_html_attr(tag, "id").is_some_and(|v| v == name);
+        let name_hit = extract_html_attr(tag, "name").is_some_and(|v| v == name);
+        if id_hit || name_hit {
+            if let Some(val) = extract_html_attr(tag, "value") {
+                return val;
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_summary_from_alert_box(html: &str) -> (String, Map<String, Value>) {
+    static ALERT_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static PLAN_TOTAL_RE: OnceLock<Regex> = OnceLock::new();
+    static PASSED_RE: OnceLock<Regex> = OnceLock::new();
+    static FAILED_RE: OnceLock<Regex> = OnceLock::new();
+    static UNTAKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static IN_PROG_RE: OnceLock<Regex> = OnceLock::new();
+
+    let alert_re = ALERT_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bid\s*=\s*['"]alertBox['"][^>]*>(.*?)</div>"#)
+            .expect("valid regex")
+    });
+    let mut counts = Map::new();
+    let Some(cap) = alert_re.captures(html) else {
+        return (String::new(), counts);
+    };
+    let text = strip_html_tags(cap.get(1).map(|m| m.as_str()).unwrap_or_default());
+    let time_re = TIME_RE.get_or_init(|| {
+        Regex::new(r"统计时间\s*([^<）)\r\n]+?)\s*之前有效").expect("valid regex")
+    });
+    let generated_at = time_re
+        .captures(&text)
+        .and_then(|c| c.get(1))
+        .map(|m| edge_trim(m.as_str()).to_string())
+        .unwrap_or_default();
+
+    let (plan_text, outside_text) = match text.find("计划外") {
+        Some(idx) => {
+            let cut = floor_char_boundary(&text, idx);
+            let after = ceil_char_boundary(&text, idx);
+            (&text[..cut], &text[after..])
+        }
+        None => (text.as_str(), ""),
+    };
+    let grab = |hay: &str, re: &Regex| -> Option<u64> {
+        re.captures(hay)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<u64>().ok())
+    };
+    if let Some(n) = grab(
+        plan_text,
+        PLAN_TOTAL_RE.get_or_init(|| {
+            Regex::new(r"(?:计划内)?(?:总课程|课程总数|共|总计)\s*[:：]?\s*(\d+)\s*门?")
+                .expect("valid regex")
+        }),
+    ) {
+        counts.insert("planTotal".into(), Value::Number(n.into()));
+    }
+    let passed_re = PASSED_RE.get_or_init(|| Regex::new(r"通过\s*[:：]?\s*(\d+)").expect("valid regex"));
+    let failed_re = FAILED_RE.get_or_init(|| Regex::new(r"未通过\s*[:：]?\s*(\d+)").expect("valid regex"));
+    let untaken_re = UNTAKEN_RE.get_or_init(|| Regex::new(r"未修\s*[:：]?\s*(\d+)").expect("valid regex"));
+    let in_prog_re =
+        IN_PROG_RE.get_or_init(|| Regex::new(r"(?:在读|在修)\s*[:：]?\s*(\d+)").expect("valid regex"));
+    if let Some(n) = grab(plan_text, passed_re) {
+        counts.insert("planPassed".into(), Value::Number(n.into()));
+    }
+    if let Some(n) = grab(plan_text, failed_re) {
+        counts.insert("planFailed".into(), Value::Number(n.into()));
+    }
+    if let Some(n) = grab(plan_text, untaken_re) {
+        counts.insert("planUntaken".into(), Value::Number(n.into()));
+    }
+    if let Some(n) = grab(plan_text, in_prog_re) {
+        counts.insert("planInProgress".into(), Value::Number(n.into()));
+    }
+    if !outside_text.is_empty() {
+        if let Some(n) = grab(outside_text, passed_re) {
+            counts.insert("outsidePassed".into(), Value::Number(n.into()));
+        }
+        if let Some(n) = grab(outside_text, failed_re) {
+            counts.insert("outsideFailed".into(), Value::Number(n.into()));
+        }
+    }
+    (generated_at, counts)
+}
+
+fn extract_course_groups_map(html: &str) -> BTreeMap<String, Vec<String>> {
+    static DIV_RE: OnceLock<Regex> = OnceLock::new();
+    static GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    let div_re = DIV_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bid\s*=\s*\\?['"]kcxx([0-9A-Za-z_]+)\\?['"][^>]*>(.*?)</div>"#)
+            .expect("valid regex")
+    });
+    let group_re =
+        GROUP_RE.get_or_init(|| Regex::new(r"课程组\s*[:：]\s*([^;\r\n]+)").expect("valid regex"));
+    let mut map = BTreeMap::new();
+    for cap in div_re.captures_iter(html) {
+        let id = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        let text = strip_html_tags(cap.get(2).map(|m| m.as_str()).unwrap_or_default());
+        let Some(group_cap) = group_re.captures(&text) else {
+            continue;
+        };
+        let raw_groups = group_cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        let mut groups = Vec::new();
+        for part in raw_groups.split([',', '，', '、']) {
+            let clean = edge_trim(part);
+            if !clean.is_empty() && !groups.iter().any(|existing: &String| existing == clean) {
+                groups.push(clean.to_string());
+            }
+        }
+        if !groups.is_empty() {
+            map.insert(id.to_string(), groups);
+        }
+    }
+    map
+}
+
+fn clean_node_label(chunk: &str, id: &str) -> String {
+    static P_RE: OnceLock<Regex> = OnceLock::new();
+    static CUT_RE: OnceLock<Regex> = OnceLock::new();
+    let p_re = P_RE.get_or_init(|| Regex::new(r"(?is)<p\b[^>]*>(.*?)</p>").expect("valid regex"));
+    let mut raw = String::new();
+    for cap in p_re.captures_iter(chunk) {
+        let inner = cap.get(1).map(|m| m.as_str()).unwrap_or_default();
+        let full = cap.get(0).map(|m| m.as_str()).unwrap_or_default();
+        let expected_p_id = format!("p{id}");
+        if extract_html_attr(full, "id").is_some_and(|v| v == expected_p_id) || raw.is_empty() {
+            raw = strip_html_tags(inner);
+            if extract_html_attr(full, "id").is_some_and(|v| v == expected_p_id) {
+                break;
+            }
+        }
+    }
+    let before_quote = raw.split('"').next().unwrap_or_default();
+    let before_concat = before_quote.split("+$").next().unwrap_or(before_quote);
+    let trimmed = edge_trim(before_concat);
+    let cut_re = CUT_RE.get_or_init(|| {
+        Regex::new(r"^(.*?)(?:\s*(?:最低要求|要求学分|要求最低学分|课程总学分|已修学分|获得学分|还差|未修|通过|未通过|[:：])\s*)")
+            .expect("valid regex")
+    });
+    let final_label = cut_re
+        .captures(trimmed)
+        .and_then(|c| c.get(1))
+        .map(|m| edge_trim(m.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    if final_label.is_empty() {
+        "未命名模块".into()
+    } else {
+        final_label.to_string()
+    }
+}
+
+fn parse_academic_progress_index_html(html: &str) -> ParsedAcademicIndex {
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static APPEND_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static P_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static MORE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+
+    let (generated_at, summary_counts) = extract_summary_from_alert_box(html);
+    let groups_map = extract_course_groups_map(html);
+    let hidden = AcademicHiddenParams {
+        xh_id: extract_hidden_input(html, "xh_id"),
+        cjlrxn: extract_hidden_input(html, "cjlrxn"),
+        cjlrxq: extract_hidden_input(html, "cjlrxq"),
+        bkcjlrxn: extract_hidden_input(html, "bkcjlrxn"),
+        bkcjlrxq: extract_hidden_input(html, "bkcjlrxq"),
+        xscjcxkz: extract_hidden_input(html, "xscjcxkz"),
+        cjcxkzzt: extract_hidden_input(html, "cjcxkzzt"),
+        cjztkz: extract_hidden_input(html, "cjztkz"),
+        cjzt: extract_hidden_input(html, "cjzt"),
+    };
+
+    let mut has_outside = html.contains("qtkcxfyq");
+    let mut has_innovation = html.contains("cxcyqkxfyq");
+
+    let token_re = TOKEN_RE.get_or_init(|| Regex::new(r"(?is)<li\b[^>]*>|</li>").expect("valid regex"));
+    let append_re = APPEND_RE.get_or_init(|| {
+        Regex::new(r#"(?i)appendTo\s*\(\s*\$\s*\(\s*\\?['"]#(?:li|ul)([0-9A-Za-z_]+)\\?['"]\s*\)\s*\)"#)
+            .expect("valid regex")
+    });
+    let title_tag_re = TITLE_TAG_RE
+        .get_or_init(|| Regex::new(r"(?is)<div\b[^>]*>").expect("valid regex"));
+    let p_tag_re = P_TAG_RE.get_or_init(|| Regex::new(r"(?is)<p\b[^>]*>").expect("valid regex"));
+    let more_tag_re = MORE_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?is)<a\b[^>]*jdkcsx\s*=[^>]*>").expect("valid regex")
+    });
+
+    let tokens: Vec<_> = token_re.find_iter(html).collect();
+    let mut nodes: Vec<ParsedAcademicNode> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut stack: Vec<Option<String>> = Vec::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let tag_str = tok.as_str();
+        if tag_str.starts_with("</") {
+            let _ = stack.pop();
+            continue;
+        }
+        let start = ceil_char_boundary(html, tok.start());
+        let raw_end = tokens
+            .get(idx + 1)
+            .map(|next| next.start())
+            .unwrap_or_else(|| html.len().min(start.saturating_add(6000)));
+        let end = floor_char_boundary(html, raw_end);
+        let chunk = if end > start { &html[start..end] } else { tag_str };
+
+        let title_tag = title_tag_re
+            .find_iter(chunk)
+            .map(|m| m.as_str())
+            .find(|t| {
+                extract_html_attr(t, "class").is_some_and(|c| c.contains("title"))
+                    || extract_html_attr(t, "xfyqjd_id").is_some()
+            })
+            .unwrap_or_default();
+        let p_tag = p_tag_re.find(chunk).map(|m| m.as_str()).unwrap_or_default();
+        let more_tag = more_tag_re.find(chunk).map(|m| m.as_str()).unwrap_or_default();
+
+        let id = extract_html_attr(tag_str, "xfyqjd_id")
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_html_attr(title_tag, "xfyqjd_id").filter(|s| !s.is_empty()))
+            .or_else(|| {
+                extract_html_attr(tag_str, "id").and_then(|dom_id| {
+                    dom_id
+                        .strip_prefix("li")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            })
+            .unwrap_or_default();
+
+        if id.is_empty() {
+            stack.push(None);
+            continue;
+        }
+        if id == "qtkcxfyq" {
+            has_outside = true;
+            stack.push(None);
+            continue;
+        }
+        if id == "cxcyqkxfyq" {
+            has_innovation = true;
+            stack.push(None);
+            continue;
+        }
+        if !seen_ids.insert(id.clone()) {
+            stack.push(Some(id));
+            continue;
+        }
+
+        let explicit_parent = extract_html_attr(tag_str, "fxfyqjd_id")
+            .filter(|s| !s.is_empty() && s != &id && s != "qtkcxfyq" && s != "cxcyqkxfyq")
+            .or_else(|| {
+                extract_html_attr(title_tag, "fxfyqjd_id")
+                    .filter(|s| !s.is_empty() && s != &id && s != "qtkcxfyq" && s != "cxcyqkxfyq")
+            });
+        // 仅当下一个 token 是 `</li>` 时，才在其后小窗口查找脚本 `appendTo($("#li..."))`，避免误匹配嵌套子节点的后续语句。
+        let append_parent = if tokens.get(idx + 1).is_some_and(|next| next.as_str().starts_with("</")) {
+            let after_close = tokens[idx + 1].end();
+            let next_after_close = tokens
+                .get(idx + 2)
+                .map(|next| next.start())
+                .unwrap_or_else(|| html.len().min(after_close.saturating_add(240)));
+            let append_end = floor_char_boundary(html, next_after_close.min(after_close.saturating_add(240)));
+            let append_begin = ceil_char_boundary(html, after_close);
+            let append_window = if append_end > append_begin {
+                &html[append_begin..append_end]
+            } else {
+                ""
+            };
+            append_re
+                .captures(append_window)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s != &id
+                        && s != "jxdyq"
+                        && s != "qtkcxfyq"
+                        && s != "cxcyqkxfyq"
+                })
+        } else {
+            None
+        };
+        let stack_parent = stack.iter().rev().flatten().next().cloned().filter(|s| s != &id);
+        let parent_id = explicit_parent.or(append_parent).or(stack_parent);
+
+        let relation_code = extract_html_attr(title_tag, "xfyqzjdgx")
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_html_attr(tag_str, "xfyqzjdgx").filter(|s| !s.is_empty()))
+            .or_else(|| extract_html_attr(p_tag, "xfyqzjdgx").filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let course_attr = extract_html_attr(title_tag, "jdkcsx")
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_html_attr(tag_str, "jdkcsx").filter(|s| !s.is_empty()))
+            .or_else(|| extract_html_attr(more_tag, "jdkcsx").filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let sfmjd = extract_html_attr(title_tag, "sfmjd")
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_html_attr(tag_str, "sfmjd").filter(|s| !s.is_empty()))
+            .or_else(|| extract_html_attr(p_tag, "sfmjd").filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let leaf_attr = extract_html_attr(title_tag, "leaf")
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_html_attr(tag_str, "leaf").filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let is_leaf = if !sfmjd.is_empty() {
+            sfmjd == "1"
+        } else {
+            leaf_attr == "true"
+        };
+        let required_credits = extract_html_attr(p_tag, "yqzdxf")
+            .and_then(|s| parse_non_neg_number(&s))
+            .or_else(|| extract_html_attr(title_tag, "yqzdxf").and_then(|s| parse_non_neg_number(&s)))
+            .or_else(|| extract_html_attr(tag_str, "yqzdxf").and_then(|s| parse_non_neg_number(&s)));
+        let earned_credits = extract_html_attr(p_tag, "yxxf")
+            .and_then(|s| parse_non_neg_number(&s))
+            .or_else(|| extract_html_attr(title_tag, "yxxf").and_then(|s| parse_non_neg_number(&s)))
+            .or_else(|| extract_html_attr(tag_str, "yxxf").and_then(|s| parse_non_neg_number(&s)))
+            .or_else(|| extract_html_attr(tag_str, "kcxf").and_then(|s| parse_non_neg_number(&s)));
+        let sftg = extract_html_attr(p_tag, "sftg")
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_html_attr(title_tag, "sftg").filter(|s| !s.is_empty()))
+            .or_else(|| extract_html_attr(tag_str, "sftg").filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let passed_flag = match sftg.as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        let label = clean_node_label(chunk, &id);
+        let course_groups = groups_map.get(&id).cloned().unwrap_or_default();
+
+        nodes.push(ParsedAcademicNode {
+            id: id.clone(),
+            parent_id,
+            label,
+            relation_code,
+            course_attr,
+            is_leaf,
+            required_credits,
+            earned_credits,
+            passed_flag,
+            course_groups,
+        });
+        stack.push(Some(id));
+    }
+
+    ParsedAcademicIndex {
+        generated_at,
+        summary_counts,
+        nodes,
+        has_outside,
+        has_innovation,
+        hidden,
+    }
 }
 
 #[cfg(test)]
@@ -1925,46 +2351,81 @@ mod tests {
     }
 
     #[test]
-    fn credit_api_fetches_all_stages_handles_multibyte_html_and_strips_pii() {
+    fn credit_api_parses_both_html_variants_splits_kcxx_and_strips_all_pii() {
         let dir = TempDir::new().unwrap();
         let (vault, credit) = fixture(&dir);
         seed_cookies(&vault);
-        let node_id = "0123456789abcdef0123456789abcdef";
         let padding = "中".repeat(2100);
-        let plan_html = format!(
-            "<li id='li{node_id}'><p id='p{node_id}' yqzdxf='2'>思想政治理论课</p><a class='more' jdkcsx='1'>更多</a>{padding}</li>"
+        let index_html = format!(
+            r##"
+            <html><body>
+              <div id="alertBox">保密姓名（202400001） 统计时间2026-12-29 10:00之前有效 计划内总课程10门，通过6，未通过1，未修2，在读1；计划外通过1，未通过0</div>
+              <input type="hidden" id="xh_id" name="xh_id" value="SECRET_XH_ID">
+              <input type="hidden" name="cjlrxn" value="2026">
+              <input type="hidden" name="cjlrxq" value="3">
+              <input type="hidden" name="bkcjlrxn" value="2025">
+              <input type="hidden" name="bkcjlrxq" value="12">
+              <input type="hidden" name="xscjcxkz" value="1">
+              <input type="hidden" name="cjcxkzzt" value="0">
+              <input type="hidden" name="cjztkz" value="1">
+              <input type="hidden" name="cjzt" value="3">
+              <ul>
+                <li id="liROOT1" fxfyqjd_id="" xfyqjd_id="ROOT1" sfmjd="0">
+                  <div class="title" xfyqzjdgx="1" xfyqjd_id="ROOT1" sfmjd="0"><p id="pROOT1" yqzdxf="10" yxxf="8" sftg="0">主修</p></div>
+                  <ul>
+                    <li id="liLEAF1" xfyqjd_id="LEAF1" fxfyqjd_id="ROOT1" sfmjd="1" jdkcsx="1">
+                      <div class="title" jdkcsx="1" leaf="false" sfmjd="1" xfyqjd_id="LEAF1"><p id="pLEAF1" yqzdxf="6" yxxf="6" sftg="1">公共必修课&nbsp;最低要求学分:6</p></div>{padding}
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+              <script>
+                $("<ul id='ulLEAF2'><li id='liLEAF2' fxfyqjd_id='' xfyqjd_id='LEAF2' sfmjd='1'><div class='title' jdkcsx='4' xfyqjd_id='LEAF2' sfmjd='1'><p id='pLEAF2' yqzdxf='4' yxxf='2' sftg='0'>其他模块</p></div></li></ul>").appendTo($("#liROOT1"));
+              </script>
+              <div id="kcxxLEAF2">课程组: 体育类，自然科学类,人文社科类</div>
+              <div id="qtkcxfyq"></div>
+              <div id="cxcyqkxfyq"></div>
+            </body></html>
+            "##
         );
-        let plan_html_clone = plan_html.clone();
+        let index_clone = index_html.clone();
         let server = MockServer::start(move |req| {
-            if req.target.contains("cjcx_cxXsgrcj.html") {
-                assert!(req.body.contains("queryModel.sortName=+&"));
-                assert!(!req.body.contains("queryModel.sortName=%2B"));
-                return MockResponse::json(
-                    "\u{feff}{\"totalResult\":2,\"totalPage\":1,\"items\":[{\"kch\":\"G001\",\"kcmc\":\"党史学习\",\"xf\":\"1\",\"cj\":\"90\",\"cjsfzf\":\"否\",\"xnm\":\"2025\",\"xqm\":\"3\",\"jg_id\":\"J1\",\"njdm_id\":\"2024\",\"zyh_id\":\"Z1\",\"xh\":\"202400001\",\"xm\":\"保密姓名\"},{\"kch\":\"G002\",\"kcmc\":\"作废课程\",\"xf\":\"1\",\"cj\":\"0\",\"cjsfzf\":\"是\",\"xnm\":\"2025\",\"xqm\":\"3\"}]}",
-                );
-            }
-            if req.target.contains("jxzxjhck_cxJxzxjhckIndex.html") {
-                return MockResponse::json(
-                    r#"{"items":[{"jxzxjhxx_id":"PLAN1","jg_id":"J1","njdm_id":"2024","zyh_id":"Z1"}]}"#,
-                );
-            }
-            if req.target.contains("jxzxjhck_cxJxzxjhxdyqIndex.html") {
+            if req.target.contains("xsxyqk_cxXsxyqkIndex.html") {
                 return MockResponse {
                     status: 200,
                     headers: vec![("Content-Type".into(), "text/html;charset=UTF-8".into())],
-                    body: plan_html_clone.as_bytes().to_vec(),
+                    body: index_clone.as_bytes().to_vec(),
                 };
             }
-            if req.target.contains("jxzxjhxfyq_cxJxzxjhxfyqKcxx.html") {
-                return MockResponse::json(r#"[{"KCH":"G001","KCMC":"党史学习"}]"#);
+            if req.target.contains("xsxyqk_cxJxzxjhxfyqKcxx.html") {
+                if req.body.contains("xfyqjd_id=LEAF1") {
+                    assert!(req.body.contains("xh_id=SECRET_XH_ID"));
+                    return MockResponse::json(
+                        "\u{feff}[{\"KCH\":\"MATH101\",\"KCMC\":\"高等数学\",\"XF\":\"6\",\"XDZT\":\"4\",\"CJ\":\"90\",\"XH\":\"202400001\",\"XM\":\"保密姓名\",\"BJMC\":\"计科2401\"}]",
+                    );
+                }
+                if req.body.contains("xfyqjd_id=qtkcxfyq") {
+                    assert!(req.body.contains("cjlrxn=2026"));
+                    assert!(req.body.contains("bkcjlrxq=12"));
+                    return MockResponse::json(
+                        r#"[{"KCH":"OUT1","KCMC":"计划外课","XF":"1","XDZT":"4","CJ":"85","XM":"保密姓名"}]"#,
+                    );
+                }
+                if req.body.contains("xfyqjd_id=cxcyqkxfyq") {
+                    return MockResponse::json(
+                        r#"[{"XMBH":"CX1","XMMC":"创新竞赛","HDXF":"2","XDZT":"4","CJ":"通过"}]"#,
+                    );
+                }
             }
-            if req.target.contains("xkmdcx_cxXkmdcxIndex.html") {
+            if req.target.contains("xsxyqk_cxJxzxjhxfyqFKcxx.html") {
+                assert!(req.body.contains("xfyqjd_id=LEAF2"));
                 return MockResponse::json(
-                    r#"{"totalResult":1,"totalPage":1,"items":[{"kch":"G003","kcmc":"文化素质","xf":"2","xnm":"2025","xqm":"12"}]}"#,
+                    r#"[{"KCH":"GE01","KCMC":"现代科学导论","JHXF":"2","XDZT":"4","CJ":"88","KCGSMC":"自然科学类","XH_ID":"SECRET_XH_ID"}]"#,
                 );
             }
-            MockResponse::json("{}")
+            MockResponse::json("[]")
         });
+
         let epoch = vault.current_epoch();
         let (_, cancel) = CancelHandle::pair();
         let outcome = block_on(run_task_with_origins(
@@ -1979,43 +2440,95 @@ mod tests {
             &mut |_| {},
         ));
         let ApiOutcome::CreditCaptured { capture, .. } = outcome else {
-            panic!("expected credit capture");
+            panic!("expected v2 credit capture");
         };
-        assert_eq!(capture["course_map"][node_id][0]["code"], json!("G001"));
-        let items = capture["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| item.get("xh").is_none() && item.get("xm").is_none()));
-        let saved_disk = std::fs::read(credit.directory.join("grades_snapshot.json")).unwrap();
-        assert!(crate::crypto::CryptoBox::is_encrypted(&saved_disk));
-        assert!(!String::from_utf8_lossy(&saved_disk).contains("202400001"));
+        let serialized = capture.to_string();
+        for forbidden in ["SECRET_XH_ID", "202400001", "保密姓名", "计科2401", "<html"] {
+            assert!(!serialized.contains(forbidden), "{forbidden}");
+        }
+        assert_eq!(capture["schemaVersion"], json!(2));
+        assert_eq!(capture["generatedAt"], json!("2026-12-29 10:00"));
+        assert_eq!(capture["summaryCounts"]["planTotal"], json!(10));
+        let nodes = capture["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[1]["parentId"], json!("ROOT1"));
+        assert_eq!(nodes[1]["isLeaf"], json!(true));
+        assert_eq!(nodes[2]["parentId"], json!("ROOT1"));
+        assert_eq!(
+            nodes[2]["courseGroups"],
+            json!(["体育类", "自然科学类", "人文社科类"])
+        );
+        assert_eq!(nodes[1]["courses"][0]["code"], json!("MATH101"));
+        assert_eq!(nodes[2]["courses"][0]["credit"], json!(2.0));
+        assert_eq!(capture["outsideCourses"].as_array().unwrap().len(), 1);
+        assert_eq!(capture["innovationItems"].as_array().unwrap().len(), 1);
+
+        let disk_bytes = std::fs::read(credit.progress_snapshot_path()).unwrap();
+        assert!(crate::crypto::CryptoBox::is_encrypted(&disk_bytes));
+        assert!(!String::from_utf8_lossy(&disk_bytes).contains("SECRET_XH_ID"));
     }
 
     #[test]
-    fn rejects_single_mismatched_plan_item_and_tightens_login_html_detection() {
+    fn credit_api_distinguishes_partial_warning_all_leaf_failure_and_http_904() {
         let dir = TempDir::new().unwrap();
         let (vault, credit) = fixture(&dir);
         seed_cookies(&vault);
-        let server = MockServer::start(|req| {
-            if req.target.contains("cjcx_cxXsgrcj.html") {
-                return MockResponse::json(
-                    r#"{"totalResult":1,"totalPage":1,"items":[{"kch":"G001","kcmc":"合成课","xf":"1","cj":"90","cjsfzf":"否","xnm":"2025","xqm":"3","jg_id":"J1","njdm_id":"2024","zyh_id":"Z1"}]}"#,
-                );
+        let two_leaf_html = r#"
+            <li id="liR" xfyqjd_id="R" fxfyqjd_id="" sfmjd="0"><div class="title" xfyqjd_id="R"><p id="pR" yqzdxf="4" yxxf="2">主修</p></div>
+              <li id="liA" xfyqjd_id="A" fxfyqjd_id="R" sfmjd="1" jdkcsx="1"><div class="title" xfyqjd_id="A" jdkcsx="1"><p id="pA" yqzdxf="2" yxxf="2">模块A</p></div></li>
+              <li id="liB" xfyqjd_id="B" fxfyqjd_id="R" sfmjd="1" jdkcsx="4"><div class="title" xfyqjd_id="B" jdkcsx="4"><p id="pB" yqzdxf="2" yxxf="0">模块B</p></div></li>
+            </li>
+            <div id="qtkcxfyq"></div>
+        "#;
+
+        // 部分节点失败 -> 成功但附带显式 warnings
+        let partial_server = MockServer::start(move |req| {
+            if req.target.contains("xsxyqk_cxXsxyqkIndex.html") {
+                return MockResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/html;charset=UTF-8".into())],
+                    body: two_leaf_html.as_bytes().to_vec(),
+                };
             }
-            if req.target.contains("jxzxjhck_cxJxzxjhckIndex.html") {
-                // Single item, but belongs to another college/grade/major.
-                return MockResponse::json(
-                    r#"{"items":[{"jxzxjhxx_id":"OTHER","jg_id":"J9","njdm_id":"2021","zyh_id":"Z9"}]}"#,
-                );
+            if req.body.contains("xfyqjd_id=A") {
+                return MockResponse::json(r#"[{"KCH":"A1","KCMC":"课A","XF":"2","XDZT":"4"}]"#);
             }
-            if req.target.contains("xkmdcx_cxXkmdcxIndex.html") {
-                return MockResponse::json(r#"{"totalResult":0,"totalPage":0,"items":null}"#);
-            }
-            MockResponse::json("{}")
+            MockResponse { status: 500, headers: Vec::new(), body: Vec::new() }
         });
         let epoch = vault.current_epoch();
-        let (_guard, cancel) = CancelHandle::pair();
+        let (_, cancel) = CancelHandle::pair();
         let outcome = block_on(run_task_with_origins(
-            test_origins(&server.origin, "http://127.0.0.1:9"),
+            test_origins(&partial_server.origin, "http://127.0.0.1:9"),
+            &Request::Credit,
+            vault.clone(),
+            epoch,
+            None,
+            credit.clone(),
+            true,
+            cancel,
+            &mut |_| {},
+        ));
+        let ApiOutcome::CreditCaptured { capture, .. } = outcome else {
+            panic!("expected partial capture with warnings");
+        };
+        let warnings = capture["warnings"].to_string();
+        assert!(warnings.contains("部分培养方案节点的课程明细读取失败"));
+        assert!(warnings.contains("其他课程"));
+
+        // 叶子遇到 HTTP 904 -> FallbackToWebView
+        let rate_limited_server = MockServer::start(move |req| {
+            if req.target.contains("xsxyqk_cxXsxyqkIndex.html") {
+                return MockResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/html;charset=UTF-8".into())],
+                    body: two_leaf_html.as_bytes().to_vec(),
+                };
+            }
+            MockResponse { status: 904, headers: Vec::new(), body: Vec::new() }
+        });
+        let (_, cancel) = CancelHandle::pair();
+        let outcome = block_on(run_task_with_origins(
+            test_origins(&rate_limited_server.origin, "http://127.0.0.1:9"),
             &Request::Credit,
             vault,
             epoch,
@@ -2025,19 +2538,16 @@ mod tests {
             cancel,
             &mut |_| {},
         ));
-        let ApiOutcome::CreditCaptured { capture, .. } = outcome else {
-            panic!("expected fallback credit capture when single plan mismatches");
-        };
-        assert_eq!(capture["html"], json!(""));
-        assert!(capture["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap_or_default().contains("未定位到本人唯一培养方案")));
+        assert!(matches!(outcome, ApiOutcome::FallbackToWebView { reason } if reason.contains("904")));
+
+        // 属性边界校验：xfyqjd_id 不得误匹配 fxfyqjd_id
+        let tag = r#"<li id="liCHILD" fxfyqjd_id="PARENT_ID" xfyqjd_id="CHILD_ID">"#;
+        assert_eq!(extract_html_attr(tag, "xfyqjd_id").as_deref(), Some("CHILD_ID"));
+        assert_eq!(extract_html_attr(tag, "fxfyqjd_id").as_deref(), Some("PARENT_ID"));
+        assert_eq!(extract_html_attr(r#"<li fxfyqjd_id="PARENT_ONLY">"#, "xfyqjd_id"), None);
 
         let mut html_headers = HeaderMap::new();
         html_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
-        // Normal menu page mentioning logout link should NOT be misclassified as a login page.
         assert!(!looks_like_login_html(
             b"<html><body><a href='/jwglxt/xtgl/login_slogin.html'>logout</a></body></html>",
             &html_headers,
