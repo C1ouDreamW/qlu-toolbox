@@ -3,8 +3,6 @@ package io.github.c1oudreamw.lumatile
 import android.content.Context
 import java.time.LocalDate
 import java.time.LocalTime
-import org.json.JSONArray
-import org.json.JSONObject
 
 /**
  * 桌面课表小组件的领域逻辑：周次推算、当天课程筛选和教室名称缩写。
@@ -157,67 +155,79 @@ internal object ScheduleWidgetData {
 
     /** 与课表页一致（SchedulePage.vue）：优先 isActive 的课表，否则取最近更新的一张。 */
     private fun loadActive(context: Context): ActiveSchedule? {
-        val list = ScheduleDatabase.get(context).schedules().list()
-        android.util.Log.d("ScheduleWidget", "loadActive: ${list.size} schedules, active=${list.firstOrNull { it.isActive }?.name ?: "none"}")
+        val list = runCatching { ScheduleDatabase.get(context).schedules().list() }.getOrNull() ?: return null
         val entity = list.firstOrNull { it.isActive } ?: list.firstOrNull() ?: return null
-        val parsed = parseSchedule(entity.payload) ?: return null
+        val codec = runCatching { ScheduleStorageCodec(LocalCrypto.default(context)) }.getOrNull() ?: return null
+        val parsed = decodeAndParseSchedule(entity.payload) { stored -> codec.decode(stored).plaintext } ?: return null
         return ActiveSchedule(entity.name, parsed)
     }
 
-    private fun parseSchedule(payload: String): ParsedSchedule? = try {
-        val json = JSONObject(payload)
-        if (json.optInt("schemaVersion") != 1) null
+    /**
+     * 解密并解析课表负载，供桌面小组件与纯 JVM 单测共用。
+     * Direct Boot 未解锁、Keystore 不可用或密文损坏时返回 null，不阻断小组件生命周期。
+     */
+    internal fun decodeAndParseSchedule(
+        storedPayload: String,
+        decoder: (String) -> String,
+    ): ParsedSchedule? = try {
+        parseSchedule(decoder(storedPayload))
+    } catch (_: Exception) {
+        null
+    }
+
+    internal fun parseSchedule(payload: String): ParsedSchedule? = try {
+        val json = JsonCodec.parseObject(payload)
+        if (JsonCodec.asIntOrNull(json["schemaVersion"]) != 1) null
         else {
-            val periods = json.getJSONArray("periods")
+            val periods = JsonCodec.asList(json["periods"]) ?: return null
             val noClassDates = mutableSetOf<String>()
-            val noClassJson = json.getJSONArray("noClassDates")
-            for (index in 0 until noClassJson.length()) {
-                noClassDates.add(noClassJson.getJSONObject(index).optString("date"))
+            val noClassJson = JsonCodec.asList(json["noClassDates"]) ?: emptyList()
+            for (item in noClassJson) {
+                val date = JsonCodec.asMap(item)?.get("date")?.let(JsonCodec::asTrimmedString).orEmpty()
+                if (date.isNotEmpty()) noClassDates.add(date)
             }
             val dateOverrides = mutableMapOf<String, String>()
-            val overridesJson = json.optJSONArray("dateOverrides")
-            if (overridesJson != null) for (index in 0 until overridesJson.length()) {
-                val item = overridesJson.optJSONObject(index) ?: continue
-                val date = item.optString("date")
-                val sourceDate = item.optString("sourceDate")
+            val overridesJson = JsonCodec.asList(json["dateOverrides"]) ?: emptyList()
+            for (item in overridesJson) {
+                val map = JsonCodec.asMap(item) ?: continue
+                val date = JsonCodec.asTrimmedString(map["date"])
+                val sourceDate = JsonCodec.asTrimmedString(map["sourceDate"])
                 if (date.isNotBlank() && sourceDate.isNotBlank()) dateOverrides[date] = sourceDate
             }
             val courses = mutableListOf<WidgetCourse>()
-            val coursesJson = json.getJSONArray("courses")
-            for (courseIndex in 0 until coursesJson.length()) {
-                val course = coursesJson.getJSONObject(courseIndex)
+            val coursesJson = JsonCodec.asList(json["courses"]) ?: return null
+            for (rawCourse in coursesJson) {
+                val course = JsonCodec.asMap(rawCourse) ?: continue
                 val meetings = mutableListOf<WidgetMeeting>()
-                val meetingsJson = course.getJSONArray("meetings")
-                for (meetingIndex in 0 until meetingsJson.length()) {
-                    val meeting = meetingsJson.getJSONObject(meetingIndex)
-                    val weeksJson = meeting.getJSONArray("weeks")
+                val meetingsJson = JsonCodec.asList(course["meetings"]) ?: emptyList()
+                for (rawMeeting in meetingsJson) {
+                    val meeting = JsonCodec.asMap(rawMeeting) ?: continue
+                    val weeksJson = JsonCodec.asList(meeting["weeks"]) ?: emptyList()
                     meetings.add(WidgetMeeting(
-                        weeks = (0 until weeksJson.length()).map { weeksJson.getInt(it) }.toSet(),
-                        weekday = meeting.optIntOrNull("weekday"),
-                        startPeriod = meeting.optIntOrNull("startPeriod"),
-                        endPeriod = meeting.optIntOrNull("endPeriod"),
-                        location = meeting.optString("location"),
+                        weeks = weeksJson.mapNotNull(JsonCodec::asIntOrNull).toSet(),
+                        weekday = JsonCodec.asIntOrNull(meeting["weekday"]),
+                        startPeriod = JsonCodec.asIntOrNull(meeting["startPeriod"]),
+                        endPeriod = JsonCodec.asIntOrNull(meeting["endPeriod"]),
+                        location = JsonCodec.asTrimmedString(meeting["location"]),
                     ))
                 }
                 courses.add(WidgetCourse(
-                    name = course.optString("name"),
-                    color = course.optString("color"),
+                    name = JsonCodec.asTrimmedString(course["name"]),
+                    color = JsonCodec.asTrimmedString(course["color"]),
                     meetings = meetings,
                 ))
             }
             ParsedSchedule(
-                startDate = LocalDate.parse(json.getString("startDate")),
-                totalWeeks = json.optInt("totalWeeks"),
-                periodStarts = (0 until periods.length()).map { periods.getJSONObject(it).optString("start") },
-                periodEnds = (0 until periods.length()).map { periods.getJSONObject(it).optString("end") },
+                startDate = LocalDate.parse(JsonCodec.asTrimmedString(json["startDate"])),
+                totalWeeks = JsonCodec.asIntOrNull(json["totalWeeks"]) ?: 0,
+                periodStarts = periods.map { JsonCodec.asTrimmedString(JsonCodec.asMap(it)?.get("start")) },
+                periodEnds = periods.map { JsonCodec.asTrimmedString(JsonCodec.asMap(it)?.get("end")) },
                 noClassDates = noClassDates,
                 dateOverrides = dateOverrides,
                 courses = courses,
             )
         }
     } catch (_: Exception) { null }
-
-    private fun JSONObject.optIntOrNull(key: String): Int? = if (has(key) && !isNull(key)) getInt(key) else null
 
     private fun parseTimeOrNull(value: String): LocalTime? = try { LocalTime.parse(value) } catch (_: Exception) { null }
 
