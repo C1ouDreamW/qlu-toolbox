@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import {
   FolderOpen, Monitor, Moon, Sun, RefreshCw, Shield, Database, Trash2,
   ExternalLink, Save,
   CalendarDays, Home, History,
 } from 'lucide-vue-next'
+import BaseModal from '@/components/BaseModal.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { appStore } from '@/store'
 import type { BootstrapData, Settings } from '@/types'
@@ -13,20 +14,30 @@ const props = defineProps<{ data: BootstrapData }>()
 const api = window.lumatile
 const emit = defineEmits<{ 'check-update': [] }>()
 const form = reactive<Settings>({ ...props.data.settings })
+const pendingClear = ref<'clearProfiles' | 'clearLogs' | null>(null)
+const clearing = ref(false)
 
 async function browse() {
   const selected = await window.lumatile.selectDirectory(form.default_output_dir)
   if (selected) form.default_output_dir = selected
 }
 async function save() { await appStore.saveSettings({ ...form }) }
-async function clear(kind: 'clearProfiles'|'clearLogs') {
+function clear(kind: 'clearProfiles' | 'clearLogs') {
+  pendingClear.value = kind
+}
+async function confirmClear() {
+  const kind = pendingClear.value
+  if (!kind || clearing.value) return
   const label = kind === 'clearProfiles' ? '教务登录状态' : '日志与缓存'
-  if (!confirm(`确定清除${label}吗？此操作无法撤销。`)) return
+  clearing.value = true
   try {
     await window.lumatile.invoke(kind)
+    pendingClear.value = null
     appStore.notify(`${label}已清除`, 'success')
   } catch (error) {
     appStore.notify(error instanceof Error ? error.message : String(error), 'error')
+  } finally {
+    clearing.value = false
   }
 }
 function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'profiles') {
@@ -63,6 +74,19 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
     </section>
 
     <section class="settings-section"><div class="settings-title"><RefreshCw :size="20" /><div><h2>软件更新</h2><p>当前版本 v{{ data.version }}</p></div></div><button class="secondary-button" @click="emit('check-update')"><RefreshCw :size="16" /> 前往官网下载</button></section>
+
+    <BaseModal
+      v-if="pendingClear"
+      :title="pendingClear === 'clearProfiles' ? '清除教务登录状态' : '清除日志与缓存'"
+      dismissible
+      @close="pendingClear = null"
+    >
+      <p class="modal-lead">确定清除{{ pendingClear === 'clearProfiles' ? '教务登录状态' : '日志与缓存' }}吗？此操作无法撤销。</p>
+      <div class="modal-actions">
+        <button class="secondary-button" :disabled="clearing" @click="pendingClear = null">取消</button>
+        <button class="danger-ghost" :disabled="clearing" @click="confirmClear"><Trash2 :size="15" /> 确认清除</button>
+      </div>
+    </BaseModal>
 
   </div>
 </template>
