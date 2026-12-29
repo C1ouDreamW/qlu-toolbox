@@ -301,3 +301,71 @@ export interface ScheduleImportSource {
   dom?: QluScheduleDomPayload
   api?: QluScheduleApiPayload
 }
+
+export interface AcademicSummaryCounts {
+  planTotal?: number
+  planPassed?: number
+  planFailed?: number
+  planUntaken?: number
+  planInProgress?: number
+  outsidePassed?: number
+  outsideFailed?: number
+}
+
+export interface AcademicProgressCourseRaw {
+  code: string
+  name: string
+  credit: number
+  hours: string
+  statusCode: string
+  score: string
+  maxScore: string
+  makeupScore: string
+  retakeScore: string
+  gradePoint: string
+  termYear: string
+  termSemester: string
+  nature: string
+  category: string
+  groupName: string
+  inPlan: string
+  suggestedYear: string
+  suggestedSemester: string
+}
+
+export interface AcademicInnovationItemRaw {
+  code: string
+  name: string
+  credit: number
+  statusCode: string
+  score: string
+  termYear: string
+  termSemester: string
+  category: string
+  note: string
+}
+
+export interface AcademicProgressNodeRaw {
+  id: string
+  parentId: string | null
+  label: string
+  relationCode: string
+  courseAttr: string
+  isLeaf: boolean
+  requiredCredits: number | null
+  earnedCredits: number | null
+  passedFlag: boolean | null
+  courseGroups: string[]
+  courses: AcademicProgressCourseRaw[]
+}
+
+export interface AcademicProgressCapture {
+  schemaVersion: 2
+  generatedAt: string
+  capturedAt: string
+  summaryCounts?: AcademicSummaryCounts
+  nodes: AcademicProgressNodeRaw[]
+  outsideCourses: AcademicProgressCourseRaw[]
+  innovationItems: AcademicInnovationItemRaw[]
+  warnings: string[]
+}
