@@ -1,4 +1,7 @@
-use crate::identity::{AppPaths, BuildInfo};
+use crate::{
+    crypto::CryptoBox,
+    identity::{AppPaths, BuildInfo},
+};
 use chrono::{Local, SecondsFormat, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -14,8 +17,38 @@ use uuid::Uuid;
 const MAX_SCHEDULE_BYTES: usize = 2 * 1024 * 1024;
 const CREDIT_DEFAULTS: &str =
     include_str!("../../../../packages/academic-core/src/credit-defaults.json");
+const ALLOWED_GRADE_FIELDS: &[&str] = &[
+    "kch",
+    "kcbh",
+    "kcmc",
+    "xf",
+    "cj",
+    "zcjmc",
+    "xmcj",
+    "cjsfzf",
+    "kclbmc",
+    "kcflmc",
+    "kcbdlbmc",
+    "kcxzmc",
+    "kclb",
+    "kcfl",
+    "kcxz",
+    "kclbdm",
+    "xnm",
+    "xnmmc",
+    "xqm",
+    "xqmmc",
+];
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, bytes, false)
+}
+
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, bytes, true)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -25,6 +58,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .prefix(".lumatile-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
@@ -33,6 +75,27 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?)
+}
+
+pub fn atomic_encrypted_json(
+    crypto: &CryptoBox,
+    path: &Path,
+    purpose: &str,
+    value: &impl Serialize,
+) -> io::Result<()> {
+    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
+    let encrypted = crypto.encrypt(purpose, &plaintext)?;
+    atomic_write_private(path, &encrypted)
+}
+
+pub fn backup_broken(path: &Path) -> io::Result<()> {
+    let mut filename = path.as_os_str().to_owned();
+    filename.push(".broken");
+    let original = PathBuf::from(&filename);
+    if original.try_exists()? {
+        filename.push(format!(".{}", Uuid::new_v4()));
+    }
+    fs::rename(path, PathBuf::from(filename))
 }
 
 pub fn load_json<T>(
@@ -47,16 +110,76 @@ pub fn load_json<T>(
     match serde_json::from_slice(&bytes).and_then(decode) {
         Ok(value) => Ok(Some(value)),
         Err(_) => {
-            let mut filename = path.as_os_str().to_owned();
-            filename.push(".broken");
-            let original = PathBuf::from(&filename);
-            if original.try_exists()? {
-                filename.push(format!(".{}", Uuid::new_v4()));
-            }
-            fs::rename(path, PathBuf::from(filename))?;
+            backup_broken(path)?;
             Ok(None)
         }
     }
+}
+
+pub fn load_encrypted_json<T: Serialize>(
+    crypto: &CryptoBox,
+    path: &Path,
+    purpose: &str,
+    decode: impl FnOnce(Value) -> serde_json::Result<T>,
+) -> io::Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if CryptoBox::is_encrypted(&bytes) {
+        let Ok(plaintext) = crypto.decrypt(purpose, &bytes) else {
+            backup_broken(path)?;
+            return Ok(None);
+        };
+        return match serde_json::from_slice(&plaintext).and_then(decode) {
+            Ok(value) => Ok(Some(value)),
+            Err(_) => {
+                backup_broken(path)?;
+                Ok(None)
+            }
+        };
+    }
+    // 平滑迁移旧版明文 JSON（兼容可选 UTF-8 BOM）。
+    let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let looks_json = trimmed
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| matches!(byte, b'{' | b'['));
+    if !looks_json {
+        backup_broken(path)?;
+        return Ok(None);
+    }
+    match serde_json::from_slice(trimmed).and_then(decode) {
+        Ok(value) => {
+            atomic_encrypted_json(crypto, path, purpose, &value)?;
+            Ok(Some(value))
+        }
+        Err(_) => {
+            backup_broken(path)?;
+            Ok(None)
+        }
+    }
+}
+
+/// 裁剪学分成绩快照，仅保留学分统计必需的 20 个字段，移除学号、姓名、班级等个人身份字段。
+pub fn sanitize_grade_items(items: &[Map<String, Value>]) -> Vec<Map<String, Value>> {
+    items
+        .iter()
+        .map(|item| {
+            let mut clean = Map::new();
+            for &field in ALLOWED_GRADE_FIELDS {
+                if let Some(value) = item.get(field) {
+                    clean.insert(field.to_string(), value.clone());
+                }
+            }
+            clean
+        })
+        .collect()
+}
+
+fn default_school_fetch_channel() -> String {
+    "auto".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +188,8 @@ pub struct Settings {
     pub welcome_accepted: bool,
     pub default_output_dir: String,
     pub keep_login_state: bool,
+    #[serde(default = "default_school_fetch_channel")]
+    pub school_fetch_channel: String,
     pub theme: String,
     pub check_updates: bool,
     pub anonymous_stats: bool,
@@ -76,6 +201,9 @@ impl Settings {
         if self.default_output_dir.is_empty() {
             self.default_output_dir
                 .clone_from(&defaults.default_output_dir);
+        }
+        if !matches!(self.school_fetch_channel.as_str(), "auto" | "webview") {
+            self.school_fetch_channel = "auto".into();
         }
         if !matches!(self.theme.as_str(), "light" | "dark" | "system") {
             self.theme = "light".into();
@@ -113,6 +241,7 @@ impl SettingsStore {
                 schema_version: 1,
                 welcome_accepted: false,
                 keep_login_state: true,
+                school_fetch_channel: "auto".into(),
                 theme: "light".into(),
                 default_output_dir: downloads
                     .map(|path| path.to_string_lossy().into_owned())
@@ -159,17 +288,19 @@ struct ScheduleFile {
 
 pub struct ScheduleStore {
     pub path: PathBuf,
+    crypto: CryptoBox,
 }
 
 impl ScheduleStore {
-    pub fn new(paths: &AppPaths) -> Self {
+    pub fn new(paths: &AppPaths, crypto: CryptoBox) -> Self {
         Self {
             path: paths.data_dir.join("schedules.json"),
+            crypto,
         }
     }
 
     pub fn list(&self) -> io::Result<Vec<ScheduleRecord>> {
-        let file = load_json(&self.path, |document| {
+        let file = load_encrypted_json(&self.crypto, &self.path, "schedules", |document| {
             let file: ScheduleFile = serde_json::from_value(document)?;
             if file.schema_version != 1 || file.schedules.iter().any(|row| row.id.is_empty()) {
                 return Err(serde::de::Error::custom("课表存储结构无效"));
@@ -255,8 +386,10 @@ impl ScheduleStore {
     }
 
     fn write(&self, schedules: Vec<ScheduleRecord>) -> io::Result<()> {
-        atomic_json(
+        atomic_encrypted_json(
+            &self.crypto,
             &self.path,
+            "schedules",
             &ScheduleFile {
                 schema_version: 1,
                 schedules,
@@ -278,14 +411,17 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[derive(Clone)]
 pub struct CreditRulesStore {
     pub directory: PathBuf,
+    crypto: CryptoBox,
 }
 
 impl CreditRulesStore {
-    pub fn new(paths: &AppPaths) -> Self {
+    pub fn new(paths: &AppPaths, crypto: CryptoBox) -> Self {
         Self {
             directory: paths.data_dir.join("credit-report"),
+            crypto,
         }
     }
 
@@ -312,7 +448,44 @@ impl CreditRulesStore {
     }
 
     pub fn plan_draft(&self) -> io::Result<Option<Value>> {
-        load_json(&self.directory.join("plan_snapshot.json"), require_object)
+        load_encrypted_json(
+            &self.crypto,
+            &self.directory.join("plan_snapshot.json"),
+            "credit-plan-snapshot",
+            require_object,
+        )
+    }
+
+    pub fn save_plan_snapshot(&self, snapshot: &Value) -> io::Result<()> {
+        atomic_encrypted_json(
+            &self.crypto,
+            &self.directory.join("plan_snapshot.json"),
+            "credit-plan-snapshot",
+            snapshot,
+        )
+    }
+
+    pub fn save_grades_snapshot(&self, items: &[Map<String, Value>]) -> io::Result<Vec<Map<String, Value>>> {
+        let sanitized = sanitize_grade_items(items);
+        atomic_encrypted_json(
+            &self.crypto,
+            &self.directory.join("grades_snapshot.json"),
+            "credit-grades-snapshot",
+            &sanitized,
+        )?;
+        Ok(sanitized)
+    }
+
+    pub fn grades_snapshot(&self) -> io::Result<Option<Vec<Map<String, Value>>>> {
+        load_encrypted_json(
+            &self.crypto,
+            &self.directory.join("grades_snapshot.json"),
+            "credit-grades-snapshot",
+            |value| {
+                let raw: Vec<Map<String, Value>> = serde_json::from_value(value)?;
+                Ok(sanitize_grade_items(&raw))
+            },
+        )
     }
 }
 
@@ -497,6 +670,7 @@ mod tests {
                 default_output_dir: "/synthetic".into(),
                 theme: "light".into(),
                 keep_login_state: true,
+                school_fetch_channel: "auto".into(),
                 check_updates: true,
                 anonymous_stats: true,
                 start_page: "home".into(),
@@ -505,12 +679,23 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.theme, "dark");
         assert!(!loaded.keep_login_state);
+        assert_eq!(loaded.school_fetch_channel, "auto");
         assert_eq!(loaded.default_output_dir, "/synthetic");
         let saved = store
-            .save(serde_json::from_value(json!({"welcome_accepted": true})).unwrap())
+            .save(
+                serde_json::from_value(
+                    json!({"welcome_accepted": true, "school_fetch_channel": "webview"}),
+                )
+                .unwrap(),
+            )
             .unwrap();
         assert!(saved.welcome_accepted);
         assert!(!saved.keep_login_state);
+        assert_eq!(saved.school_fetch_channel, "webview");
+        let normalized = store
+            .save(serde_json::from_value(json!({"school_fetch_channel": "invalid"})).unwrap())
+            .unwrap();
+        assert_eq!(normalized.school_fetch_channel, "auto");
         assert!(!fs::read_to_string(&path)
             .unwrap()
             .contains("preferred_browser"));
@@ -531,10 +716,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_schedules_preserve_payload_and_active_order() {
+    fn legacy_schedules_migrate_to_encrypted_format_and_backup_corrupted_ciphertext() {
         let root = TempDir::new().unwrap();
-        let store = ScheduleStore::new(&paths(&root));
-        let payload = r#"{"schemaVersion":1,"courses":[]}"#;
+        let paths = paths(&root);
+        let crypto = CryptoBox::for_test(&paths.config_dir, "student.qlu.toolbox.debug");
+        let store = ScheduleStore::new(&paths, crypto.clone());
+        let payload = r#"{"schemaVersion":1,"courses":[{"name":"合成高数"}]}"#;
         atomic_json(
             &store.path,
             &json!({
@@ -545,33 +732,84 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(!CryptoBox::is_encrypted(&fs::read(&store.path).unwrap()));
         assert_eq!(store.list().unwrap()[0].payload, payload);
+        let migrated_bytes = fs::read(&store.path).unwrap();
+        assert!(CryptoBox::is_encrypted(&migrated_bytes));
+        assert!(!String::from_utf8_lossy(&migrated_bytes).contains("合成高数"));
+
         store.save("new", "新课表", payload.into(), true).unwrap();
         assert_eq!(store.list().unwrap()[0].id, "new");
+        let saved_bytes = fs::read(&store.path).unwrap();
+        assert!(CryptoBox::is_encrypted(&saved_bytes));
+        assert!(!String::from_utf8_lossy(&saved_bytes).contains("新课表"));
         store.activate("old").unwrap();
         store.delete("old").unwrap();
         assert!(store.list().unwrap()[0].is_active);
         assert!(store.save("bad", "无效", "{}".into(), true).is_err());
-        fs::write(&store.path, b"[]").unwrap();
+
+        let mut corrupted = fs::read(&store.path).unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xff;
+        fs::write(&store.path, &corrupted).unwrap();
         assert!(store.list().unwrap().is_empty());
         assert_eq!(
             fs::read(store.path.with_extension("json.broken")).unwrap(),
-            b"[]"
+            corrupted
         );
+
+        fs::write(&store.path, b"[]").unwrap();
+        assert!(store.list().unwrap().is_empty());
     }
 
     #[test]
-    fn legacy_credit_rules_use_existing_directory_and_keep_plan_snapshot() {
+    fn legacy_credit_rules_stay_plain_while_snapshots_encrypt_and_strip_pii() {
         let root = TempDir::new().unwrap();
-        let store = CreditRulesStore::new(&paths(&root));
+        let paths = paths(&root);
+        let crypto = CryptoBox::for_test(&paths.config_dir, "student.qlu.toolbox.debug");
+        let store = CreditRulesStore::new(&paths, crypto);
         let path = store.directory.join("rules.json");
         let sample = json!({"schema_version": 1, "art_major": true, "total_required": 11.5});
         atomic_json(&path, &sample).unwrap();
         assert_eq!(store.load().unwrap(), sample);
-        let plan = json!({"plan": null, "course_map": {}, "items": []});
-        atomic_json(&store.directory.join("plan_snapshot.json"), &plan).unwrap();
+
+        let plan_path = store.directory.join("plan_snapshot.json");
+        let plan = json!({"plan": null, "course_map": {}, "items": [{"kcmc": "合成通识课"}]});
+        atomic_json(&plan_path, &plan).unwrap();
         assert_eq!(store.plan_draft().unwrap(), Some(plan.clone()));
+        let plan_bytes = fs::read(&plan_path).unwrap();
+        assert!(CryptoBox::is_encrypted(&plan_bytes));
+        assert!(!String::from_utf8_lossy(&plan_bytes).contains("合成通识课"));
+
+        let grades_path = store.directory.join("grades_snapshot.json");
+        let raw_item: Map<String, Value> = serde_json::from_value(json!({
+            "kch": "C001", "kcbh": "CB001", "kcmc": "合成艺术鉴赏", "xf": "2",
+            "cj": "92", "zcjmc": "92", "xmcj": "92", "cjsfzf": "否",
+            "kclbmc": "公选", "kcflmc": "人文", "kcbdlbmc": "通识", "kcxzmc": "通识选修",
+            "kclb": "G", "kcfl": "R", "kcxz": "X", "kclbdm": "10",
+            "xnm": "2025", "xnmmc": "2025-2026", "xqm": "3", "xqmmc": "1",
+            "xh": "2024000001", "xm": "测试姓名", "bj": "计科2401", "jgmc": "计算机学院",
+            "jg_id": "JG1", "njdm_id": "2024", "zyh_id": "ZY1"
+        }))
+        .unwrap();
+        atomic_json(&grades_path, &vec![raw_item.clone()]).unwrap();
+        let migrated_grades = store.grades_snapshot().unwrap().unwrap();
+        assert_eq!(migrated_grades.len(), 1);
+        assert_eq!(migrated_grades[0].len(), ALLOWED_GRADE_FIELDS.len());
+        for forbidden in ["xh", "xm", "bj", "jgmc", "jg_id", "njdm_id", "zyh_id"] {
+            assert!(!migrated_grades[0].contains_key(forbidden), "{forbidden}");
+        }
+        let encrypted_grades = fs::read(&grades_path).unwrap();
+        assert!(CryptoBox::is_encrypted(&encrypted_grades));
+        assert!(!String::from_utf8_lossy(&encrypted_grades).contains("2024000001"));
+        assert!(!String::from_utf8_lossy(&encrypted_grades).contains("合成艺术鉴赏"));
+
+        let saved_sanitized = store.save_grades_snapshot(&[raw_item]).unwrap();
+        assert!(!saved_sanitized[0].contains_key("xh"));
+        assert_eq!(saved_sanitized[0]["kcmc"], json!("合成艺术鉴赏"));
+
         store.save(json!({"art_major": false})).unwrap();
+        assert!(!CryptoBox::is_encrypted(&fs::read(&path).unwrap()));
         fs::write(&path, b"{noop").unwrap();
         assert_eq!(store.load().unwrap()["art_major"], false);
         assert_eq!(

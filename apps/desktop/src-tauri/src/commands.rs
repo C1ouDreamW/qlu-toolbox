@@ -1,6 +1,8 @@
 use crate::{
+    crypto::CryptoBox,
     identity::{AppPaths, BuildInfo},
-    school_window::{self, GradeOptions, Request},
+    school_window::{self, GradeOptions, Request, ScheduleOptions},
+    session_vault::SessionVault,
     storage::{self, CreditRulesStore, ScheduleStore, SettingsStore, TaskStore},
     workbook,
 };
@@ -15,6 +17,8 @@ use tauri::{utils::config::Color, Manager, State, Theme, Url, WebviewWindow};
 pub struct Desktop {
     pub paths: AppPaths,
     pub info: BuildInfo,
+    crypto: CryptoBox,
+    vault: SessionVault,
     settings: SettingsStore,
     schedules: ScheduleStore,
     tasks: TaskStore,
@@ -24,13 +28,25 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(paths: AppPaths, info: BuildInfo, rehearsal: bool) -> io::Result<Self> {
+        let crypto = CryptoBox::open(&paths, &info, rehearsal)?;
+        let vault = SessionVault::new(&paths, crypto.clone());
         let settings = SettingsStore::new(&paths, &info);
-        let schedules = ScheduleStore::new(&paths);
+        let schedules = ScheduleStore::new(&paths, crypto.clone());
         let tasks = TaskStore::open(&paths)?;
-        let credit_rules = CreditRulesStore::new(&paths);
+        let credit_rules = CreditRulesStore::new(&paths, crypto.clone());
+        if !rehearsal {
+            let keep_login = settings.load().map(|s| s.keep_login_state).unwrap_or(false);
+            let _ = vault.set_enabled(keep_login);
+            // 主动迁移旧版明文课表、培养方案与成绩快照（同时剥离 grades_snapshot 中的个人身份字段）。
+            let _ = schedules.list();
+            let _ = credit_rules.plan_draft();
+            let _ = credit_rules.grades_snapshot();
+        }
         Ok(Self {
             paths,
             info,
+            crypto,
+            vault,
             settings,
             schedules,
             tasks,
@@ -84,7 +100,24 @@ pub fn desktop_invoke(
             }
             Ok(data)
         }
-        "saveSettings" => response(state.settings.save(parse(params)?)),
+        "saveSettings" => {
+            let settings = state.settings.save(parse(params)?).map_err(err)?;
+            if !state.rehearsal {
+                state
+                    .vault
+                    .set_enabled(settings.keep_login_state)
+                    .map_err(err)?;
+                if !settings.keep_login_state {
+                    let app_handle = window.app_handle().clone();
+                    let profile_dir = state.paths.profile_dir.clone();
+                    let vault_path = state.vault.path.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = school_window::clear_login(app_handle, profile_dir, vault_path).await;
+                    });
+                }
+            }
+            response(Ok::<_, io::Error>(settings))
+        }
         "listSchedules" => response(state.schedules.list()),
         "saveSchedule" => {
             #[derive(Deserialize)]
@@ -128,6 +161,10 @@ pub fn desktop_invoke(
             )
         }
         "startGradeExport" | "startScheduleImport" | "startCreditReport" => {
+            let requested_channel = params["channel"]
+                .as_str()
+                .filter(|v| matches!(*v, "auto" | "webview"))
+                .map(str::to_owned);
             let request = match method {
                 "startGradeExport" => {
                     let options: GradeOptions = parse(params)?;
@@ -136,16 +173,30 @@ pub fn desktop_invoke(
                     }
                     Request::Grade(options)
                 }
-                "startScheduleImport" => Request::Schedule,
+                "startScheduleImport" => {
+                    let options: ScheduleOptions = if params.is_null() {
+                        ScheduleOptions::default()
+                    } else {
+                        parse(params)?
+                    };
+                    Request::Schedule(options)
+                }
                 _ => Request::Credit,
             };
             let settings = state.settings.load().map_err(err)?;
-            let task_id = school_window::start(
+            let keep_login = settings.keep_login_state && !state.rehearsal;
+            let channel = requested_channel
+                .as_deref()
+                .unwrap_or(settings.school_fetch_channel.as_str());
+            let task_id = school_window::start_task(
                 window.app_handle(),
                 &state.paths,
                 state.tasks.clone(),
+                state.vault.clone(),
+                state.crypto.clone(),
                 request,
-                settings.keep_login_state && !state.rehearsal,
+                keep_login,
+                channel,
             )?;
             Ok(json!({"taskId": task_id}))
         }
@@ -155,9 +206,14 @@ pub fn desktop_invoke(
                 "scheduleCommand" => "scheduleImport",
                 _ => "creditReport",
             };
-            response(school_window::command(event, string(&params, "command")?))
+            response(school_window::command(
+                window.app_handle(),
+                event,
+                string(&params, "command")?,
+            ))
         }
         "finishCreditAnalysis" => response(school_window::credit_analysis_finished(
+            window.app_handle(),
             string(&params, "taskId")?,
             params["success"].as_bool().ok_or("统计终态无效")?,
         )),
@@ -261,7 +317,12 @@ pub async fn clear_school_login(
     if state.rehearsal {
         return Ok(());
     }
-    school_window::clear_login(window.app_handle().clone(), state.paths.profile_dir.clone()).await
+    school_window::clear_login(
+        window.app_handle().clone(),
+        state.paths.profile_dir.clone(),
+        state.vault.path.clone(),
+    )
+    .await
 }
 
 #[tauri::command]

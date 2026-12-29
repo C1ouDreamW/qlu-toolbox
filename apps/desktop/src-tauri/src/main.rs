@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod crypto;
 mod identity;
 mod network;
+mod school_api;
 mod school_window;
+mod session_vault;
 mod storage;
 mod workbook;
 
@@ -120,7 +123,7 @@ fn start_school_rehearsal(
         .tempdir()?;
     let paths = AppPaths::from_roots(temp.path().into(), temp.path().into(), "test");
     let request = match (mode, args) {
-        ("schedule", []) => school_window::Request::Schedule,
+        ("schedule", []) => school_window::Request::Schedule(school_window::ScheduleOptions::default()),
         ("credit", []) => school_window::Request::Credit,
         ("grade", [academic_year, semester]) => {
             school_window::Request::Grade(school_window::GradeOptions {
@@ -136,7 +139,10 @@ fn start_school_rehearsal(
         }
     };
     let task_store = storage::TaskStore::open(&paths)?;
-    school_window::start(app.handle(), &paths, task_store, request, false)?;
+    let info = BuildInfo::load()?;
+    let crypto = crypto::CryptoBox::open(&paths, &info, true)?;
+    let vault = session_vault::SessionVault::new(&paths, crypto.clone());
+    school_window::start(app.handle(), &paths, task_store, vault, crypto, request, false)?;
     app.manage(temp);
     Ok(())
 }

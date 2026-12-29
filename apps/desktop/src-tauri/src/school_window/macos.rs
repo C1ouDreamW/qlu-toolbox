@@ -2,31 +2,35 @@ use super::{
     navigation_allowed, school_origin, transfer::MAX_MESSAGE_BYTES, valid_download_length,
     NativeEvent, DOWNLOAD_FAILED, DOWNLOAD_SIZE_ERROR, SESSION,
 };
-use crate::workbook::MAX_WORKBOOK_BYTES;
+use crate::{
+    session_vault::{normalize_allowed_domain, SessionVault, StoredCookie},
+    workbook::MAX_WORKBOOK_BYTES,
+};
+use chrono::Utc;
 use objc2::{
     define_class, msg_send,
     rc::Retained,
-    runtime::{NSObject, ProtocolObject},
+    runtime::{AnyObject, NSObject, ProtocolObject},
     DeclaredClass, MainThreadMarker, MainThreadOnly, Message,
 };
 use objc2_foundation::{
-    ns_string, NSObjectProtocol, NSProgressReporting, NSRunLoop, NSRunLoopCommonModes, NSString,
-    NSTimer, NSUUID,
-};
-use objc2_foundation::{NSData, NSError, NSURLResponse, NSURL};
-use objc2_web_kit::{
-    WKDownload, WKDownloadDelegate, WKDownloadRedirectPolicy, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKWebView,
+    ns_string, NSArray, NSDate, NSDictionary, NSError, NSHTTPCookie, NSHTTPCookieDomain,
+    NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookiePropertyKey,
+    NSHTTPCookieSameSiteLax, NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict,
+    NSHTTPCookieSecure, NSHTTPCookieValue, NSObjectProtocol, NSProgressReporting, NSRunLoop,
+    NSRunLoopCommonModes, NSString, NSTimer, NSData, NSURLResponse, NSURL, NSUUID,
 };
 use objc2_web_kit::{
-    WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebViewConfiguration,
-    WKWebsiteDataStore,
+    WKDownload, WKDownloadDelegate, WKDownloadRedirectPolicy, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
+    WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     ptr::NonNull,
+    rc::Rc,
     sync::mpsc::SyncSender,
 };
 use tauri::Url;
@@ -383,6 +387,201 @@ pub(super) fn install_navigation(
             .setNavigationDelegate(Some(ProtocolObject::from_ref(&*handler)));
         Ok(handler)
     }
+}
+
+pub(super) fn inject_cookies_and_notify(
+    view: &wry::WebView,
+    cookies: &[StoredCookie],
+    events: SyncSender<NativeEvent>,
+    session_id: Uuid,
+) {
+    use wry::WebViewExtMacOS;
+
+    let ns_cookies: Vec<Retained<NSHTTPCookie>> = cookies
+        .iter()
+        .filter_map(stored_to_ns_cookie)
+        .collect();
+    if ns_cookies.is_empty() {
+        let _ = events.try_send(NativeEvent::CookiesReady(session_id));
+        return;
+    }
+    let store = unsafe { view.webview().configuration().websiteDataStore().httpCookieStore() };
+    let remaining = Rc::new(Cell::new(ns_cookies.len()));
+    for cookie in ns_cookies {
+        let remaining = Rc::clone(&remaining);
+        let events = events.clone();
+        let done = block2::RcBlock::new(move || {
+            let left = remaining.get().saturating_sub(1);
+            remaining.set(left);
+            if left == 0 {
+                let _ = events.try_send(NativeEvent::CookiesReady(session_id));
+            }
+        });
+        unsafe {
+            store.setCookie_completionHandler(&cookie, Some(&done));
+        }
+    }
+}
+
+pub(super) fn capture_cookies(
+    view: &wry::WebView,
+    vault: SessionVault,
+    vault_epoch: u64,
+    on_done: impl FnOnce() + 'static,
+) {
+    use wry::WebViewExtMacOS;
+
+    let store = unsafe { view.webview().configuration().websiteDataStore().httpCookieStore() };
+    let on_done = RefCell::new(Some(on_done));
+    let handler = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+        let now = Utc::now().timestamp();
+        let list = unsafe { cookies.as_ref() };
+        let mut collected = Vec::new();
+        for index in 0..list.count() {
+            let cookie = list.objectAtIndex(index);
+            if let Some(stored) = ns_cookie_to_stored(&cookie, now) {
+                collected.push(stored);
+            }
+        }
+        if !collected.is_empty() {
+            let _ = vault.merge_and_save_if_epoch(collected, vault_epoch);
+        }
+        if let Some(callback) = on_done.borrow_mut().take() {
+            callback();
+        }
+    });
+    unsafe {
+        store.getAllCookies(&handler);
+    }
+}
+
+fn stored_to_ns_cookie(cookie: &StoredCookie) -> Option<Retained<NSHTTPCookie>> {
+    let domain = normalize_allowed_domain(&cookie.domain)?;
+    if cookie.name.is_empty()
+        || cookie.name.chars().any(|c| matches!(c, '\r' | '\n' | ';' | '='))
+        || cookie.value.chars().any(|c| matches!(c, '\r' | '\n'))
+        || cookie.path.chars().any(|c| matches!(c, '\r' | '\n' | ';'))
+    {
+        return None;
+    }
+    let path = if cookie.path.starts_with('/') {
+        cookie.path.as_str()
+    } else {
+        "/"
+    };
+    let mut header = format!("{}={}; Domain={}; Path={}", cookie.name, cookie.value, domain, path);
+    if cookie.http_only {
+        header.push_str("; HttpOnly");
+    }
+    if cookie.secure {
+        header.push_str("; Secure");
+    }
+    if let Some(ref same_site) = cookie.same_site {
+        match same_site.as_str() {
+            "strict" => header.push_str("; SameSite=Strict"),
+            "lax" => header.push_str("; SameSite=Lax"),
+            "none" => header.push_str("; SameSite=None"),
+            _ => {}
+        }
+    }
+    if !cookie.is_session {
+        if let Some(expires_at) = cookie.expires_at {
+            if let Some(dt) = chrono::DateTime::from_timestamp(expires_at, 0) {
+                header.push_str(&format!("; Expires={}", dt.format("%a, %d %b %Y %H:%M:%S GMT")));
+            }
+        }
+    }
+    let url_str = format!("https://{domain}{path}");
+    if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url_str)) {
+        let keys = [ns_string!("Set-Cookie")];
+        let val = NSString::from_str(&header);
+        let vals = [&*val];
+        let dict = NSDictionary::from_slices(&keys, &vals);
+        let parsed = NSHTTPCookie::cookiesWithResponseHeaderFields_forURL(&dict, &ns_url);
+        if parsed.count() > 0 {
+            return Some(parsed.objectAtIndex(0));
+        }
+    }
+    // 回退到字典构造路径（不携带 HttpOnly，因为 NSHTTPCookiePropertyKey 未公开对应常量）。
+    unsafe {
+        let mut keys: Vec<&NSHTTPCookiePropertyKey> = vec![
+            NSHTTPCookieDomain,
+            NSHTTPCookiePath,
+            NSHTTPCookieName,
+            NSHTTPCookieValue,
+        ];
+        let domain_s = NSString::from_str(domain);
+        let path_s = NSString::from_str(path);
+        let name_s = NSString::from_str(&cookie.name);
+        let val_s = NSString::from_str(&cookie.value);
+        let mut objs: Vec<Retained<AnyObject>> = vec![
+            Retained::cast_unchecked(domain_s),
+            Retained::cast_unchecked(path_s),
+            Retained::cast_unchecked(name_s),
+            Retained::cast_unchecked(val_s),
+        ];
+        if cookie.secure {
+            keys.push(NSHTTPCookieSecure);
+            objs.push(Retained::cast_unchecked(NSString::from_str("TRUE")));
+        }
+        if !cookie.is_session {
+            if let Some(expires_at) = cookie.expires_at {
+                keys.push(NSHTTPCookieExpires);
+                let date = NSDate::dateWithTimeIntervalSince1970(expires_at as f64);
+                objs.push(Retained::cast_unchecked(date));
+            }
+        }
+        if let Some(ref same_site) = cookie.same_site {
+            if same_site == "strict" {
+                keys.push(NSHTTPCookieSameSitePolicy);
+                objs.push(Retained::cast_unchecked(NSHTTPCookieSameSiteStrict.retain()));
+            } else if same_site == "lax" {
+                keys.push(NSHTTPCookieSameSitePolicy);
+                objs.push(Retained::cast_unchecked(NSHTTPCookieSameSiteLax.retain()));
+            }
+        }
+        let obj_refs: Vec<&AnyObject> = objs.iter().map(|item| &**item).collect();
+        let props = NSDictionary::from_slices(&keys, &obj_refs);
+        NSHTTPCookie::cookieWithProperties(&props)
+    }
+}
+
+fn ns_cookie_to_stored(cookie: &NSHTTPCookie, now: i64) -> Option<StoredCookie> {
+    let domain = normalize_allowed_domain(&cookie.domain().to_string())?;
+    let name = cookie.name().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let value = cookie.value().to_string();
+    let raw_path = cookie.path().to_string();
+    let path = if raw_path.starts_with('/') {
+        raw_path
+    } else {
+        "/".into()
+    };
+    let is_session = cookie.isSessionOnly();
+    let expires_at = if is_session {
+        None
+    } else {
+        cookie
+            .expiresDate()
+            .map(|date| date.timeIntervalSince1970() as i64)
+    };
+    let same_site = cookie
+        .sameSitePolicy()
+        .map(|policy| policy.to_string().to_ascii_lowercase());
+    Some(StoredCookie {
+        name,
+        value,
+        domain: domain.to_string(),
+        path,
+        http_only: cookie.isHTTPOnly(),
+        secure: cookie.isSecure(),
+        same_site,
+        is_session,
+        expires_at,
+        captured_at: now,
+    })
 }
 
 fn native_url(value: Option<Retained<NSURL>>) -> Option<Url> {

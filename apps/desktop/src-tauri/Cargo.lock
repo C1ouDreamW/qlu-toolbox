@@ -2091,8 +2091,10 @@ dependencies = [
  "objc2-web-kit",
  "open",
  "os_info",
+ "regex",
  "reqwest 0.12.28",
  "rfd",
+ "ring",
  "rusqlite",
  "semver",
  "serde",
@@ -2107,6 +2109,7 @@ dependencies = [
  "webview2-com",
  "windows",
  "wry",
+ "zeroize",
  "zip",
 ]
 

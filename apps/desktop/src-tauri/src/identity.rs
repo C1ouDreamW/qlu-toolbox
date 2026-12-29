@@ -191,6 +191,15 @@ impl AppPaths {
             data_dir,
         }
     }
+
+    pub(crate) fn clone_paths(&self) -> Self {
+        Self {
+            config_dir: self.config_dir.clone(),
+            data_dir: self.data_dir.clone(),
+            log_dir: self.log_dir.clone(),
+            profile_dir: self.profile_dir.clone(),
+        }
+    }
 }
 
 pub fn bridge_version(input: &str) -> Result<Option<String>, &'static str> {

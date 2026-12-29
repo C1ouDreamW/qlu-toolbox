@@ -7,7 +7,10 @@ mod webkit_eval;
 mod windows;
 
 use crate::{
+    crypto::CryptoBox,
     identity::AppPaths,
+    school_api::{self, ApiOutcome, CancelHandle},
+    session_vault::SessionVault,
     storage::{CreditRulesStore, TaskEnd, TaskStore},
     workbook::{self, MAX_WORKBOOK_BYTES},
 };
@@ -19,7 +22,10 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, Url, Window, WindowBuilder, WindowEvent};
@@ -36,7 +42,7 @@ const SSO_ORIGIN: &str = "https://sso.qlu.edu.cn";
 const SCHEDULE_PATH: &str = "/jwglxt/kbcx/xskbcx_cxXskbcxIndex.html";
 const SCHEDULE_EXPORT_PATH: &str = "/jwglxt/kbcx/xskbcx_cxDcExcelXskb.html";
 const SCORE_PATH: &str = "/jwglxt/cjcx/cjcx_cxDgXscj.html";
-const GRADE_EXPORT_PATH: &str = "/jwglxt/cjcx/cjcx_dcXsKccjList.html";
+pub(crate) const GRADE_EXPORT_PATH: &str = "/jwglxt/cjcx/cjcx_dcXsKccjList.html";
 const PLAN_PATH: &str = "/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html";
 const SCHEDULE_SCRIPT: &str = include_str!("../../../../packages/school-web/qlu-schedule-dom.js");
 const SCHEDULE_EXPORT: &str =
@@ -48,7 +54,7 @@ const TRANSPORT: &str = include_str!("school_window/transport.js");
 const NETWORK_ERROR: &str = "访问教务超时，请检查校园网或学校 VPN 后重试";
 const DOWNLOAD_FAILED: &str = "教务下载未完成";
 const DOWNLOAD_SIZE_ERROR: &str = "教务下载为空或超过 20 MB 限制";
-const EXPORT_COLUMNS: [&str; 9] = [
+pub(crate) const EXPORT_COLUMNS: [&str; 9] = [
     "kcmc@课程名称",
     "xnmmc@学年",
     "xqmmc@学期",
@@ -62,9 +68,76 @@ const EXPORT_COLUMNS: [&str; 9] = [
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static PENDING_DROP: RefCell<Vec<(Uuid, WebView, Window)>> = const { RefCell::new(Vec::new()) };
+}
+static PENDING_DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn flush_pending_drops() {
+    let pending = PENDING_DROP.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    let removed = pending.len();
+    if removed > 0 {
+        PENDING_DROP_COUNT.fetch_sub(removed, Ordering::AcqRel);
+    }
+    for (_, view, window) in pending {
+        drop(view);
+        let _ = window.destroy();
+    }
 }
 
-#[derive(Debug, Deserialize)]
+fn drop_pending_by_id(drop_id: Uuid) {
+    if let Some((_, view, window)) = PENDING_DROP.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.iter()
+            .position(|(item_id, _, _)| *item_id == drop_id)
+            .map(|idx| list.remove(idx))
+    }) {
+        PENDING_DROP_COUNT.fetch_sub(1, Ordering::AcqRel);
+        drop(view);
+        let _ = window.destroy();
+    }
+}
+
+enum ActiveTask {
+    Api {
+        task_id: String,
+        event_name: &'static str,
+        cancel: CancelHandle,
+        awaiting_credit_analysis: bool,
+        task_store: TaskStore,
+        credit_dir: PathBuf,
+    },
+    WebView {
+        task_id: String,
+        event_name: &'static str,
+        task_store: TaskStore,
+    },
+}
+
+fn active_task() -> &'static Mutex<Option<ActiveTask>> {
+    static SLOT: OnceLock<Mutex<Option<ActiveTask>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn release_active_task(task_id: &str) {
+    if let Ok(mut guard) = active_task().lock() {
+        if guard.as_ref().is_some_and(|task| match task {
+            ActiveTask::Api { task_id: id, .. } | ActiveTask::WebView { task_id: id, .. } => {
+                id == task_id
+            }
+        }) {
+            guard.take();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleOptions {
+    pub academic_year: Option<String>,
+    pub semester: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GradeOptions {
     pub academic_year: String,
@@ -72,9 +145,10 @@ pub struct GradeOptions {
     pub output_dir: PathBuf,
 }
 
+#[derive(Clone)]
 pub enum Request {
     Grade(GradeOptions),
-    Schedule,
+    Schedule(ScheduleOptions),
     Credit,
 }
 
@@ -82,31 +156,66 @@ impl Request {
     fn metadata(&self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Grade(_) => ("grade-export", "分项成绩导出", "gradeExport"),
-            Self::Schedule => ("schedule-import", "导入教务课表", "scheduleImport"),
+            Self::Schedule(_) => ("schedule-import", "导入教务课表", "scheduleImport"),
             Self::Credit => ("credit-report", "学分修读情况", "creditReport"),
         }
     }
 
+    fn summary(&self) -> String {
+        let (_, title, _) = self.metadata();
+        match self {
+            Self::Grade(options) => format!(
+                "{} 第{}学期",
+                options.academic_year,
+                if options.semester == "3" { 1 } else { 2 }
+            ),
+            Self::Schedule(options) => match (&options.academic_year, &options.semester) {
+                (Some(year), Some(sem)) => {
+                    format!("{year} 第{}学期", if sem == "12" || sem == "2" { 2 } else { 1 })
+                }
+                _ => title.into(),
+            },
+            Self::Credit => title.into(),
+        }
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
-        if let Self::Grade(options) = self {
-            let (start, end) = options
-                .academic_year
-                .split_once('-')
-                .ok_or("学年格式无效")?;
-            if start.len() != 4
-                || !start.parse::<u32>().is_ok_and(|year| {
-                    (2000..=2100).contains(&year) && end == (year + 1).to_string()
-                })
-                || !matches!(options.semester.as_str(), "3" | "12")
-            {
-                return Err("学年或学期无效");
+        match self {
+            Self::Grade(options) => {
+                validate_academic_year(&options.academic_year)?;
+                if !matches!(options.semester.as_str(), "3" | "12") {
+                    return Err("学期无效");
+                }
+                if !options.output_dir.is_absolute() {
+                    return Err("请选择有效的保存位置");
+                }
             }
-            if !options.output_dir.is_absolute() {
-                return Err("请选择有效的保存位置");
+            Self::Schedule(options) => {
+                if let (Some(year), Some(sem)) = (&options.academic_year, &options.semester) {
+                    if !year.trim().is_empty() && !sem.trim().is_empty() {
+                        validate_academic_year(year)?;
+                        if !matches!(sem.as_str(), "3" | "12" | "1" | "2") {
+                            return Err("学期无效");
+                        }
+                    }
+                }
             }
+            Self::Credit => {}
         }
         Ok(())
     }
+}
+
+fn validate_academic_year(academic_year: &str) -> Result<(), &'static str> {
+    let (start, end) = academic_year.split_once('-').ok_or("学年格式无效")?;
+    if start.len() != 4
+        || !start
+            .parse::<u32>()
+            .is_ok_and(|year| (2000..=2100).contains(&year) && end == (year + 1).to_string())
+    {
+        return Err("学年无效");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,6 +266,9 @@ struct Session {
     temp: TempDir,
     task_store: TaskStore,
     credit_store: CreditRulesStore,
+    vault: SessionVault,
+    vault_epoch: u64,
+    keep_login: bool,
     credit_plan: Option<CreditCapture>,
     awaiting_credit_analysis: bool,
     grade_attempt: usize,
@@ -177,6 +289,8 @@ struct CreditCourse {
 }
 
 enum NativeEvent {
+    #[cfg(target_os = "macos")]
+    CookiesReady(Uuid),
     #[cfg(target_os = "windows")]
     Page(String),
     #[cfg(target_os = "macos")]
@@ -191,14 +305,361 @@ enum NativeEvent {
     Timeout(Uuid),
 }
 
+fn emit_task_event(app: &AppHandle, event_name: &'static str, task_id: &str, mut event: Value) {
+    let _ = app.emit_to(
+        tauri::EventTarget::webview_window("main"),
+        event_name,
+        json!({"taskId": task_id, "event": event}),
+    );
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|arg| arg == "--school-rehearsal") {
+        if let Some(task_type) = event["type"].as_str() {
+            eprintln!(
+                "{event_name}：{task_type} {}",
+                event["message"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    let _ = &mut event;
+}
+
+pub fn start_task(
+    app: &AppHandle,
+    paths: &AppPaths,
+    tasks: TaskStore,
+    vault: SessionVault,
+    crypto: CryptoBox,
+    request: Request,
+    keep: bool,
+    preferred_channel: &str,
+) -> Result<String, String> {
+    request.validate()?;
+    let (tool_id, title, event_name) = request.metadata();
+    let summary = request.summary();
+
+    let task_id = {
+        let mut slot = active_task()
+            .lock()
+            .map_err(|_| "任务调度状态异常".to_string())?;
+        let window_blocks = app.get_window(LABEL).is_some()
+            && PENDING_DROP_COUNT.load(Ordering::Acquire) == 0;
+        if slot.is_some() || window_blocks {
+            return Err("已有教务任务正在运行".into());
+        }
+        let id = tasks
+            .create(tool_id, title, "1.0.0", &summary)
+            .map_err(|e| e.to_string())?;
+        *slot = Some(ActiveTask::WebView {
+            task_id: id.clone(),
+            event_name,
+            task_store: tasks.clone(),
+        });
+        id
+    };
+
+    if preferred_channel == "webview" || !keep {
+        let reason = if preferred_channel == "webview" {
+            "已按设置使用教务浏览器通道"
+        } else {
+            "未开启保留登录态，正在打开教务窗口登录"
+        };
+        if let Err(error) = start_webview_with_task(
+            app,
+            paths,
+            tasks.clone(),
+            vault,
+            crypto,
+            request,
+            keep,
+            task_id.clone(),
+            Some(reason),
+        ) {
+            let _ = tasks.finish(&task_id, TaskEnd::Failed, "", &error);
+            release_active_task(&task_id);
+            return Err(error);
+        }
+        return Ok(task_id);
+    }
+
+    if !vault.has_usable_cookies() {
+        if let Err(error) = start_webview_with_task(
+            app,
+            paths,
+            tasks.clone(),
+            vault,
+            crypto,
+            request,
+            keep,
+            task_id.clone(),
+            Some("本地暂无可用登录态，正在打开教务窗口登录"),
+        ) {
+            let _ = tasks.finish(&task_id, TaskEnd::Failed, "", &error);
+            release_active_task(&task_id);
+            return Err(error);
+        }
+        return Ok(task_id);
+    }
+
+    let (cancel_handle, cancel_token) = CancelHandle::pair();
+    let cancel_observer = cancel_token.clone();
+    let credit_store = CreditRulesStore::new(paths, crypto.clone());
+    let credit_dir = credit_store.directory.clone();
+    let vault_epoch = vault.current_epoch();
+    {
+        let mut slot = active_task()
+            .lock()
+            .map_err(|_| "任务调度状态异常".to_string())?;
+        *slot = Some(ActiveTask::Api {
+            task_id: task_id.clone(),
+            event_name,
+            cancel: cancel_handle,
+            awaiting_credit_analysis: false,
+            task_store: tasks.clone(),
+            credit_dir,
+        });
+    }
+
+    let app_handle = app.clone();
+    let paths_cloned = paths.clone_paths();
+    let task_id_worker = task_id.clone();
+    let vault_worker = vault.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = school_api::run_task(
+            &request,
+            vault_worker.clone(),
+            vault_epoch,
+            credit_store,
+            keep,
+            cancel_token,
+            |progress| {
+                emit_task_event(
+                    &app_handle,
+                    event_name,
+                    &task_id_worker,
+                    json!({
+                        "type": "status",
+                        "channel": "api",
+                        "stage": progress.stage,
+                        "message": progress.message,
+                        "step": progress.step,
+                        "totalSteps": progress.total_steps,
+                    }),
+                );
+            },
+        )
+        .await;
+
+        let still_active = active_task().lock().is_ok_and(|slot| {
+            matches!(
+                slot.as_ref(),
+                Some(ActiveTask::Api { task_id: id, .. }) if id == &task_id_worker
+            )
+        });
+        if !still_active {
+            return;
+        }
+
+        match outcome {
+            ApiOutcome::Success(mut payload) => {
+                let path = payload["path"].as_str().unwrap_or_default().to_string();
+                let message = payload["message"].as_str().unwrap_or_default().to_string();
+                if tasks
+                    .finish(&task_id_worker, TaskEnd::Success, &path, &message)
+                    .is_ok()
+                {
+                    payload["type"] = json!("success");
+                    payload["channel"] = json!("api");
+                    emit_task_event(&app_handle, event_name, &task_id_worker, payload);
+                } else {
+                    emit_task_event(
+                        &app_handle,
+                        event_name,
+                        &task_id_worker,
+                        json!({"type": "error", "channel": "api", "message": "无法更新本地任务记录"}),
+                    );
+                }
+                release_active_task(&task_id_worker);
+            }
+            ApiOutcome::CreditCaptured { capture, directory } => {
+                if let Ok(mut slot) = active_task().lock() {
+                    if let Some(ActiveTask::Api {
+                        task_id: id,
+                        awaiting_credit_analysis,
+                        ..
+                    }) = slot.as_mut()
+                    {
+                        if id == &task_id_worker {
+                            *awaiting_credit_analysis = true;
+                        }
+                    }
+                }
+                emit_task_event(
+                    &app_handle,
+                    event_name,
+                    &task_id_worker,
+                    json!({
+                        "type": "captured",
+                        "channel": "api",
+                        "capture": capture,
+                        "path": directory,
+                    }),
+                );
+                let app_timeout = app_handle.clone();
+                let tid = task_id_worker.clone();
+                let tasks_timeout = tasks.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let timed_out = active_task().lock().ok().and_then(|mut slot| {
+                        let hit = matches!(
+                            slot.as_ref(),
+                            Some(ActiveTask::Api {
+                                task_id: id,
+                                awaiting_credit_analysis: true,
+                                ..
+                            }) if id == &tid
+                        );
+                        if hit {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    });
+                    if timed_out.is_some() {
+                        let _ = tasks_timeout.finish(&tid, TaskEnd::Failed, "", "学分统计分析超时");
+                        emit_task_event(
+                            &app_timeout,
+                            event_name,
+                            &tid,
+                            json!({"type": "error", "channel": "api", "message": "学分统计分析超时"}),
+                        );
+                    }
+                });
+            }
+            ApiOutcome::FallbackToWebView { reason } => {
+                if cancel_observer.is_cancelled() {
+                    let _ = tasks.finish(&task_id_worker, TaskEnd::Cancelled, "", "操作已取消");
+                    emit_task_event(
+                        &app_handle,
+                        event_name,
+                        &task_id_worker,
+                        json!({"type": "cancelled", "channel": "api", "message": "操作已取消"}),
+                    );
+                    release_active_task(&task_id_worker);
+                    return;
+                }
+                if let Ok(mut slot) = active_task().lock() {
+                    if matches!(
+                        slot.as_ref(),
+                        Some(ActiveTask::Api { task_id: id, .. }) if id == &task_id_worker
+                    ) {
+                        *slot = Some(ActiveTask::WebView {
+                            task_id: task_id_worker.clone(),
+                            event_name,
+                            task_store: tasks.clone(),
+                        });
+                    } else {
+                        return;
+                    }
+                }
+                emit_task_event(
+                    &app_handle,
+                    event_name,
+                    &task_id_worker,
+                    json!({
+                        "type": "status",
+                        "channel": "webview",
+                        "stage": "browser",
+                        "message": reason,
+                    }),
+                );
+                let app_main = app_handle.clone();
+                let app_for_start = app_handle.clone();
+                let tid = task_id_worker.clone();
+                let _ = app_main.run_on_main_thread(move || {
+                    if let Err(error) = start_webview_with_task(
+                        &app_for_start,
+                        &paths_cloned,
+                        tasks.clone(),
+                        vault_worker,
+                        crypto,
+                        request,
+                        keep,
+                        tid.clone(),
+                        Some(&reason),
+                    ) {
+                        let _ = tasks.finish(&tid, TaskEnd::Failed, "", &error);
+                        emit_task_event(
+                            &app_for_start,
+                            event_name,
+                            &tid,
+                            json!({"type": "error", "channel": "webview", "message": error}),
+                        );
+                        release_active_task(&tid);
+                    }
+                });
+            }
+            ApiOutcome::Cancelled => {
+                let _ = tasks.finish(&task_id_worker, TaskEnd::Cancelled, "", "操作已取消");
+                emit_task_event(
+                    &app_handle,
+                    event_name,
+                    &task_id_worker,
+                    json!({"type": "cancelled", "channel": "api", "message": "操作已取消"}),
+                );
+                release_active_task(&task_id_worker);
+            }
+            ApiOutcome::Failed(message) => {
+                let _ = tasks.finish(&task_id_worker, TaskEnd::Failed, "", &message);
+                emit_task_event(
+                    &app_handle,
+                    event_name,
+                    &task_id_worker,
+                    json!({"type": "error", "channel": "api", "message": message}),
+                );
+                release_active_task(&task_id_worker);
+            }
+        }
+    });
+
+    Ok(task_id)
+}
+
+#[cfg(debug_assertions)]
 pub fn start(
     app: &AppHandle,
     paths: &AppPaths,
     tasks: TaskStore,
+    vault: SessionVault,
+    crypto: CryptoBox,
     request: Request,
     keep: bool,
 ) -> Result<String, String> {
-    request.validate()?;
+    start_task(app, paths, tasks, vault, crypto, request, keep, "webview")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_webview_with_task(
+    app: &AppHandle,
+    paths: &AppPaths,
+    tasks: TaskStore,
+    vault: SessionVault,
+    crypto: CryptoBox,
+    request: Request,
+    keep: bool,
+    task_id: String,
+    initial_note: Option<&str>,
+) -> Result<(), String> {
+    // 若上一任务的隐藏窗口正等待 Cookie 回采回调销毁，立即清理以避免窗口 label 冲突。
+    flush_pending_drops();
+    let still_active = active_task().lock().is_ok_and(|slot| {
+        matches!(
+            slot.as_ref(),
+            Some(ActiveTask::WebView { task_id: id, .. }) if id == &task_id
+        )
+    });
+    if !still_active {
+        return Ok(());
+    }
     if SESSION.with(|slot| slot.borrow().is_some()) || app.get_window(LABEL).is_some() {
         return Err("已有教务任务正在运行".into());
     }
@@ -206,7 +667,7 @@ pub fn start(
         .prefix("lumatile-school-")
         .tempdir()
         .map_err(|e| e.to_string())?;
-    let (tool_id, title, _) = request.metadata();
+    let (_, title, _) = request.metadata();
     let window = WindowBuilder::new(app, LABEL)
         .title(format!("学校教务系统 · {title}"))
         .inner_size(1050.0, 760.0)
@@ -284,33 +745,27 @@ pub fn start(
         let _ = window.destroy();
         return Err(format!("无法初始化教务下载校验：{error}"));
     }
-    let summary = match &request {
-        Request::Grade(options) => format!(
-            "{} 第{}学期",
-            options.academic_year,
-            if options.semester == "3" { 1 } else { 2 }
-        ),
-        _ => title.into(),
-    };
-    let task_id = match tasks.create(tool_id, title, "1.0.0", &summary) {
-        Ok(id) => id,
-        Err(error) => {
-            drop(view);
-            let _ = window.destroy();
-            return Err(error.to_string());
-        }
-    };
+    let close_events = events.clone();
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
-            if events.try_send(NativeEvent::Closed).is_ok() {
+            if close_events.try_send(NativeEvent::Closed).is_ok() {
                 api.prevent_close();
             }
         }
         WindowEvent::Destroyed => {
-            let _ = events.try_send(NativeEvent::Closed);
+            let _ = close_events.try_send(NativeEvent::Closed);
         }
         _ => {}
     });
+    let vault_epoch = vault.current_epoch();
+    let saved_cookies = if keep && vault.can_persist(vault_epoch) {
+        vault
+            .load()
+            .map(|jar| jar.cookies().to_vec())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let session = Session {
         view,
         #[cfg(target_os = "macos")]
@@ -319,35 +774,49 @@ pub fn start(
         request,
         phase: Phase::Login,
         gate: Gate::new(Instant::now() + Duration::from_secs(300)),
-        task_id: task_id.clone(),
+        task_id,
         session_id,
         last_page: None,
         native_download: None,
         temp,
         task_store: tasks,
-        credit_store: CreditRulesStore::new(paths),
+        credit_store: CreditRulesStore::new(paths, crypto),
+        vault,
+        vault_epoch,
+        keep_login: keep,
         credit_plan: None,
         awaiting_credit_analysis: false,
         grade_attempt: 0,
     };
-    session.status("login", "请在教务窗口手动登录");
+    session.status("login", initial_note.unwrap_or("请在教务窗口手动登录"));
     session.arm_timeout();
-    let shown = session
-        .view
-        .load_url(LOGIN_URL)
-        .map_err(|_| NETWORK_ERROR.to_owned())
-        .and_then(|()| {
-            session
-                .window
-                .show()
-                .map_err(|_| "无法显示教务窗口".to_owned())
-        });
+    let shown = session.window.show().map_err(|_| "无法显示教务窗口".to_owned());
+    #[cfg(target_os = "windows")]
+    let shown = shown.and_then(|()| {
+        if !saved_cookies.is_empty() {
+            let _ = windows::inject_cookies(&session.view, &saved_cookies);
+        }
+        session
+            .view
+            .load_url(LOGIN_URL)
+            .map_err(|_| NETWORK_ERROR.to_owned())
+    });
+    #[cfg(target_os = "macos")]
+    let should_inject = shown.is_ok();
     SESSION.with(|slot| *slot.borrow_mut() = Some(session));
     if let Err(error) = shown {
         finish_current(session_id, TaskEnd::Failed, json!({"message": error}));
         return Err(error);
     }
-    Ok(task_id)
+    #[cfg(target_os = "macos")]
+    if should_inject {
+        SESSION.with(|slot| {
+            if let Some(session) = slot.borrow().as_ref().filter(|s| s.session_id == session_id) {
+                macos::inject_cookies_and_notify(&session.view, &saved_cookies, events, session_id);
+            }
+        });
+    }
+    Ok(())
 }
 
 fn event_queue(app: &AppHandle, id: Uuid) -> mpsc::SyncSender<NativeEvent> {
@@ -378,6 +847,14 @@ fn dispatch(id: Uuid, event: NativeEvent) {
         let mut slot = slot.borrow_mut();
         let session = slot.as_mut().filter(|session| session.session_id == id)?;
         Some(match event {
+            #[cfg(target_os = "macos")]
+            NativeEvent::CookiesReady(target_id) if target_id == id => session
+                .view
+                .load_url(LOGIN_URL)
+                .map(|()| None)
+                .map_err(|_| NETWORK_ERROR.to_owned()),
+            #[cfg(target_os = "macos")]
+            NativeEvent::CookiesReady(_) => Ok(None),
             #[cfg(target_os = "windows")]
             NativeEvent::Page(url) => session.page(&url),
             #[cfg(target_os = "macos")]
@@ -447,25 +924,144 @@ fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
             });
             session.emit(event);
         }
+        release_active_task(&session.task_id);
         let window = session.window.clone();
+        let should_capture =
+            session.keep_login && matches!(status, TaskEnd::Success) && session.vault.can_persist(session.vault_epoch);
+        let vault = session.vault.clone();
+        let vault_epoch = session.vault_epoch;
+        let Session {
+            view,
+            #[cfg(target_os = "macos")]
+            navigation,
+            temp,
+            ..
+        } = session;
         #[cfg(target_os = "macos")]
-        {
-            let Session {
-                view,
-                navigation,
-                temp,
-                ..
-            } = session;
-            navigation.cancel_download(temp);
-            drop(view);
+        navigation.cancel_download(temp);
+        #[cfg(not(target_os = "macos"))]
+        drop(temp);
+        if should_capture {
+            // 先隐藏窗口再触发异步 Cookie 回采；回调一律经 run_on_main_thread 延迟销毁，避免持 RefCell 期间同步重入 panic。
+            let _ = window.hide();
+            let drop_id = Uuid::new_v4();
+            let app_for_cb = window.app_handle().clone();
+            let app_for_timeout = window.app_handle().clone();
+            let finish_drop = move || {
+                let _ = app_for_cb.run_on_main_thread(move || drop_pending_by_id(drop_id));
+            };
+            #[cfg(target_os = "macos")]
+            macos::capture_cookies(&view, vault, vault_epoch, finish_drop);
+            #[cfg(target_os = "windows")]
+            windows::capture_cookies(&view, vault, vault_epoch, finish_drop);
+            PENDING_DROP_COUNT.fetch_add(1, Ordering::AcqRel);
+            PENDING_DROP.with(|slot| slot.borrow_mut().push((drop_id, view, window)));
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = app_for_timeout.run_on_main_thread(move || drop_pending_by_id(drop_id));
+            });
+            return;
         }
-        #[cfg(target_os = "windows")]
-        drop(session);
+        drop(view);
         let _ = window.destroy();
     }
 }
 
-pub fn command(event: &str, command: &str) -> Result<bool, String> {
+pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, String> {
+    enum PendingCancel {
+        Api {
+            task_id: String,
+            event_name: &'static str,
+            cancel: CancelHandle,
+            awaiting_credit_analysis: bool,
+            task_store: TaskStore,
+        },
+        PendingWebView {
+            task_id: String,
+            event_name: &'static str,
+            task_store: TaskStore,
+        },
+    }
+    let pending_cancel = active_task().lock().ok().and_then(|mut slot| {
+        match slot.as_ref() {
+            Some(ActiveTask::Api {
+                task_id,
+                event_name,
+                cancel,
+                awaiting_credit_analysis,
+                task_store,
+                ..
+            }) if *event_name == event && command == "cancel" => {
+                let res = PendingCancel::Api {
+                    task_id: task_id.clone(),
+                    event_name: *event_name,
+                    cancel: cancel.clone(),
+                    awaiting_credit_analysis: *awaiting_credit_analysis,
+                    task_store: task_store.clone(),
+                };
+                if *awaiting_credit_analysis {
+                    slot.take();
+                }
+                Some(res)
+            }
+            Some(ActiveTask::WebView {
+                task_id,
+                event_name,
+                task_store,
+            }) if *event_name == event && command == "cancel" => {
+                let session_exists = SESSION.with(|s| s.borrow().is_some());
+                if !session_exists {
+                    let res = PendingCancel::PendingWebView {
+                        task_id: task_id.clone(),
+                        event_name: *event_name,
+                        task_store: task_store.clone(),
+                    };
+                    slot.take();
+                    Some(res)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    });
+    if let Some(action) = pending_cancel {
+        match action {
+            PendingCancel::Api {
+                task_id,
+                event_name,
+                cancel,
+                awaiting_credit_analysis,
+                task_store,
+            } => {
+                cancel.cancel();
+                if awaiting_credit_analysis {
+                    let _ = task_store.finish(&task_id, TaskEnd::Cancelled, "", "操作已取消");
+                    emit_task_event(
+                        app,
+                        event_name,
+                        &task_id,
+                        json!({"type": "cancelled", "channel": "api", "message": "操作已取消"}),
+                    );
+                }
+            }
+            PendingCancel::PendingWebView {
+                task_id,
+                event_name,
+                task_store,
+            } => {
+                let _ = task_store.finish(&task_id, TaskEnd::Cancelled, "", "操作已取消");
+                emit_task_event(
+                    app,
+                    event_name,
+                    &task_id,
+                    json!({"type": "cancelled", "channel": "webview", "message": "操作已取消"}),
+                );
+            }
+        }
+        return Ok(true);
+    }
+
     let id = SESSION.with(|slot| {
         let slot = slot.borrow();
         let session = slot
@@ -494,7 +1090,49 @@ pub fn command(event: &str, command: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-pub fn credit_analysis_finished(task_id: &str, success: bool) -> Result<bool, String> {
+pub fn credit_analysis_finished(app: &AppHandle, task_id: &str, success: bool) -> Result<bool, String> {
+    let api_finished = active_task().lock().ok().and_then(|mut slot| {
+        let hit = matches!(
+            slot.as_ref(),
+            Some(ActiveTask::Api {
+                task_id: id,
+                awaiting_credit_analysis: true,
+                ..
+            }) if id == task_id
+        );
+        if !hit {
+            return None;
+        }
+        match slot.take() {
+            Some(ActiveTask::Api {
+                task_id,
+                event_name,
+                task_store,
+                credit_dir,
+                ..
+            }) => Some((task_id, event_name, task_store, credit_dir)),
+            _ => None,
+        }
+    });
+    if let Some((tid, event_name, task_store, credit_dir)) = api_finished {
+        let (status, event) = if success {
+            (
+                TaskEnd::Success,
+                json!({"type": "success", "channel": "api", "path": credit_dir}),
+            )
+        } else {
+            (
+                TaskEnd::Failed,
+                json!({"type": "error", "channel": "api", "message": "未能完成学分统计"}),
+            )
+        };
+        let path = event["path"].as_str().unwrap_or_default();
+        let message = event["message"].as_str().unwrap_or_default();
+        let _ = task_store.finish(&tid, status, path, message);
+        emit_task_event(app, event_name, &tid, event);
+        return Ok(true);
+    }
+
     let id = SESSION.with(|slot| {
         let slot = slot.borrow();
         slot.as_ref()
@@ -525,12 +1163,22 @@ fn navigation_allowed(url: &Url) -> bool {
             && url.password().is_none())
 }
 
-pub async fn clear_login(app: AppHandle, legacy_profiles: PathBuf) -> Result<(), String> {
+pub async fn clear_login(
+    app: AppHandle,
+    legacy_profiles: PathBuf,
+    vault_path: PathBuf,
+) -> Result<(), String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        if handle.get_window(LABEL).is_some() {
-            let _ = send.send(Err("请关闭教务窗口后再清除登录状态".into()));
+        flush_pending_drops();
+        let busy = active_task().lock().is_ok_and(|slot| slot.is_some());
+        if busy || handle.get_window(LABEL).is_some() {
+            let _ = send.send(Err("请等待或关闭教务任务后再清除登录状态".into()));
+            return;
+        }
+        if let Err(error) = crate::session_vault::clear_vault_file(&vault_path) {
+            let _ = send.send(Err(error.to_string()));
             return;
         }
         if let Err(error) = crate::commands::clear_directory(&legacy_profiles) {
@@ -607,6 +1255,9 @@ impl Session {
             return Ok(None);
         };
         self.last_page = Some(url.clone());
+        if self.keep_login && navigation_allowed(&url) {
+            self.capture_cookies_snapshot();
+        }
         if !school_origin(&url) {
             return Ok(None);
         }
@@ -631,7 +1282,7 @@ impl Session {
                 },
                 }),
             ),
-            Request::Schedule => (
+            Request::Schedule(_) => (
                 format!("{SCHEDULE_EXPORT};\n{SCHEDULE_SCRIPT};"),
                 Value::Null,
             ),
@@ -639,6 +1290,16 @@ impl Session {
         };
         self.inject(workflow, path, &script, config)?;
         Ok(None)
+    }
+
+    fn capture_cookies_snapshot(&self) {
+        if !self.vault.can_persist(self.vault_epoch) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        macos::capture_cookies(&self.view, self.vault.clone(), self.vault_epoch, || {});
+        #[cfg(target_os = "windows")]
+        windows::capture_cookies(&self.view, self.vault.clone(), self.vault_epoch, || {});
     }
 
     fn inject(
@@ -682,8 +1343,11 @@ impl Session {
         }
         match message {
             Message::LoggedIn if self.phase == Phase::Login => {
+                if self.keep_login {
+                    self.capture_cookies_snapshot();
+                }
                 self.navigate(match self.request {
-                    Request::Schedule => Phase::Schedule,
+                    Request::Schedule(_) => Phase::Schedule,
                     Request::Grade(_) => Phase::Grade,
                     Request::Credit => Phase::Plan,
                 })?;
@@ -747,7 +1411,10 @@ impl Session {
         });
     }
 
-    fn emit(&self, event: Value) {
+    fn emit(&self, mut event: Value) {
+        if event.get("channel").is_none() {
+            event["channel"] = json!("webview");
+        }
         let _ = self.window.emit_to(
             tauri::EventTarget::webview_window("main"),
             self.request.metadata().2,
@@ -872,14 +1539,23 @@ impl Session {
                 let plan = self.credit_plan.take().ok_or("培养方案阶段未完成")?;
                 result.warnings.extend(plan.warnings);
                 let directory = &self.credit_store.directory;
-                crate::storage::atomic_json(
-                    &directory.join("plan_snapshot.json"),
-                    &json!({"html": plan.html, "course_map": plan.course_map, "items": plan.items}),
-                )
-                .map_err(|err| err.to_string())?;
-                crate::storage::atomic_json(&directory.join("grades_snapshot.json"), &result.items)
+                self.credit_store
+                    .save_plan_snapshot(&json!({
+                        "html": plan.html,
+                        "course_map": plan.course_map,
+                        "items": plan.items,
+                    }))
                     .map_err(|err| err.to_string())?;
-                let capture = json!({"html": plan.html, "course_map": plan.course_map, "items": result.items, "warnings": result.warnings});
+                let sanitized_items = self
+                    .credit_store
+                    .save_grades_snapshot(&result.items)
+                    .map_err(|err| err.to_string())?;
+                let capture = json!({
+                    "html": plan.html,
+                    "course_map": plan.course_map,
+                    "items": sanitized_items,
+                    "warnings": result.warnings,
+                });
                 #[cfg(debug_assertions)]
                 if std::env::args().any(|arg| arg == "--school-rehearsal") {
                     return Ok(Some((
