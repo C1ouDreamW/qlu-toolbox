@@ -77,14 +77,25 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
 
     <BaseModal
       v-if="pendingClear"
+      class="modal-confirm"
       :title="pendingClear === 'clearProfiles' ? '清除教务登录状态' : '清除日志与缓存'"
-      dismissible
-      @close="pendingClear = null"
     >
-      <p class="modal-lead">确定清除{{ pendingClear === 'clearProfiles' ? '教务登录状态' : '日志与缓存' }}吗？此操作无法撤销。</p>
+      <template #icon>
+        <div class="modal-confirm-icon">
+          <Shield v-if="pendingClear === 'clearProfiles'" :size="22" />
+          <Trash2 v-else :size="22" />
+        </div>
+      </template>
+      <p class="modal-lead">
+        {{
+          pendingClear === 'clearProfiles'
+            ? '清除后将移除本机保存的登录凭证与会话缓存，下次使用需重新登录教务系统。'
+            : '将删除本地运行日志与临时缓存文件，不会影响已保存的课表和设置。'
+        }}
+      </p>
       <div class="modal-actions">
         <button class="secondary-button" :disabled="clearing" @click="pendingClear = null">取消</button>
-        <button class="danger-ghost" :disabled="clearing" @click="confirmClear"><Trash2 :size="15" /> 确认清除</button>
+        <button class="danger-button" :disabled="clearing" @click="confirmClear">{{ clearing ? '正在清除…' : '确认清除' }}</button>
       </div>
     </BaseModal>
 

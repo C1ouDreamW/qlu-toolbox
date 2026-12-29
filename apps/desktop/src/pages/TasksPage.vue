@@ -35,11 +35,14 @@ async function clearAll() {
     <div class="filter-tabs"><button v-for="item in [{v:'all',l:'全部'},{v:'success',l:'已完成'},{v:'failed',l:'失败'},{v:'cancelled',l:'已取消'}]" :key="item.v" :class="{active:filter===item.v}" @click="filter=item.v">{{ item.l }}</button></div>
     <section v-if="tasks.length" class="task-table"><div class="table-head"><span>任务</span><span>状态</span><span>创建时间</span><span>结果</span></div><article v-for="task in tasks" :key="task.id" class="table-row"><div class="task-name"><div class="tool-icon excel"><FileSpreadsheet :size="19" /></div><div><strong>{{ task.tool_name }}</strong><span>{{ task.summary }}</span><small v-if="task.error_message">{{ task.error_message }}</small></div></div><StatusPill :status="task.status" /><span class="muted">{{ format(task.created_at) }}</span><button v-if="task.result_path" class="open-result" @click="api.showItem(task.result_path)"><FolderOpen :size="16" /> 查看文件</button><span v-else class="muted">—</span></article></section>
     <section v-else class="empty-card"><div class="empty-icon"><ListChecks :size="26" /></div><h3>没有符合条件的记录</h3><p>调整筛选条件，或者开始一次新的任务。</p></section>
-    <BaseModal v-if="confirmClear" title="清理任务记录" dismissible @close="confirmClear = false">
+    <BaseModal v-if="confirmClear" class="modal-confirm" title="清理任务记录">
+      <template #icon>
+        <div class="modal-confirm-icon"><Trash2 :size="22" /></div>
+      </template>
       <p class="modal-lead">确定清除所有已结束的任务记录吗？导出的文件不会被删除。</p>
       <div class="modal-actions">
         <button class="secondary-button" :disabled="clearing" @click="confirmClear = false">取消</button>
-        <button class="danger-ghost" :disabled="clearing" @click="clearAll"><Trash2 :size="15" /> 确认清除</button>
+        <button class="danger-button" :disabled="clearing" @click="clearAll">{{ clearing ? '正在清除…' : '确认清除' }}</button>
       </div>
     </BaseModal>
   </div>

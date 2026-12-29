@@ -634,11 +634,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
     </BaseModal>
 
-    <BaseModal v-if="confirmDelete" title="删除课表">
+    <BaseModal v-if="confirmDelete" class="modal-confirm" title="删除课表">
+      <template #icon>
+        <div class="modal-confirm-icon"><Trash2 :size="22" /></div>
+      </template>
       <p class="modal-lead">将删除「{{ schedule?.name }}」及其全部 {{ schedule?.courses.length ?? 0 }} 门课程记录，此操作无法恢复。</p>
       <div class="modal-actions">
         <button class="secondary-button" @click="confirmDelete = false">取消</button>
-        <button class="danger-ghost" :disabled="busy" @click="removeBook"><Trash2 :size="15" /> 确认删除</button>
+        <button class="danger-button" :disabled="busy" @click="removeBook">{{ busy ? '正在删除…' : '确认删除' }}</button>
       </div>
     </BaseModal>
 

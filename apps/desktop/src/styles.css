@@ -5308,3 +5308,119 @@ select {
     align-items: center;
     text-align: center
 }
+
+/* 危险操作确认弹窗 */
+@keyframes modal-pop {
+    from {
+        opacity: 0;
+        transform: scale(.97) translateY(4px)
+    }
+
+    to {
+        opacity: 1;
+        transform: none
+    }
+}
+
+.modal-backdrop.modal-confirm .modal {
+    width: min(368px, calc(100vw - 40px));
+    padding: 26px 24px 22px;
+    border-radius: 18px;
+    text-align: center;
+    box-shadow: 0 22px 56px rgba(15, 23, 42, .22);
+    animation: modal-pop .14s ease-out
+}
+
+:root[data-theme="dark"] .modal-backdrop.modal-confirm .modal {
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .48)
+}
+
+.modal-confirm-icon {
+    width: 46px;
+    height: 46px;
+    display: grid;
+    place-items: center;
+    margin: 0 auto 14px;
+    border: 1px solid color-mix(in srgb, var(--red) 18%, transparent);
+    border-radius: 14px;
+    background: var(--red-soft);
+    color: var(--red)
+}
+
+.modal-backdrop.modal-confirm .modal h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1.4;
+    letter-spacing: -.01em
+}
+
+.modal-backdrop.modal-confirm .modal-lead {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--font-body);
+    line-height: 1.65
+}
+
+.modal-backdrop.modal-confirm .modal-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 22px
+}
+
+.modal-backdrop.modal-confirm .modal-actions button {
+    width: 100%;
+    height: 38px;
+    padding: 0 14px;
+    border-radius: 10px;
+    font-size: var(--font-body);
+    font-weight: 650;
+    transition: background .15s, border-color .15s, box-shadow .15s, opacity .15s
+}
+
+.modal-backdrop.modal-confirm .secondary-button {
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--text)
+}
+
+.modal-backdrop.modal-confirm .secondary-button:hover:not(:disabled) {
+    border-color: var(--line-strong);
+    background: var(--line)
+}
+
+.danger-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 38px;
+    padding: 0 15px;
+    border: 0;
+    border-radius: 10px;
+    background: #c83f50;
+    color: #fff;
+    font-size: var(--font-body);
+    font-weight: 650;
+    box-shadow: 0 6px 14px color-mix(in srgb, #c83f50 24%, transparent)
+}
+
+.danger-button:hover:not(:disabled) {
+    background: #b43444
+}
+
+.danger-button:disabled {
+    opacity: .55;
+    cursor: not-allowed
+}
+
+:root[data-theme="dark"] .danger-button {
+    background: #d64556;
+    color: #fff;
+    box-shadow: 0 6px 14px rgba(0, 0, 0, .28)
+}
+
+:root[data-theme="dark"] .danger-button:hover:not(:disabled) {
+    background: #e25465
+}
