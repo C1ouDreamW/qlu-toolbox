@@ -5288,6 +5288,12 @@ select {
     color: var(--red)
 }
 
+.ap-ge-sub > span,
+.ap-ge-sub > b {
+    white-space: nowrap;
+    flex-shrink: 0
+}
+
 .ap-ge-sub em {
     font-style: normal;
     color: var(--muted)
