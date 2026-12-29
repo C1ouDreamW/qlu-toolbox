@@ -83,6 +83,7 @@ android {
         resValue "string", "app_name", androidBuild.productName
         resValue "string", "title_activity_main", androidBuild.productName
         buildConfigField "int", "MIN_WEBVIEW_MAJOR", webViewCompatibility.minimumMajor.toString()
+        resourceConfigurations += ['zh', 'zh-rCN', 'en']
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -132,9 +133,31 @@ android {
                 applicationIdSuffix '.alpha'
                 versionNameSuffix androidBuild.version.substring(androidBuild.baseVersion.length())
             }
-            minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasReleaseSigning) signingConfig signingConfigs.release
+        }
+    }
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE',
+                'META-INF/LICENSE.txt',
+                'META-INF/NOTICE',
+                'META-INF/NOTICE.txt',
+                'META-INF/*.version',
+                'META-INF/androidx/**',
+                'DebugProbesKt.bin',
+                '**/*.kotlin_builtins',
+                'kotlin-tooling-metadata.json',
+                // Apache POI / Commons 中未使用的幻灯片、语音编码、数学常量和字体度量资源
+                'org/apache/poi/sl/**',
+                'org/apache/commons/codec/language/**',
+                'assets/org/apache/commons/math3/**',
+                'font_metrics.properties',
+            ]
         }
     }
 }
@@ -173,7 +196,6 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     implementation "androidx.room:room-runtime:2.7.2"
-    implementation "androidx.room:room-ktx:2.7.2"
     implementation "org.apache.poi:poi:5.5.1"
     kapt "androidx.room:room-compiler:2.7.2"
     implementation project(':capacitor-android')
