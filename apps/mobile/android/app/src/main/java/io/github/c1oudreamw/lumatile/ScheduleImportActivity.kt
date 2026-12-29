@@ -49,6 +49,10 @@ class ScheduleImportActivity : AppCompatActivity() {
     private val creditMode by lazy { intent.getBooleanExtra(EXTRA_CREDIT_REPORT, false) }
     private val toolName get() = if (creditMode) "学分修读情况" else "导入课表"
     private val handler = Handler(Looper.getMainLooper())
+    private var keepLoginState = true
+    private var vaultEpoch = -1L
+    private var taskId: String? = null
+    private var cleanedUp = false
     private lateinit var webView: WebView
     private lateinit var statusView: TextView
     private lateinit var progressBar: ProgressBar
@@ -87,13 +91,25 @@ class ScheduleImportActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = !darkMode
         }
         buildUi()
+        keepLoginState = intent.getBooleanExtra(EXTRA_KEEP_LOGIN, true)
+        val extraEpoch = intent.getLongExtra(EXTRA_VAULT_EPOCH, -1L)
+        vaultEpoch = if (extraEpoch >= 0L) extraEpoch else SchoolSessionVault.get(this).currentEpoch()
+        taskId = intent.getStringExtra(EXTRA_TASK_ID)
         if (savedInstanceState != null && creditMode) { fail("统计因页面重建而中断，请关闭后重新开始。"); return }
+        SchoolTaskCoordinator.current()?.takeIf { taskId != null && it.taskId == taskId }?.cancelHandle?.onCancel {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && !completed) cancelAndFinish()
+            }
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!transferStarted && webView.canGoBack()) webView.goBack() else cancelAndFinish()
             }
         })
         configureWebView()
+        if (keepLoginState) {
+            runCatching { SchoolSessionVault.get(this).injectIntoCookieManager(CookieManager.getInstance()) }
+        }
         status("正在连接教务系统…请保持校园网或学校 VPN 已连接")
         handler.postDelayed(accessTimeout, ACCESS_TIMEOUT_MS)
         webView.loadUrl(BASE_URL)
@@ -247,6 +263,7 @@ class ScheduleImportActivity : AppCompatActivity() {
     }
 
     private fun openSchedulePage() {
+        syncCookiesToVault()
         actionButton.visibility = View.GONE
         status("登录已验证，正在打开${if (creditMode) "培养方案" else "个人课表"}…")
         webView.loadUrl(if (creditMode) PLAN_URL else ScheduleImportSecurity.SCHEDULE_URL)
@@ -325,6 +342,8 @@ class ScheduleImportActivity : AppCompatActivity() {
                 temporaryFile = file
                 completed = true
                 resultDelivered = true
+                syncCookiesToVault()
+                cleanupLoginIfNeeded()
                 setResult(Activity.RESULT_OK, Intent()
                     .putExtra(EXTRA_FILE_PATH, file.absolutePath)
                     .putExtra(EXTRA_FILE_NAME, "教务网页课表")
@@ -397,6 +416,8 @@ class ScheduleImportActivity : AppCompatActivity() {
                     }
                     completed = true
                     resultDelivered = true
+                    syncCookiesToVault()
+                    cleanupLoginIfNeeded()
                     setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_FILE_PATH, file.absolutePath).putExtra(EXTRA_FILE_NAME, if (creditMode) "学分修读情况.json" else "教务课表.xls"))
                     finish()
                 }
@@ -404,22 +425,59 @@ class ScheduleImportActivity : AppCompatActivity() {
         }.start()
     }
 
+    private fun syncCookiesToVault() {
+        if (!keepLoginState || vaultEpoch < 0L) return
+        runCatching {
+            val manager = CookieManager.getInstance()
+            manager.flush()
+            val vault = SchoolSessionVault.get(this)
+            val extracted = vault.extractFromCookieManager(manager)
+            if (extracted.hasAcademicCookies()) {
+                vault.mergeAndSaveIfEpoch(extracted.cookies(), vaultEpoch)
+            }
+        }
+    }
+
+    private fun cleanupLoginIfNeeded() {
+        if (cleanedUp) return
+        cleanedUp = true
+        if (keepLoginState) {
+            CookieManager.getInstance().flush()
+            return
+        }
+        SchoolSessionVault.get(this).clear()
+        if (::webView.isInitialized) {
+            webView.clearCache(true)
+            webView.clearHistory()
+        }
+        SchoolSessionVault.clearWebViewSession()
+    }
+
     private fun status(message: String) { statusView.text = message }
     private fun fail(message: String) {
         if (completed) return
         completed = true
         handler.removeCallbacksAndMessages(null)
+        cleanupLoginIfNeeded()
         progressBar.visibility = View.GONE
         statusView.text = message
         actionButton.text = "关闭并返回"
         actionButton.visibility = View.VISIBLE
         actionButton.setOnClickListener { cancelAndFinish() }
     }
-    private fun cancelAndFinish() { setResult(Activity.RESULT_CANCELED); finish() }
+    private fun cancelAndFinish() {
+        cleanupLoginIfNeeded()
+        setResult(Activity.RESULT_CANCELED)
+        finish()
+    }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        if (!resultDelivered) temporaryFile?.delete()
+        if (!resultDelivered) {
+            temporaryFile?.delete()
+            cleanupLoginIfNeeded()
+        }
+        taskId?.let(SchoolTaskCoordinator::release)
         if (::webView.isInitialized) { webView.stopLoading(); webView.loadUrl("about:blank"); webView.removeAllViews(); webView.destroy() }
         super.onDestroy()
     }
@@ -431,6 +489,9 @@ class ScheduleImportActivity : AppCompatActivity() {
         const val EXTRA_FILE_NAME = "fileName"
         const val EXTRA_SOURCE_KIND = "sourceKind"
         const val EXTRA_CREDIT_REPORT = "creditReport"
+        const val EXTRA_KEEP_LOGIN = "keepLoginState"
+        const val EXTRA_VAULT_EPOCH = "vaultEpoch"
+        const val EXTRA_TASK_ID = "taskId"
         const val SOURCE_QLU_DOM = "qlu-dom"
         private const val PLAN_URL = "https://jw.qlu.edu.cn/jwglxt/jxzxjhgl/jxzxjhck_cxJxzxjhckIndex.html?gnmkdm=N153540&layout=default"
         private const val CREDIT_URL = "https://jw.qlu.edu.cn/jwglxt/cjcx/cjcx_cxDgXscj.html?gnmkdm=N305005&layout=default"

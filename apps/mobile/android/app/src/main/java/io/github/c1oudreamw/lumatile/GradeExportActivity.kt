@@ -61,6 +61,7 @@ class GradeExportActivity : AppCompatActivity() {
     private lateinit var academicYear: String
     private lateinit var semester: String
     private var keepLoginState = true
+    private var vaultEpoch = -1L
     private var firstPageLoaded = false
     private var scoreWorkflowStarted = false
     private var workflowTerminal = false
@@ -80,36 +81,47 @@ class GradeExportActivity : AppCompatActivity() {
             return@registerForActivityResult
         }
         val task = repository.get(taskId)
-        val source = task?.let(repository::artifactFile)
-        if (task == null || source == null) {
+        if (task == null || !repository.hasArtifact(task)) {
             repository.markUnavailable(taskId)
             showTerminalMessage("临时导出文件已不存在，请重新导出。")
             return@registerForActivityResult
         }
-        try {
-            source.inputStream().use { input ->
-                contentResolver.openOutputStream(destination, "w")?.use(input::copyTo)
-                    ?: throw IOException("系统未提供可写输出流")
-            }
+        Thread {
             try {
-                contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            } catch (_: SecurityException) {
-                // 部分文档提供器不支持持久化授权，当前会话保存仍然有效。
+                val copied = contentResolver.openOutputStream(destination, "w")?.use { output ->
+                    repository.copyDecryptedArtifactTo(task, output)
+                } ?: throw IOException("系统未提供可写输出流")
+                if (!copied) {
+                    runOnUiThread {
+                        repository.markUnavailable(taskId)
+                        showTerminalMessage("临时导出文件已不存在，请重新导出。")
+                    }
+                    return@Thread
+                }
+                try {
+                    contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                } catch (_: SecurityException) {
+                    // 部分文档提供器不支持持久化授权，当前会话保存仍然有效。
+                }
+                val saved = repository.markSaved(taskId, destination.toString()) ?: task
+                runOnUiThread {
+                    emit("artifact_saved", "success", "成绩文件已保存", saved)
+                    cleanupLoginIfNeeded()
+                    progressBar.isIndeterminate = false
+                    progressBar.progress = 100
+                    statusView.text = "保存完成，可交给 WPS 或 Excel 打开"
+                    actionButton.text = "用 WPS / Excel 打开"
+                    actionButton.visibility = View.VISIBLE
+                    actionButton.setOnClickListener { openSavedFile(destination) }
+                }
+            } catch (_: IOException) {
+                runOnUiThread {
+                    statusView.text = "保存文件失败，请检查目标位置后重试。"
+                    emit("error", "artifact_ready", "保存文件失败，请检查目标位置后重试。", code = "SAVE_FAILED")
+                    showSaveButton()
+                }
             }
-            val saved = repository.markSaved(taskId, destination.toString()) ?: task
-            emit("artifact_saved", "success", "成绩文件已保存", saved)
-            cleanupLoginIfNeeded()
-            progressBar.isIndeterminate = false
-            progressBar.progress = 100
-            statusView.text = "保存完成，可交给 WPS 或 Excel 打开"
-            actionButton.text = "用 WPS / Excel 打开"
-            actionButton.visibility = View.VISIBLE
-            actionButton.setOnClickListener { openSavedFile(destination) }
-        } catch (_: IOException) {
-            statusView.text = "保存文件失败，请检查目标位置后重试。"
-            emit("error", "artifact_ready", "保存文件失败，请检查目标位置后重试。", code = "SAVE_FAILED")
-            showSaveButton()
-        }
+        }.start()
     }
 
     @Suppress("DEPRECATION")
@@ -135,6 +147,8 @@ class GradeExportActivity : AppCompatActivity() {
         academicYear = year
         semester = term
         keepLoginState = intent.getBooleanExtra(EXTRA_KEEP_LOGIN, true)
+        val extraEpoch = intent.getLongExtra(EXTRA_VAULT_EPOCH, -1L)
+        vaultEpoch = if (extraEpoch >= 0L) extraEpoch else SchoolSessionVault.get(this).currentEpoch()
         repository = GradeTaskRepository.get(this)
         buildUi()
         val existingTask = repository.get(taskId)
@@ -158,6 +172,9 @@ class GradeExportActivity : AppCompatActivity() {
             return
         }
         GradeExportCoordinator.attach(this)
+        SchoolTaskCoordinator.current()?.takeIf { it.taskId == taskId }?.cancelHandle?.onCancel {
+            cancelTask(taskId)
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (::webView.isInitialized && webView.canGoBack() && !scoreWorkflowStarted) webView.goBack()
@@ -166,6 +183,9 @@ class GradeExportActivity : AppCompatActivity() {
             }
         })
         configureWebView()
+        if (keepLoginState) {
+            runCatching { SchoolSessionVault.get(this).injectIntoCookieManager(CookieManager.getInstance()) }
+        }
         status("checking_access", "正在连接教务系统…")
         handler.postDelayed(accessTimeout, ACCESS_TIMEOUT_MS)
         webView.loadUrl(BASE_URL)
@@ -305,6 +325,7 @@ class GradeExportActivity : AppCompatActivity() {
 
     private fun openScorePage() {
         if (scoreWorkflowStarted || workflowTerminal) return
+        syncCookiesToVault()
         actionButton.visibility = View.GONE
         status("opening_scores", "登录已验证，正在打开成绩查询页…")
         webView.loadUrl(SCORE_URL)
@@ -375,6 +396,9 @@ class GradeExportActivity : AppCompatActivity() {
                 temporaryFile = null
                 runOnUiThread {
                     workflowTerminal = true
+                    syncCookiesToVault()
+                    SchoolTaskCoordinator.release(taskId)
+                    cleanupLoginIfNeeded()
                     emit("artifact_ready", "artifact_ready", ready.message, ready)
                     launchSaveDocument(ready)
                 }
@@ -402,7 +426,7 @@ class GradeExportActivity : AppCompatActivity() {
 
     private fun launchSaveDocument(task: GradeTaskEntity? = null) {
         val current = task ?: repository.get(taskId) ?: return
-        if (repository.artifactFile(current) == null) { repository.markUnavailable(taskId); showTerminalMessage("临时导出文件已不存在，请重新导出。"); return }
+        if (!repository.hasArtifact(current)) { repository.markUnavailable(taskId); showTerminalMessage("临时导出文件已不存在，请重新导出。"); return }
         statusView.text = "请选择 Excel 文件的保存位置"
         actionButton.visibility = View.GONE
         saveDocument.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -446,6 +470,7 @@ class GradeExportActivity : AppCompatActivity() {
         actionButton.visibility = View.VISIBLE
         actionButton.setOnClickListener { finish() }
         emit(if (interrupted) "interrupted" else "error", if (interrupted) "interrupted" else "failed", message, updated, code)
+        SchoolTaskCoordinator.release(taskId)
         cleanupLoginIfNeeded()
         clearJavascriptTask()
         deleteTemporaryFile()
@@ -454,6 +479,7 @@ class GradeExportActivity : AppCompatActivity() {
     private fun emit(type: String, stage: String, message: String, task: GradeTaskEntity? = repository.get(taskId), code: String? = null, loaded: Long? = null, total: Long? = null) {
         val event = JSObject().apply {
             put("type", type); put("taskId", taskId); put("stage", stage); put("message", message); put("seq", task?.seq ?: 0)
+            put("channel", "webview")
             if (code != null) put("code", code)
             if (loaded != null) put("loaded", loaded)
             if (total != null) put("total", total)
@@ -463,11 +489,24 @@ class GradeExportActivity : AppCompatActivity() {
         GradeExportCoordinator.emit(event)
     }
 
+    private fun syncCookiesToVault() {
+        if (!keepLoginState || vaultEpoch < 0L) return
+        runCatching {
+            val manager = CookieManager.getInstance()
+            manager.flush()
+            val vault = SchoolSessionVault.get(this)
+            val extracted = vault.extractFromCookieManager(manager)
+            if (extracted.hasAcademicCookies()) {
+                vault.mergeAndSaveIfEpoch(extracted.cookies(), vaultEpoch)
+            }
+        }
+    }
+
     private fun cleanupLoginIfNeeded() {
         if (keepLoginState) { CookieManager.getInstance().flush(); return }
-        CookieManager.getInstance().removeAllCookies { CookieManager.getInstance().flush() }
-        WebStorage.getInstance().deleteAllData()
+        SchoolSessionVault.get(this).clear()
         if (::webView.isInitialized) { webView.clearCache(true); webView.clearHistory() }
+        SchoolSessionVault.clearWebViewSession()
     }
 
     private fun clearJavascriptTask() {
@@ -492,9 +531,11 @@ class GradeExportActivity : AppCompatActivity() {
     fun cancelTask(requestedTaskId: String): Boolean {
         if (requestedTaskId != taskId || workflowTerminal) return false
         runOnUiThread {
+            if (workflowTerminal) return@runOnUiThread
             workflowTerminal = true
             val updated = repository.cancel(taskId, "操作已取消")
             emit("cancelled", "cancelled", "操作已取消", updated)
+            SchoolTaskCoordinator.release(taskId)
             cleanupLoginIfNeeded(); clearJavascriptTask(); deleteTemporaryFile(); finish()
         }
         return true
@@ -516,7 +557,10 @@ class GradeExportActivity : AppCompatActivity() {
                     emit("interrupted", "interrupted", message, updated, "ACTIVITY_RECREATED")
                 }
             }
+            SchoolTaskCoordinator.release(taskId)
             cleanupLoginIfNeeded(); clearJavascriptTask(); deleteTemporaryFile()
+        } else if (::taskId.isInitialized) {
+            SchoolTaskCoordinator.release(taskId)
         }
         if (::webView.isInitialized) { webView.stopLoading(); webView.loadUrl("about:blank"); webView.clearHistory(); webView.removeAllViews(); webView.destroy() }
         super.onDestroy()
@@ -531,6 +575,7 @@ class GradeExportActivity : AppCompatActivity() {
         const val EXTRA_ACADEMIC_YEAR = "academicYear"
         const val EXTRA_SEMESTER = "semester"
         const val EXTRA_KEEP_LOGIN = "keepLoginState"
+        const val EXTRA_VAULT_EPOCH = "vaultEpoch"
         private const val BASE_URL = "https://jw.qlu.edu.cn/"
         private const val SCORE_URL_BASE = "https://jw.qlu.edu.cn/jwglxt/cjcx/cjcx_cxDgXscj.html"
         private const val SCORE_URL = "$SCORE_URL_BASE?gnmkdm=N305005&layout=default"

@@ -3,6 +3,7 @@ package io.github.c1oudreamw.lumatile
 import android.content.Context
 import com.getcapacitor.JSObject
 import java.io.File
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -14,6 +15,8 @@ internal class GradeTaskRepository private constructor(context: Context) {
     private val dao = GradeTaskDatabase.get(context.applicationContext).tasks()
     private val executor = Executors.newSingleThreadExecutor()
     val artifactDirectory = File(context.cacheDir, "grade-artifacts").apply { mkdirs() }
+    val shareDirectory = File(context.cacheDir, "grade-shares").apply { mkdirs() }
+    private val artifactStore = GradeArtifactStore(artifactDirectory, shareDirectory, LocalCrypto.default(context))
 
     private fun <T> db(block: () -> T): T = executor.submit<T> { block() }.get()
 
@@ -51,11 +54,7 @@ internal class GradeTaskRepository private constructor(context: Context) {
 
     fun artifactReady(taskId: String, file: File, displayName: String, sha256: String): GradeTaskEntity? {
         val artifactId = UUID.randomUUID().toString()
-        val destination = File(artifactDirectory, "$artifactId.xlsx")
-        if (!file.renameTo(destination)) {
-            file.copyTo(destination, overwrite = true)
-            file.delete()
-        }
+        val plainSize = artifactStore.writeEncrypted(artifactId, file)
         return update(taskId) {
             it.copy(
                 stage = "artifact_ready",
@@ -65,7 +64,7 @@ internal class GradeTaskRepository private constructor(context: Context) {
                 artifactId = artifactId,
                 displayName = displayName,
                 mimeType = XLSX_MIME,
-                size = destination.length(),
+                size = plainSize,
                 sha256 = sha256,
                 expiresAt = timestamp(24L * 60 * 60 * 1000),
             )
@@ -82,17 +81,35 @@ internal class GradeTaskRepository private constructor(context: Context) {
 
     fun releaseArtifact(artifactId: String) {
         val task = getByArtifact(artifactId) ?: return
-        File(artifactDirectory, "$artifactId.xlsx").delete()
+        artifactStore.deleteArtifact(artifactId)
         update(task.taskId) { it.copy(artifactState = "unavailable", message = "临时成绩文件已释放") }
     }
 
-    fun artifactFile(task: GradeTaskEntity): File? = task.artifactId
-        ?.let { File(artifactDirectory, "$it.xlsx") }
-        ?.takeIf(File::isFile)
+    fun hasArtifact(task: GradeTaskEntity): Boolean =
+        task.artifactId?.let(artifactStore::hasArtifact) == true
+
+    fun copyDecryptedArtifactTo(task: GradeTaskEntity, output: OutputStream): Boolean {
+        val artifactId = task.artifactId ?: return false
+        return artifactStore.copyDecryptedTo(artifactId, output)
+    }
+
+    fun <T> withDecryptedArtifactFile(task: GradeTaskEntity, tempDir: File, block: (File) -> T): T {
+        val artifactId = task.artifactId ?: throw java.io.IOException("ARTIFACT_UNAVAILABLE")
+        return artifactStore.withDecryptedTempFile(artifactId, tempDir, block)
+    }
+
+    fun prepareShareFile(task: GradeTaskEntity): File? {
+        val artifactId = task.artifactId ?: return null
+        return artifactStore.prepareShareFile(artifactId, task.displayName)
+    }
+
+    fun clearShareDirectory() {
+        artifactStore.clearShareDirectory()
+    }
 
     fun reconcileInterruptedTasks(): GradeTaskEntity? {
         val active = getActive() ?: return null
-        if (!GradeExportCoordinator.hasAttachedActivity()) {
+        if (!GradeExportCoordinator.hasAttachedActivity() && !SchoolTaskCoordinator.isBusyWith(SchoolTaskType.GRADE)) {
             return interrupt(active.taskId, "TASK_INTERRUPTED", "上次查分任务因 App 中断，需要重新开始")
         }
         return active
@@ -101,7 +118,7 @@ internal class GradeTaskRepository private constructor(context: Context) {
     fun cleanupExpiredArtifacts() {
         val expired = db { dao.expiredArtifacts(timestamp()) }
         expired.forEach { task ->
-            task.artifactId?.let { File(artifactDirectory, "$it.xlsx").delete() }
+            task.artifactId?.let(artifactStore::deleteArtifact)
             markUnavailable(task.taskId)
         }
     }

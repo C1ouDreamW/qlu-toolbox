@@ -17,6 +17,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.Executors
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.ss.usermodel.DataFormatter
@@ -25,15 +26,32 @@ import org.json.JSONObject
 @CapacitorPlugin(name = "Schedule")
 class SchedulePlugin : Plugin() {
     private val executor = Executors.newSingleThreadExecutor()
+    private val apiExecutor = Executors.newCachedThreadPool()
     private lateinit var dao: ScheduleDao
+    private lateinit var codec: ScheduleStorageCodec
+    @Volatile private var pendingSchoolTaskId: String? = null
+    @Volatile private var pendingSchoolKeepLogin = true
 
     override fun load() {
         dao = ScheduleDatabase.get(context).schedules()
+        codec = ScheduleStorageCodec(LocalCrypto.default(context))
     }
 
     @PluginMethod
     fun list(call: PluginCall) = background(call) {
-        JSObject().apply { put("schedules", JSArray(dao.list().map { it.toJson() })) }
+        val rows = dao.list().map { entity ->
+            val plaintext = try {
+                val decoded = codec.decode(entity.payload)
+                if (decoded.needsMigration) {
+                    runCatching { dao.put(entity.copy(payload = codec.encode(decoded.plaintext))) }
+                }
+                decoded.plaintext
+            } catch (_: Exception) {
+                ""
+            }
+            entity.toJson(plaintext)
+        }
+        JSObject().apply { put("schedules", JSArray(rows)) }
     }
 
     @PluginMethod
@@ -48,13 +66,13 @@ class SchedulePlugin : Plugin() {
         val entity = ScheduleEntity(
             scheduleId = id,
             name = name.take(120),
-            payload = payload,
+            payload = codec.encode(payload),
             updatedAt = Instant.now().toString(),
             isActive = previous?.isActive == true,
         )
         dao.save(entity, makeActive)
         ScheduleWidgetProvider.requestUpdate(context)
-        dao.get(id)?.toJson() ?: throw IOException("课表保存失败")
+        dao.get(id)?.toJson(payload) ?: throw IOException("课表保存失败")
     }
 
     @PluginMethod
@@ -92,19 +110,257 @@ class SchedulePlugin : Plugin() {
 
     @PluginMethod
     fun importFromSchool(call: PluginCall) {
-        startActivityForResult(call, Intent(context, ScheduleImportActivity::class.java), "schoolImportResult")
+        val academicYear = call.getString("academicYear")
+        val semester = call.getString("semester")
+        val keepLogin = call.getBoolean("keepLoginState", true) == true
+        val rawChannel = call.getString("channel", "auto") ?: "auto"
+        val channel = if (rawChannel == "webview") "webview" else "auto"
+        val taskId = UUID.randomUUID().toString()
+        val acquired = SchoolTaskCoordinator.tryAcquire(SchoolTaskType.SCHEDULE, taskId)
+        if (acquired == null) {
+            call.reject("已有教务任务正在进行，请先完成或取消当前任务")
+            return
+        }
+        val vault = SchoolSessionVault.get(context)
+        val vaultEpoch = vault.currentEpoch()
+        if (channel == "webview") {
+            launchScheduleWebView(call, taskId, keepLogin, vaultEpoch, "正在打开教务浏览器…")
+            return
+        }
+        apiExecutor.execute {
+            runAutoScheduleImport(
+                call = call,
+                taskId = taskId,
+                academicYear = academicYear,
+                semester = semester,
+                keepLogin = keepLogin,
+                vault = vault,
+                vaultEpoch = vaultEpoch,
+                cancelHandle = acquired.cancelHandle,
+                initialJar = null,
+                loginAttempted = false,
+                webviewFallbackAttempted = false,
+            )
+        }
+    }
+
+    @PluginMethod
+    fun cancelSchoolImport(call: PluginCall) {
+        SchoolTaskCoordinator.cancel(type = SchoolTaskType.SCHEDULE)
+        call.resolve()
+    }
+
+    private fun runAutoScheduleImport(
+        call: PluginCall,
+        taskId: String,
+        academicYear: String?,
+        semester: String?,
+        keepLogin: Boolean,
+        vault: SchoolSessionVault,
+        vaultEpoch: Long,
+        cancelHandle: CancelHandle,
+        initialJar: CookieJar?,
+        loginAttempted: Boolean,
+        webviewFallbackAttempted: Boolean,
+    ) {
+        if (cancelHandle.isCancelled()) {
+            finishScheduleCancelled(call, taskId, keepLogin, vault)
+            return
+        }
+        val jar = initialJar ?: vault.load()
+        if (!loginAttempted && !jar.hasUsableCookies()) {
+            promptScheduleLogin(call, taskId, academicYear, semester, keepLogin, vault, vaultEpoch, cancelHandle, webviewFallbackAttempted)
+            return
+        }
+        val client = SchoolApiClient(
+            vault = vault,
+            vaultEpoch = vaultEpoch,
+            initialJar = jar,
+            keepLogin = keepLogin,
+            cancelHandle = cancelHandle,
+        )
+        val outcome = client.fetchSchedule(academicYear, semester) { progress ->
+            emitImportEvent(taskId, "api", progress.stage, progress.message, progress.step, progress.totalSteps)
+        }
+        when (outcome) {
+            is ApiOutcome.Success -> {
+                try {
+                    val sourceJson = JSObject(JsonCodec.stringify(outcome.data))
+                    activity.runOnUiThread { call.resolve(JSObject().apply { put("source", sourceJson) }) }
+                } catch (_: Exception) {
+                    activity.runOnUiThread { call.reject("无法解析教务接口返回的课表数据") }
+                } finally {
+                    if (!keepLogin) clearAllSessionData(vault)
+                    SchoolTaskCoordinator.release(taskId)
+                }
+            }
+            is ApiOutcome.NeedsLogin -> {
+                if (!loginAttempted) {
+                    promptScheduleLogin(call, taskId, academicYear, semester, keepLogin, vault, vaultEpoch, cancelHandle, webviewFallbackAttempted)
+                } else if (!webviewFallbackAttempted) {
+                    launchScheduleWebView(call, taskId, keepLogin, vaultEpoch, "快速接口登录态仍不可用，正在切换浏览器通道…")
+                } else {
+                    if (!keepLogin) clearAllSessionData(vault)
+                    SchoolTaskCoordinator.release(taskId)
+                    activity.runOnUiThread { call.reject(outcome.reason) }
+                }
+            }
+            is ApiOutcome.FallbackToWebView -> {
+                if (!webviewFallbackAttempted) {
+                    launchScheduleWebView(call, taskId, keepLogin, vaultEpoch, outcome.reason)
+                } else {
+                    if (!keepLogin) clearAllSessionData(vault)
+                    SchoolTaskCoordinator.release(taskId)
+                    activity.runOnUiThread { call.reject(outcome.reason) }
+                }
+            }
+            is ApiOutcome.Cancelled -> finishScheduleCancelled(call, taskId, keepLogin, vault)
+            is ApiOutcome.Failed -> {
+                if (!keepLogin) clearAllSessionData(vault)
+                SchoolTaskCoordinator.release(taskId)
+                activity.runOnUiThread { call.reject(outcome.message) }
+            }
+        }
+    }
+
+    private fun promptScheduleLogin(
+        call: PluginCall,
+        taskId: String,
+        academicYear: String?,
+        semester: String?,
+        keepLogin: Boolean,
+        vault: SchoolSessionVault,
+        vaultEpoch: Long,
+        cancelHandle: CancelHandle,
+        webviewFallbackAttempted: Boolean,
+    ) {
+        emitImportEvent(taskId, "api", "waiting_login", "请在教务窗口完成登录，成功后将自动继续快速接口…", 1, 3)
+        val requestId = UUID.randomUUID().toString()
+        SchoolTaskCoordinator.registerLoginCallback(requestId) { loginOutcome ->
+            if (cancelHandle.isCancelled() || (!loginOutcome.succeeded && loginOutcome.errorMessage == null)) {
+                finishScheduleCancelled(call, taskId, keepLogin, vault)
+                return@registerLoginCallback
+            }
+            if (!loginOutcome.succeeded) {
+                if (!keepLogin) clearAllSessionData(vault)
+                SchoolTaskCoordinator.release(taskId)
+                activity.runOnUiThread { call.reject(loginOutcome.errorMessage ?: "教务登录失败") }
+                return@registerLoginCallback
+            }
+            apiExecutor.execute {
+                runAutoScheduleImport(
+                    call = call,
+                    taskId = taskId,
+                    academicYear = academicYear,
+                    semester = semester,
+                    keepLogin = keepLogin,
+                    vault = vault,
+                    vaultEpoch = vaultEpoch,
+                    cancelHandle = cancelHandle,
+                    initialJar = loginOutcome.jar,
+                    loginAttempted = true,
+                    webviewFallbackAttempted = webviewFallbackAttempted,
+                )
+            }
+        }
+        activity.runOnUiThread {
+            if (cancelHandle.isCancelled()) {
+                SchoolTaskCoordinator.cancelLogin(requestId)
+                return@runOnUiThread
+            }
+            try {
+                activity.startActivity(Intent(context, SchoolLoginActivity::class.java).apply {
+                    putExtra(SchoolLoginActivity.EXTRA_REQUEST_ID, requestId)
+                    putExtra(SchoolLoginActivity.EXTRA_TASK_ID, taskId)
+                    putExtra(SchoolLoginActivity.EXTRA_KEEP_LOGIN, keepLogin)
+                    putExtra(SchoolLoginActivity.EXTRA_VAULT_EPOCH, vaultEpoch)
+                    putExtra(SchoolLoginActivity.EXTRA_TITLE, "学校教务系统 · 课表登录")
+                })
+            } catch (_: Exception) {
+                SchoolTaskCoordinator.completeLogin(requestId, LoginOutcome(false, errorMessage = "无法打开教务登录页面"))
+            }
+        }
+    }
+
+    private fun launchScheduleWebView(
+        call: PluginCall,
+        taskId: String,
+        keepLogin: Boolean,
+        vaultEpoch: Long,
+        message: String,
+    ) {
+        pendingSchoolTaskId = taskId
+        pendingSchoolKeepLogin = keepLogin
+        emitImportEvent(taskId, "webview", "browser", message, 0, 0)
+        activity.runOnUiThread {
+            try {
+                startActivityForResult(
+                    call,
+                    Intent(context, ScheduleImportActivity::class.java).apply {
+                        putExtra(ScheduleImportActivity.EXTRA_TASK_ID, taskId)
+                        putExtra(ScheduleImportActivity.EXTRA_KEEP_LOGIN, keepLogin)
+                        putExtra(ScheduleImportActivity.EXTRA_VAULT_EPOCH, vaultEpoch)
+                    },
+                    "schoolImportResult",
+                )
+            } catch (error: Exception) {
+                pendingSchoolTaskId = null
+                if (!keepLogin) clearAllSessionData(SchoolSessionVault.get(context))
+                SchoolTaskCoordinator.release(taskId)
+                call.reject("无法打开教务页面", error)
+            }
+        }
+    }
+
+    private fun finishScheduleCancelled(call: PluginCall, taskId: String, keepLogin: Boolean, vault: SchoolSessionVault) {
+        if (!keepLogin) clearAllSessionData(vault)
+        SchoolTaskCoordinator.release(taskId)
+        activity.runOnUiThread { call.resolve(JSObject().apply { put("source", JSONObject.NULL) }) }
+    }
+
+    private fun clearAllSessionData(vault: SchoolSessionVault) {
+        vault.clear()
+        activity.runOnUiThread { SchoolSessionVault.clearWebViewSession() }
+    }
+
+    private fun emitImportEvent(
+        taskId: String,
+        channel: String,
+        stage: String,
+        message: String,
+        step: Int,
+        totalSteps: Int,
+    ) {
+        val event = JSObject().apply {
+            put("taskId", taskId)
+            put("channel", channel)
+            put("stage", stage)
+            put("message", message)
+            put("step", step)
+            put("totalSteps", totalSteps)
+        }
+        activity.runOnUiThread { notifyListeners("scheduleImportEvent", event, true) }
     }
 
     @ActivityCallback
     private fun schoolImportResult(call: PluginCall?, result: ActivityResult) {
+        val taskId = pendingSchoolTaskId
+        val keepLogin = pendingSchoolKeepLogin
+        pendingSchoolTaskId = null
+        if (!keepLogin) clearAllSessionData(SchoolSessionVault.get(context))
+        taskId?.let(SchoolTaskCoordinator::release)
         if (call == null) return
         val path = result.data?.getStringExtra(ScheduleImportActivity.EXTRA_FILE_PATH)
         if (result.resultCode != Activity.RESULT_OK || path.isNullOrBlank()) {
             call.resolve(JSObject().apply { put("source", JSONObject.NULL) })
             return
         }
+        val file = File(path)
+        if (file.canonicalFile.parentFile != context.cacheDir.canonicalFile || !file.name.startsWith("school-schedule-")) {
+            call.reject("课表数据路径无效")
+            return
+        }
         executor.execute {
-            val file = File(path)
             try {
                 val source = if (result.data?.getStringExtra(ScheduleImportActivity.EXTRA_SOURCE_KIND) == ScheduleImportActivity.SOURCE_QLU_DOM) {
                     if (file.length() <= 0 || file.length() > MAX_BACKUP_BYTES) throw IOException("网页课表数据为空或超过安全限制")
@@ -255,10 +511,10 @@ class SchedulePlugin : Plugin() {
         return uri.lastPathSegment ?: "课表"
     }
 
-    private fun ScheduleEntity.toJson() = JSObject().apply {
+    private fun ScheduleEntity.toJson(plaintextPayload: String) = JSObject().apply {
         put("id", scheduleId)
         put("name", name)
-        put("payload", payload)
+        put("payload", plaintextPayload)
         put("updatedAt", updatedAt)
         put("isActive", isActive)
     }

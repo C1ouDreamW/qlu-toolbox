@@ -5,8 +5,6 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.webkit.CookieManager
-import android.webkit.WebStorage
 import androidx.activity.result.ActivityResult
 import androidx.core.content.FileProvider
 import com.getcapacitor.JSArray
@@ -27,12 +25,28 @@ import org.json.JSONObject
 class GradeExportPlugin : Plugin() {
     private lateinit var repository: GradeTaskRepository
     private val workbookExecutor = Executors.newSingleThreadExecutor()
+    private val apiExecutor = Executors.newCachedThreadPool()
 
     override fun load() {
         repository = GradeTaskRepository.get(context)
+        cleanupOrphanedTempFiles()
+        repository.clearShareDirectory()
         repository.cleanupExpiredArtifacts()
         repository.reconcileInterruptedTasks()
         GradeExportCoordinator.setEventSink { event -> activity.runOnUiThread { notifyListeners("gradeExportEvent", event, true) } }
+    }
+
+    private fun cleanupOrphanedTempFiles() {
+        context.cacheDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            if ((name.startsWith("grade-api-") && name.endsWith(".xlsx")) ||
+                (name.startsWith("grade-read-") && name.endsWith(".xlsx")) ||
+                (name.startsWith("grade-transfer-") && name.endsWith(".part"))
+            ) {
+                file.delete()
+            }
+        }
     }
 
     @PluginMethod
@@ -40,34 +54,245 @@ class GradeExportPlugin : Plugin() {
         val academicYear = call.getString("academicYear", "") ?: ""
         val semester = call.getString("semester", "") ?: ""
         val keepLogin = call.getBoolean("keepLoginState", true) == true
+        val rawChannel = call.getString("channel", "auto") ?: "auto"
+        val channel = if (rawChannel == "webview") "webview" else "auto"
         if (!YEAR.matcher(academicYear).matches() || semester !in setOf("3", "12")) {
             call.reject("学年或学期参数无效")
             return
         }
-        if (repository.getActive() != null || GradeExportCoordinator.hasAttachedActivity()) {
-            call.reject("已有查分任务正在进行，请先完成或取消当前任务")
+        val taskId = UUID.randomUUID().toString()
+        val acquired = SchoolTaskCoordinator.tryAcquire(SchoolTaskType.GRADE, taskId)
+        if (acquired == null || repository.getActive() != null || GradeExportCoordinator.hasAttachedActivity()) {
+            acquired?.let { SchoolTaskCoordinator.release(it.taskId) }
+            call.reject("已有教务任务正在进行，请先完成或取消当前任务")
             return
         }
-        val taskId = UUID.randomUUID().toString()
-        repository.create(taskId, academicYear, semester)
-        GradeExportCoordinator.expectLaunch(taskId)
-        activity.startActivity(Intent(context, GradeExportActivity::class.java).apply {
-            putExtra(GradeExportActivity.EXTRA_TASK_ID, taskId)
-            putExtra(GradeExportActivity.EXTRA_ACADEMIC_YEAR, academicYear)
-            putExtra(GradeExportActivity.EXTRA_SEMESTER, semester)
-            putExtra(GradeExportActivity.EXTRA_KEEP_LOGIN, keepLogin)
-        })
+        val vault = SchoolSessionVault.get(context)
+        val vaultEpoch = vault.currentEpoch()
+        val created = repository.create(taskId, academicYear, semester)
+        if (channel == "webview") {
+            emit("status", created, "正在打开教务浏览器…", channel = "webview")
+            launchWebViewActivity(taskId, academicYear, semester, keepLogin, vaultEpoch)
+            call.resolve(JSObject().apply { put("taskId", taskId) })
+            return
+        }
         call.resolve(JSObject().apply { put("taskId", taskId) })
+        apiExecutor.execute {
+            runAutoGradeExport(
+                taskId = taskId,
+                academicYear = academicYear,
+                semester = semester,
+                keepLogin = keepLogin,
+                vault = vault,
+                vaultEpoch = vaultEpoch,
+                cancelHandle = acquired.cancelHandle,
+                initialJar = null,
+                loginAttempted = false,
+                webviewFallbackAttempted = false,
+            )
+        }
+    }
+
+    private fun runAutoGradeExport(
+        taskId: String,
+        academicYear: String,
+        semester: String,
+        keepLogin: Boolean,
+        vault: SchoolSessionVault,
+        vaultEpoch: Long,
+        cancelHandle: CancelHandle,
+        initialJar: CookieJar?,
+        loginAttempted: Boolean,
+        webviewFallbackAttempted: Boolean,
+    ) {
+        if (cancelHandle.isCancelled()) {
+            finishGradeCancelled(taskId, keepLogin, "api")
+            return
+        }
+        val jar = initialJar ?: vault.load()
+        if (!loginAttempted && !jar.hasUsableCookies()) {
+            promptGradeLogin(taskId, academicYear, semester, keepLogin, vault, vaultEpoch, cancelHandle, webviewFallbackAttempted)
+            return
+        }
+        val client = SchoolApiClient(
+            vault = vault,
+            vaultEpoch = vaultEpoch,
+            initialJar = jar,
+            keepLogin = keepLogin,
+            cancelHandle = cancelHandle,
+        )
+        val outcome = client.fetchGradeExport(academicYear, semester, context.cacheDir) { progress ->
+            val updated = repository.stage(taskId, progress.stage, progress.message)
+            updated?.let {
+                emit("status", it, progress.message, channel = "api", step = progress.step, totalSteps = progress.totalSteps)
+            }
+        }
+        when (outcome) {
+            is ApiOutcome.Success -> {
+                val exported = outcome.data
+                try {
+                    val ready = repository.artifactReady(taskId, exported.tempFile, exported.displayName, exported.sha256)
+                    if (ready != null) {
+                        emit("artifact_ready", ready, ready.message, channel = "api", step = 3, totalSteps = 3)
+                    } else {
+                        val failed = repository.fail(taskId, "SAVE_FAILED", "保存临时成绩文件失败")
+                        failed?.let { emit("error", it, it.message, code = "SAVE_FAILED", channel = "api") }
+                    }
+                } catch (_: Exception) {
+                    val failed = repository.fail(taskId, "SAVE_FAILED", "加密保存临时成绩文件失败，请重试")
+                    failed?.let { emit("error", it, it.message, code = "SAVE_FAILED", channel = "api") }
+                } finally {
+                    exported.tempFile.delete()
+                    if (!keepLogin) clearAllSessionData(vault)
+                    SchoolTaskCoordinator.release(taskId)
+                }
+            }
+            is ApiOutcome.NeedsLogin -> {
+                if (!loginAttempted) {
+                    promptGradeLogin(taskId, academicYear, semester, keepLogin, vault, vaultEpoch, cancelHandle, webviewFallbackAttempted)
+                } else if (!webviewFallbackAttempted) {
+                    val updated = repository.stage(taskId, "opening_login", "快速接口登录态仍不可用，正在切换浏览器通道…")
+                    updated?.let { emit("status", it, it.message, channel = "webview") }
+                    launchWebViewActivity(taskId, academicYear, semester, keepLogin, vaultEpoch)
+                } else {
+                    val failed = repository.fail(taskId, "SESSION_EXPIRED", outcome.reason)
+                    failed?.let { emit("error", it, it.message, code = "SESSION_EXPIRED", channel = "api") }
+                    if (!keepLogin) clearAllSessionData(vault)
+                    SchoolTaskCoordinator.release(taskId)
+                }
+            }
+            is ApiOutcome.FallbackToWebView -> {
+                if (!webviewFallbackAttempted) {
+                    val updated = repository.stage(taskId, "opening_login", outcome.reason)
+                    updated?.let { emit("status", it, it.message, channel = "webview") }
+                    launchWebViewActivity(taskId, academicYear, semester, keepLogin, vaultEpoch)
+                } else {
+                    val failed = repository.fail(taskId, "QUERY_FAILED", outcome.reason)
+                    failed?.let { emit("error", it, it.message, code = "QUERY_FAILED", channel = "api") }
+                    if (!keepLogin) clearAllSessionData(vault)
+                    SchoolTaskCoordinator.release(taskId)
+                }
+            }
+            is ApiOutcome.Cancelled -> finishGradeCancelled(taskId, keepLogin, "api")
+            is ApiOutcome.Failed -> {
+                val failed = repository.fail(taskId, outcome.code, outcome.message)
+                failed?.let { emit("error", it, it.message, code = outcome.code, channel = "api") }
+                if (!keepLogin) clearAllSessionData(vault)
+                SchoolTaskCoordinator.release(taskId)
+            }
+        }
+    }
+
+    private fun promptGradeLogin(
+        taskId: String,
+        academicYear: String,
+        semester: String,
+        keepLogin: Boolean,
+        vault: SchoolSessionVault,
+        vaultEpoch: Long,
+        cancelHandle: CancelHandle,
+        webviewFallbackAttempted: Boolean,
+    ) {
+        val updated = repository.stage(taskId, "waiting_login", "请在教务窗口完成登录，成功后将自动继续快速接口…")
+        updated?.let { emit("status", it, it.message, channel = "api", step = 1, totalSteps = 3) }
+        val requestId = UUID.randomUUID().toString()
+        SchoolTaskCoordinator.registerLoginCallback(requestId) { loginOutcome ->
+            if (cancelHandle.isCancelled() || (!loginOutcome.succeeded && loginOutcome.errorMessage == null)) {
+                finishGradeCancelled(taskId, keepLogin, "api")
+                return@registerLoginCallback
+            }
+            if (!loginOutcome.succeeded) {
+                val message = loginOutcome.errorMessage ?: "教务登录失败"
+                val failed = repository.fail(taskId, "LOGIN_FAILED", message)
+                failed?.let { emit("error", it, it.message, code = "LOGIN_FAILED", channel = "api") }
+                if (!keepLogin) clearAllSessionData(vault)
+                SchoolTaskCoordinator.release(taskId)
+                return@registerLoginCallback
+            }
+            apiExecutor.execute {
+                runAutoGradeExport(
+                    taskId = taskId,
+                    academicYear = academicYear,
+                    semester = semester,
+                    keepLogin = keepLogin,
+                    vault = vault,
+                    vaultEpoch = vaultEpoch,
+                    cancelHandle = cancelHandle,
+                    initialJar = loginOutcome.jar,
+                    loginAttempted = true,
+                    webviewFallbackAttempted = webviewFallbackAttempted,
+                )
+            }
+        }
+        activity.runOnUiThread {
+            if (cancelHandle.isCancelled()) {
+                SchoolTaskCoordinator.cancelLogin(requestId)
+                return@runOnUiThread
+            }
+            try {
+                activity.startActivity(Intent(context, SchoolLoginActivity::class.java).apply {
+                    putExtra(SchoolLoginActivity.EXTRA_REQUEST_ID, requestId)
+                    putExtra(SchoolLoginActivity.EXTRA_TASK_ID, taskId)
+                    putExtra(SchoolLoginActivity.EXTRA_KEEP_LOGIN, keepLogin)
+                    putExtra(SchoolLoginActivity.EXTRA_VAULT_EPOCH, vaultEpoch)
+                })
+            } catch (_: Exception) {
+                SchoolTaskCoordinator.completeLogin(requestId, LoginOutcome(false, errorMessage = "无法打开教务登录页面"))
+            }
+        }
+    }
+
+    private fun launchWebViewActivity(
+        taskId: String,
+        academicYear: String,
+        semester: String,
+        keepLogin: Boolean,
+        vaultEpoch: Long,
+    ) {
+        GradeExportCoordinator.expectLaunch(taskId)
+        activity.runOnUiThread {
+            try {
+                activity.startActivity(Intent(context, GradeExportActivity::class.java).apply {
+                    putExtra(GradeExportActivity.EXTRA_TASK_ID, taskId)
+                    putExtra(GradeExportActivity.EXTRA_ACADEMIC_YEAR, academicYear)
+                    putExtra(GradeExportActivity.EXTRA_SEMESTER, semester)
+                    putExtra(GradeExportActivity.EXTRA_KEEP_LOGIN, keepLogin)
+                    putExtra(GradeExportActivity.EXTRA_VAULT_EPOCH, vaultEpoch)
+                })
+            } catch (_: Exception) {
+                val failed = repository.fail(taskId, "LAUNCH_FAILED", "无法打开教务浏览器页面")
+                failed?.let { emit("error", it, it.message, code = "LAUNCH_FAILED", channel = "webview") }
+                SchoolTaskCoordinator.release(taskId)
+            }
+        }
+    }
+
+    private fun finishGradeCancelled(taskId: String, keepLogin: Boolean, channel: String) {
+        val updated = repository.cancel(taskId, "操作已取消")
+        updated?.let { emit("cancelled", it, "操作已取消", channel = channel) }
+        if (!keepLogin) clearAllSessionData(SchoolSessionVault.get(context))
+        SchoolTaskCoordinator.release(taskId)
+    }
+
+    private fun clearAllSessionData(vault: SchoolSessionVault) {
+        vault.clear()
+        activity.runOnUiThread { SchoolSessionVault.clearWebViewSession() }
     }
 
     @PluginMethod
     fun cancel(call: PluginCall) {
         val taskId = call.getString("taskId", "") ?: ""
-        if (GradeExportCoordinator.cancel(taskId)) { call.resolve(); return }
+        val coordinatorCancelled = SchoolTaskCoordinator.cancel(taskId = taskId, type = SchoolTaskType.GRADE)
+        val activityCancelled = GradeExportCoordinator.cancel(taskId)
+        if (coordinatorCancelled || activityCancelled) {
+            call.resolve()
+            return
+        }
         val task = repository.get(taskId)
         if (task?.outcome == "running") {
             val updated = repository.cancel(taskId, "操作已取消")
             updated?.let { emit("cancelled", it, "操作已取消") }
+            SchoolTaskCoordinator.release(taskId)
             call.resolve()
         } else call.reject("查分页面已关闭或任务不存在")
     }
@@ -103,7 +328,7 @@ class GradeExportPlugin : Plugin() {
     }
 
     private fun startSave(call: PluginCall, task: GradeTaskEntity) {
-        if (repository.artifactFile(task) == null) {
+        if (!repository.hasArtifact(task)) {
             repository.markUnavailable(task.taskId)
             call.reject("ARTIFACT_UNAVAILABLE")
             return
@@ -121,27 +346,34 @@ class GradeExportPlugin : Plugin() {
         if (call == null) return
         val taskId = call.getString("taskId", "") ?: ""
         val task = repository.get(taskId)
-        val source = task?.let(repository::artifactFile)
         val destination = result.data?.data
         if (result.resultCode != Activity.RESULT_OK || destination == null) {
             task?.let { emit("save_cancelled", it, "已取消保存，导出文件仍可再次保存") }
             call.resolve(JSObject().apply { put("savedArtifact", JSONObject.NULL) })
             return
         }
-        if (task == null || source == null) { call.reject("ARTIFACT_UNAVAILABLE"); return }
-        try {
-            source.inputStream().use { input ->
-                context.contentResolver.openOutputStream(destination, "w")?.use(input::copyTo)
-                    ?: throw IOException("系统未提供可写输出流")
-            }
+        if (task == null || !repository.hasArtifact(task)) { call.reject("ARTIFACT_UNAVAILABLE"); return }
+        workbookExecutor.execute {
             try {
-                context.contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            } catch (_: SecurityException) { }
-            val saved = repository.markSaved(taskId, destination.toString()) ?: task
-            emit("artifact_saved", saved, "成绩文件已保存")
-            call.resolve(JSObject().apply { put("savedArtifact", saved.toJsObject().getJSONObject("savedArtifact")) })
-        } catch (_: IOException) {
-            call.reject("保存文件失败，请检查目标位置后重试")
+                val copied = context.contentResolver.openOutputStream(destination, "w")?.use { output ->
+                    repository.copyDecryptedArtifactTo(task, output)
+                } ?: throw IOException("系统未提供可写输出流")
+                if (!copied) {
+                    repository.markUnavailable(taskId)
+                    activity.runOnUiThread { call.reject("ARTIFACT_UNAVAILABLE") }
+                    return@execute
+                }
+                try {
+                    context.contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                } catch (_: SecurityException) { }
+                val saved = repository.markSaved(taskId, destination.toString()) ?: task
+                emit("artifact_saved", saved, "成绩文件已保存")
+                activity.runOnUiThread {
+                    call.resolve(JSObject().apply { put("savedArtifact", saved.toJsObject().getJSONObject("savedArtifact")) })
+                }
+            } catch (_: IOException) {
+                activity.runOnUiThread { call.reject("保存文件失败，请检查目标位置后重试") }
+            }
         }
     }
 
@@ -149,16 +381,28 @@ class GradeExportPlugin : Plugin() {
     fun shareArtifact(call: PluginCall) {
         val task = repository.getByArtifact(call.getString("artifactId", "") ?: "")
         if (task == null) { call.reject("ARTIFACT_UNAVAILABLE"); return }
-        val uri = readableUri(task)
-        if (uri == null) { repository.markUnavailable(task.taskId); call.reject("ARTIFACT_UNAVAILABLE"); return }
-        try {
-            activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                type = GradeTaskRepository.XLSX_MIME
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }, "分享成绩文件"))
-            call.resolve()
-        } catch (_: ActivityNotFoundException) { call.reject("未找到可接收 XLSX 的应用") }
+        workbookExecutor.execute {
+            val uri = try {
+                readableUri(task)
+            } catch (_: IOException) {
+                null
+            }
+            activity.runOnUiThread {
+                if (uri == null) {
+                    repository.markUnavailable(task.taskId)
+                    call.reject("ARTIFACT_UNAVAILABLE")
+                    return@runOnUiThread
+                }
+                try {
+                    activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = GradeTaskRepository.XLSX_MIME
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }, "分享成绩文件"))
+                    call.resolve()
+                } catch (_: ActivityNotFoundException) { call.reject("未找到可接收 XLSX 的应用") }
+            }
+        }
     }
 
     @PluginMethod
@@ -184,14 +428,28 @@ class GradeExportPlugin : Plugin() {
     @PluginMethod
     fun readArtifactWorkbook(call: PluginCall) {
         val task = repository.getByArtifact(call.getString("artifactId", "") ?: "")
-        val file = task?.let(repository::artifactFile)
-        if (task == null || file == null) {
+        if (task == null || !repository.hasArtifact(task)) {
             task?.let { repository.markUnavailable(it.taskId) }
             call.reject("ARTIFACT_UNAVAILABLE")
             return
         }
         workbookExecutor.execute {
-            resolveWorkbook(call, file, task.displayName ?: "成绩.xlsx")
+            try {
+                val rows = repository.withDecryptedArtifactFile(task, context.cacheDir) { tempFile ->
+                    WorkbookValidator.readRows(tempFile)
+                }
+                val workbook = workbookObject(task.displayName ?: "成绩.xlsx", rows)
+                activity.runOnUiThread { call.resolve(JSObject().apply { put("workbook", workbook) }) }
+            } catch (error: IOException) {
+                activity.runOnUiThread {
+                    if (error.message == "ARTIFACT_UNAVAILABLE") {
+                        repository.markUnavailable(task.taskId)
+                        call.reject("ARTIFACT_UNAVAILABLE")
+                    } else {
+                        call.reject("无法读取成绩文件：${error.message ?: "文件格式无效"}")
+                    }
+                }
+            }
         }
     }
 
@@ -229,11 +487,10 @@ class GradeExportPlugin : Plugin() {
 
     @PluginMethod
     fun clearLoginState(call: PluginCall) {
+        SchoolSessionVault.get(context).clear()
+        repository.clearShareDirectory()
         activity.runOnUiThread {
-            CookieManager.getInstance().removeAllCookies {
-                CookieManager.getInstance().flush()
-                WebStorage.getInstance().deleteAllData()
-                bridge.webView.clearCache(true)
+            SchoolSessionVault.clearWebViewSession(bridge.webView) {
                 call.resolve()
             }
         }
@@ -241,14 +498,6 @@ class GradeExportPlugin : Plugin() {
 
     private fun resolveTask(call: PluginCall, task: GradeTaskEntity?) {
         call.resolve(JSObject().apply { put("task", task?.toJsObject() ?: JSONObject.NULL) })
-    }
-
-    private fun resolveWorkbook(call: PluginCall, file: File, fileName: String) {
-        try {
-            call.resolve(JSObject().apply { put("workbook", workbookObject(fileName, WorkbookValidator.readRows(file))) })
-        } catch (error: IOException) {
-            call.reject("无法读取成绩文件：${error.message ?: "文件格式无效"}")
-        }
     }
 
     private fun workbookObject(fileName: String, rows: List<List<String>>): JSObject = JSObject().apply {
@@ -283,15 +532,28 @@ class GradeExportPlugin : Plugin() {
     }
 
     private fun readableUri(task: GradeTaskEntity): Uri? {
-        val file = repository.artifactFile(task)
-        if (file != null) return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val shareFile = repository.prepareShareFile(task)
+        if (shareFile != null) return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareFile)
         return task.savedUri?.let(Uri::parse)
     }
 
-    private fun emit(type: String, task: GradeTaskEntity, message: String) {
+    private fun emit(
+        type: String,
+        task: GradeTaskEntity,
+        message: String,
+        code: String? = null,
+        channel: String? = null,
+        step: Int? = null,
+        totalSteps: Int? = null,
+    ) {
         GradeExportCoordinator.emit(JSObject().apply {
             put("type", type); put("seq", task.seq); put("taskId", task.taskId); put("stage", task.stage); put("message", message)
-            if (type == "artifact_saved") put("savedArtifact", task.toJsObject().getJSONObject("savedArtifact"))
+            if (code != null) put("code", code)
+            if (channel != null) put("channel", channel)
+            if (step != null) put("step", step)
+            if (totalSteps != null) put("totalSteps", totalSteps)
+            if (type == "artifact_ready") task.toJsObject().optJSONObject("artifact")?.let { put("artifact", it) }
+            if (type == "artifact_saved") task.toJsObject().optJSONObject("savedArtifact")?.let { put("savedArtifact", it) }
         })
     }
 
