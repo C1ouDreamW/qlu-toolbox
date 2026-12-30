@@ -19,6 +19,7 @@ import { datesForWeek, resolveDefaultTerm, resolveScheduleDay, resolveTermSettin
 
 export * from './calendar'
 export * from './remoteConfig'
+export * from './startupRequests'
 
 export const GRADE_EXPORT_MAX_BYTES = 20 * 1024 * 1024
 export const GRADE_EXPORT_CHUNK_CHARS = 128 * 1024
