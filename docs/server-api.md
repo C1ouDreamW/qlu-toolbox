@@ -41,8 +41,16 @@
 | 通用热更新配置包 | `GET /public/channels/{channel}/config.json` | 纯声明式配置数据（Data-only JSON），单渠道上限 `256 KiB`，详见下文。 |
 | 统一渠道公告 | `GET /public/channels/{channel}/announcement.json` | 始终返回 `200`。有生效公告时返回 `{ "schemaVersion": 1, "active": true, "announcement": { ... } }`；无公告时返回 `{ "schemaVersion": 1, "active": false, "announcement": null }`。 |
 | 匿名反馈提交 | `POST /api/v1/feedback` | 请求体上限 `16 KiB`（超限返回 `413`），实施防刷限流；字段与兼容路由一致，`platform` 支持 `"desktop"` \| `"android"` \| `"windows"` \| `"macos"`；成功返回 `201 { "id": "..." }`。 |
-| 新版匿名活跃心跳 | `GET /api/v1/telemetry/beacon` | 查询参数：`client`、`channel`、`v`、`os`、`arch`、`id`（匿名 UUID）。返回 `204 No Content`。 |
+| 新版匿名活跃心跳 | `GET /api/v1/telemetry/beacon` | 查询参数：`client`、`channel`、`v`、`os`、`arch`（仅桌面端）、`id`（匿名 UUID）。返回 `204 No Content`。 |
 | 公开探活 | `GET /api/v1/health` | 正常返回 `200 { "status": "ok" }`，异常返回 `503`。 |
+
+### 客户端启动请求
+
+首次同意使用须知及后续启动时按需请求，不轮询。按渠道和用途在本机记录请求时间；自动请求失败后至少退避 5 分钟，热配置仍可读取合法旧缓存。Android 重新开启更新或统计开关时也遵守相同限制。
+
+- 仅 Stable 开启匿名统计时发送心跳，收到 `204` 才计入本地自然日的成功次数，每日一次。
+- 有效更新检查结果使自动检查暂停 6 小时；手动检查独立限频 30 秒，成功后刷新自动检查时间。Android 强制更新在下次启动重新核验，不缓存 APK 地址。安装时仍实时读取下载策略。
+- 有效公告和明确的无公告结果均缓存 1 小时，展示前仍检查有效期和已读状态；无效响应不按无公告处理。热配置继续按 `ttlSeconds` 重验。
 
 ### `distribution.json` 示例
 
