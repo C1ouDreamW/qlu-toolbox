@@ -13,10 +13,6 @@ const selected = paths => Object.entries(affectedChecks(paths))
 
 test('selects only the affected client and infrastructure checks', () => {
   for (const [paths, expected] of [
-    [['backend/portal/views.py'], []],
-    [['frontend/website/public/downloads.mjs'], []],
-    [['frontend/console/src/App.vue'], []],
-    [['backend/tests/test_feedback_server.py', 'deploy/server/compose.yaml'], []],
     [['apps/desktop/src/App.vue'], ['windows', 'macos']],
     [['apps/desktop/scripts/build.bat'], ['windows']],
     [['apps/desktop/assets/lumatile-alpha.icns'], ['macos']],
@@ -24,7 +20,7 @@ test('selects only the affected client and infrastructure checks', () => {
     [['apps/desktop/src-tauri/src/main.rs'], ['windows', 'macos']],
     [['scripts/desktop-tauri.mjs'], ['windows', 'macos', 'release']],
     [['apps/mobile/src/App.vue'], ['android']],
-    [['apps/mobile/android/app/build.gradle', 'backend/jobs.py'], ['android']],
+    [['apps/mobile/android/app/build.gradle', 'docs/server-api.md'], ['android']],
     [['packages/school-web/qlu-schedule-dom.js'], ['windows', 'macos', 'android']],
     [['packages/release-contract/update-contract.mjs'], ['windows', 'macos', 'android', 'release']],
     [['package-lock.json'], ['windows', 'macos', 'android', 'release']],
@@ -33,10 +29,8 @@ test('selects only the affected client and infrastructure checks', () => {
     [['scripts/detach-dmg.mjs'], ['macos', 'release']],
     [['tests/updates.test.mjs'], ['release']],
     [['tests/release-pipeline.test.mjs'], ['release']],
-    [['deploy/server/promote-android.sh'], ['workflows']],
-    [['.github/workflows/website.yml'], ['workflows', 'release']],
-    [['deploy/update-source/nginx.conf'], ['legacy']],
-    [['docs/releasing.md', 'apps/mobile/README.md', 'tools/logo-animation/src/index.ts'], []],
+    [['.github/workflows/release-android.yml'], ['workflows', 'release']],
+    [['docs/releasing.md', 'docs/server-api.md', 'README.md', 'apps/mobile/README.md', 'tools/logo-animation/src/index.ts'], []],
   ]) {
     assert.deepEqual(selected(paths), expected, paths.join(', '))
   }
@@ -48,21 +42,23 @@ test('scopes main pushes and keeps the PR jobs available as status checks', () =
   assert.equal(workflow.on.pull_request, null)
   const gates = {
     'verify-windows': 'windows', 'verify-macos': 'macos', 'verify-android': 'android',
-    'verify-workflows': 'workflows', 'verify-release-tools': 'release', 'verify-legacy-update-source': 'legacy',
+    'verify-workflows': 'workflows', 'verify-release-tools': 'release',
   }
   for (const [job, check] of Object.entries(gates)) {
     assert.equal(workflow.jobs[job].needs, 'changes')
     assert.equal(workflow.jobs[job].if, `\${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.${check} == 'true') }}`)
     assert.ok(workflow.jobs.changes.outputs[check])
   }
+  assert.equal(workflow.jobs['verify-legacy-update-source'], undefined)
+  assert.equal(workflow.jobs.changes.outputs.legacy, undefined)
   const triggers = path => workflow.on.push.paths.reduce((included, pattern) => {
     const exclude = pattern.startsWith('!')
     return posix.matchesGlob(path, exclude ? pattern.slice(1) : pattern) ? !exclude : included
   }, false)
-  for (const path of ['apps/desktop/src/App.vue', 'apps/mobile/src/App.vue', 'deploy/server/promote-android.sh', '.github/workflows/ci.yml']) {
+  for (const path of ['apps/desktop/src/App.vue', 'apps/mobile/src/App.vue', '.github/workflows/ci.yml']) {
     assert.ok(triggers(path), path)
   }
-  for (const path of ['backend/jobs.py', 'frontend/website/public/index.html', 'frontend/console/index.html', 'deploy/server/compose.yaml', 'scripts/publish_announcement.py', 'README.md']) {
+  for (const path of ['README.md', 'docs/server-api.md', 'tools/logo-animation/src/index.ts', 'uv.lock']) {
     assert.ok(!triggers(path), path)
   }
 })
@@ -79,7 +75,7 @@ test('uses the whole push range, the PR merge base, and both paths of a rename',
   git('init', '-qb', 'main')
   mkdirSync(join(root, 'apps/desktop'), { recursive: true })
   mkdirSync(join(root, 'apps/mobile'), { recursive: true })
-  mkdirSync(join(root, 'backend'), { recursive: true })
+  mkdirSync(join(root, 'docs'), { recursive: true })
   writeFileSync(join(root, 'apps/desktop/shared.txt'), 'move me')
   const base = commit('base')
   git('checkout', '-qb', 'feature')
@@ -88,8 +84,8 @@ test('uses the whole push range, the PR merge base, and both paths of a rename',
   writeFileSync(join(root, 'README.md'), 'unrelated docs')
   const head = commit('docs')
   git('checkout', '-q', 'main')
-  mkdirSync(join(root, 'backend'), { recursive: true })
-  writeFileSync(join(root, 'backend/jobs.py'), 'new base change')
+  mkdirSync(join(root, 'docs'), { recursive: true })
+  writeFileSync(join(root, 'docs/notes.md'), 'new base change')
   const updatedBase = commit('base changed')
   const expected = ['README.md', 'apps/desktop/shared.txt', 'apps/mobile/shared.txt']
   assert.deepEqual(changedPaths('push', { before: base, after: head }, root).sort(), expected)
@@ -97,7 +93,7 @@ test('uses the whole push range, the PR merge base, and both paths of a rename',
     base: { sha: updatedBase }, head: { sha: head },
   } }, root).sort(), expected)
   assert.deepEqual(selected(expected), ['windows', 'macos', 'android'])
-  const all = ['windows', 'macos', 'android', 'workflows', 'release', 'legacy']
+  const all = ['windows', 'macos', 'android', 'workflows', 'release']
   assert.deepEqual(selected(changedPaths('workflow_dispatch', {}, root)), all)
   assert.deepEqual(selected(changedPaths('push', { before: '0'.repeat(40), after: head }, root)), all)
 })

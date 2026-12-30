@@ -23,7 +23,7 @@ function matches(path, input) {
 }
 
 export function affectedChecks(paths) {
-  if (paths === undefined) return { windows: true, macos: true, android: true, workflows: true, release: true, legacy: true }
+  if (paths === undefined) return { windows: true, macos: true, android: true, workflows: true, release: true }
   const files = paths.filter(path => !path.endsWith('.md'))
   const changed = (...inputs) => files.some(file => inputs.some(input => matches(file, input)))
   const windowsOnly = file => !macosInputs.includes(file) && windowsInputs.some(input => matches(file, input))
@@ -36,14 +36,13 @@ export function affectedChecks(paths) {
     macos: desktop || changed(...macosInputs),
     android: clients || androidHelpers || changed('apps/mobile/', 'scripts/android-apk-verification.mjs'),
     workflows: androidHelpers || changed(
-      '.github/workflows/', '.github/scripts/', 'scripts/workflow-powershell.mjs', 'deploy/server/promote-android.sh',
+      '.github/workflows/', '.github/scripts/', 'scripts/workflow-powershell.mjs',
     ),
     release: changed(
       '.github/workflows/', 'package.json', 'package-lock.json', 'packages/release-contract/',
       'config/release-versions.json', 'config/release-migration.json', 'apps/mobile/package.json',
     ) || files.some(file => (/^scripts\/.+\.mjs$/.test(file) && !['scripts/doctor.mjs', 'scripts/workflow-powershell.mjs'].includes(file))
       || (/^tests\/.+\.test\.mjs$/.test(file) && file !== 'tests/desktop.test.mjs')),
-    legacy: changed('deploy/update-source/', 'scripts/check-update-source.sh', '.github/workflows/ci.yml'),
   }
 }
 

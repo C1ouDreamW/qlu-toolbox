@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -9,7 +9,6 @@ import { buildInformation, channelIdentity } from '../packages/release-contract/
 import { artifactFileNames, desktopTarget } from '../packages/release-contract/update-contract.mjs'
 import { assertPromotion, createReleaseBundle, manifestTarget, sha256, taggedRelease, verifyReleaseFiles } from '../scripts/release-artifacts.mjs'
 import { prepareAndroidBackup } from '../scripts/prepare-android-backup.mjs'
-import { promoteManifest } from '../scripts/promote-update-manifest.mjs'
 import { publishPlatformRelease, publishRelease } from '../scripts/publish-release.mjs'
 
 async function temporary(t) {
@@ -81,37 +80,6 @@ test('bundle generation refuses missing portable assets and mismatched build ide
   await assert.rejects(readdir(options.output), /ENOENT/)
 })
 
-test('independent promotion preserves other platforms and refuses late older deployments', async t => {
-  const win = await buildFixture(t, 'windows', '2.0.7')
-  const old = await buildFixture(t, 'windows', '2.0.6')
-  const mac = await buildFixture(t, 'macos', '2.0.8')
-  const data = await temporary(t)
-  await mkdir(join(data, 'stable'))
-  const sentinel = '{"versionCode":15,"preserve":"Android"}\n'
-  await writeFile(join(data, 'stable/android.json'), sentinel)
-  await writeFile(join(data, 'stable/announcement.json'), '{"preserve":"announcement"}\n')
-  for (const bundle of [old, win, mac]) await cp(join(bundle.output, 'releases'), join(data, 'releases'), { recursive: true })
-  await Promise.all([
-    promoteManifest({ platform: 'windows', manifest: win.stable, data }),
-    promoteManifest({ platform: 'macos', manifest: mac.stable, data }),
-  ])
-  await assert.rejects(promoteManifest({ platform: 'windows', manifest: old.stable, data }), /rollback/)
-  assert.equal(JSON.parse(await readFile(join(data, 'stable/windows-x64.json'), 'utf8')).version, '2.0.7')
-  assert.equal(await readFile(join(data, 'stable/android.json'), 'utf8'), sentinel)
-  assert.equal(await readFile(join(data, 'stable/announcement.json'), 'utf8'), '{"preserve":"announcement"}\n')
-  assert.deepEqual((await readdir(join(data, 'stable'))).sort(), ['android.json', 'announcement.json', 'macos-arm64.json', 'windows-x64.json'])
-})
-
-test('promotion refuses missing or corrupted uploaded artifacts before switching stable', async t => {
-  const fixture = await buildFixture(t, 'android')
-  const data = await temporary(t)
-  await assert.rejects(promoteManifest({ platform: 'android', manifest: fixture.stable, data }), /ENOENT/)
-  await cp(join(fixture.output, 'releases'), join(data, 'releases'), { recursive: true })
-  await writeFile(join(data, 'releases', fixture.identity.tag, 'LumaTile-Android-v2.0.6.apk'), 'corrupted bytes')
-  await assert.rejects(promoteManifest({ platform: 'android', manifest: fixture.stable, data }), /does not match/)
-  assert.deepEqual(await readdir(join(data, 'stable')), [])
-})
-
 test('Android bundles reject APK replacement after signing and mismatched certificate reports', async t => {
   const fixture = await buildFixture(t, 'android')
   const options = { identity: fixture.identity, artifacts: fixture.artifacts, verification: fixture.verification, output: join(fixture.root, 'another-output') }
@@ -145,14 +113,6 @@ test('desktop publication requires increasing native counters across base versio
     const { buildNumber, nativeBuildVersion, ...unknownBaseline } = current
     assert.throws(() => assertPromotion(platform, unknownBaseline, next), /verified native build counter baseline/)
   }
-})
-
-test('desktop deployment refuses an unknown native counter before creating a pointer', async t => {
-  const fixture = await buildFixture(t, 'macos')
-  const { buildNumber, nativeBuildVersion, ...missing } = fixture.stable
-  const data = join(fixture.root, 'server')
-  await assert.rejects(promoteManifest({ platform: 'macos', manifest: missing, data }), /verified native build counter/)
-  await assert.rejects(readdir(data), /ENOENT/)
 })
 
 test('publisher checks older public desktop native counters even if the current primary pointer is stale', async t => {
@@ -344,9 +304,8 @@ test('Android publishing checks all public platform versionCodes and keeps every
   assert.equal(next.manifest.sha256, next.stable.sha256)
 })
 
-test('Alpha bundles and concurrent promotion touch only their own channel and platform', async t => {
+test('Alpha bundles isolate their own channel and platform identity', async t => {
   const alpha = await buildFixture(t, 'windows', '2.1.0-alpha.10', 16, 'alpha')
-  const old = await buildFixture(t, 'windows', '2.1.0-alpha.2', 16, 'alpha')
   const android = await buildFixture(t, 'android', '2.1.0-alpha.1', 1, 'alpha')
   const stable = await buildFixture(t, 'windows', '2.0.7')
   assert.deepEqual((await readdir(alpha.output)).sort(), ['alpha', 'releases'])
@@ -354,19 +313,6 @@ test('Alpha bundles and concurrent promotion touch only their own channel and pl
   assert.equal(android.manifest.applicationId, 'io.github.c1oudreamw.lumatile.alpha')
   assert.equal(android.manifest.tag, android.identity.tag)
   assert.equal(android.manifest.commit, android.identity.commit)
-  const data = await temporary(t)
-  for (const bundle of [alpha, old, stable, android]) await cp(join(bundle.output, 'releases'), join(data, 'releases'), { recursive: true })
-  await Promise.all([
-    promoteManifest({ platform: 'windows', channel: 'alpha', manifest: alpha.stable, data }),
-    promoteManifest({ platform: 'windows', manifest: stable.stable, data }),
-    promoteManifest({ platform: 'android', channel: 'alpha', manifest: android.stable, data }),
-  ])
-  const stableBytes = await readFile(join(data, 'stable/windows-x64.json'), 'utf8')
-  await assert.rejects(promoteManifest({ platform: 'windows', channel: 'alpha', manifest: old.stable, data }), /rollback/)
-  await assert.rejects(promoteManifest({ platform: 'windows', channel: 'stable', manifest: alpha.stable, data }))
-  assert.equal(await readFile(join(data, 'stable/windows-x64.json'), 'utf8'), stableBytes)
-  assert.deepEqual((await readdir(join(data, 'stable'))), ['windows-x64.json'])
-  assert.deepEqual((await readdir(join(data, 'alpha'))).sort(), ['android.json', 'windows-x64.json'])
   assert.throws(() => assertPromotion('windows', stable.stable, alpha.stable), /channels/)
   assert.throws(() => assertPromotion('android', android.stable, { ...android.stable, applicationId: 'io.github.c1oudreamw.lumatile' }), /application IDs/)
 })

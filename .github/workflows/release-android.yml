@@ -1,4 +1,4 @@
-# Keep the workflow path that the Android deployment job already validates.
+# Unified release workflow for Windows x64, macOS arm64 and Android.
 name: Release LumaTile
 
 on:
@@ -181,7 +181,6 @@ jobs:
     timeout-minutes: 15
     outputs:
       artifact: ${{ steps.bundle.outputs.name }}
-      deploy_artifact: ${{ steps.bundle.outputs.deploy_name }}
     env:
       RELEASE_EXPECTED_COMMIT: ${{ needs.android.outputs.commit }}
       RELEASE_UNSIGNED_SHA256: ${{ needs.android.outputs.unsigned_sha256 }}
@@ -235,25 +234,15 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_ALPHA_KEY_PASSWORD }}
           RELEASE_VERSION: ${{ needs.android.outputs.version }}
         run: node scripts/prepare-android-signing.mjs sign "$GITHUB_REF_NAME" unsigned/app-release-unsigned.apk unsigned/unsigned-receipt.json "artifacts/LumaTile-Alpha-Android-v$RELEASE_VERSION.apk" verification.json
-      - name: Generate release and mirror bundles from the signed bytes
+      - name: Generate release bundle from the signed bytes
         id: bundle
-        env:
-          RELEASE_CHANNEL: ${{ needs.android.outputs.channel }}
-          RELEASE_VERSION: ${{ needs.android.outputs.version }}
         run: |
           node scripts/build-release-bundle.mjs android "$GITHUB_REF_NAME" artifacts verification.json update-source
-          node scripts/build-release-bundle.mjs android "$GITHUB_REF_NAME" artifacts verification.json android-mirror --android-mirror
           echo "name=release-android-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          echo "deploy_name=update-source-android-$RELEASE_CHANNEL-$RELEASE_VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.bundle.outputs.name }}
           path: update-source
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ${{ steps.bundle.outputs.deploy_name }}
-          path: android-mirror
           if-no-files-found: error
 
   publish:
@@ -312,17 +301,3 @@ jobs:
           git commit -m "chore(android): 更新 $GITHUB_REF_NAME 的公开更新清单"
           git -c credential.helper='!f() { printf "%s\n" "username=x-access-token" "password=$GITHUB_TOKEN"; }; f' push --set-upstream origin "$branch"
           echo "[创建 Android 备用清单 PR]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?quick_pull=1)；通过必需检查后合并。" >> "$GITHUB_STEP_SUMMARY"
-
-  deploy:
-    name: Deploy the signed APK to the update server
-    needs: [android, sign, publish]
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/deploy-server.yml
-    with:
-      target: android-${{ needs.android.outputs.channel }}
-      run_id: ${{ format('{0}', github.run_id) }}
-      artifact: ${{ needs.sign.outputs.deploy_artifact }}
-    secrets:
-      LUMATILE_DEPLOY_KEY: ${{ secrets.LUMATILE_DEPLOY_KEY }}
