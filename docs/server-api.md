@@ -4,14 +4,14 @@
 
 - **主服务域名**：`https://api.lumatile.cn`
 - **历史兼容域名**：`https://lumatile.ishua.cloud`（仅用于兼容已发布旧客户端）
-- **官网下载页**：`https://lumatile.cn/download/`
-- **公开渠道**：`stable`、`alpha`（`debug` 渠道关闭在线更新、公告与匿名统计）
+- **客户端官方下载入口**：`https://lumatile.cn`
+- **公开渠道**：`stable`、`alpha`（`debug` 渠道关闭在线更新、公告、热更新配置与匿名统计）
 
 > 隐私底线：服务端绝不收集、中转或存储用户的教务账号、密码、Cookie、课表或成绩数据。本文档仅描述面向客户端的公开只读数据面与匿名上报接口，不包含任何私有管理接口。
 
-## 一、当前客户端已接入的兼容端点（`v2.0.4` / 当前主干）
+## 一、旧版客户端的兼容端点（`v2.0.4` 等）
 
-以下端点用于保证已发布客户端与当前主干平滑过渡，服务端在隔离兼容层持续提供：
+服务端在隔离兼容层持续为已发布的旧版客户端提供以下端点：
 
 | 用途 | 方法与地址 | 请求 / 响应要点 |
 | --- | --- | --- |
@@ -22,9 +22,7 @@
 | 匿名活跃心跳 | `GET https://lumatile.ishua.cloud/beacon/{desktop\|android}` | 查询参数：`v`、`os`、`arch`（桌面端）、`id`（随机安装 UUID）。返回 `204 No Content`，不含任何个人或学业数据。 |
 | 下载页跳转 | `https://lumatile.cn/download/#download-{windows\|mac\|android}` | 桌面端更新提示及移动端外链跳转入口。 |
 
-## 二、新版统一公开契约（阶段 3 客户端接入）
-
-服务端已上线以下统一公开契约，待阶段 3 客户端改造时逐步迁移接入。
+## 二、现行统一公开契约
 
 ### 通用约定
 
@@ -69,7 +67,8 @@
 
 - `artifacts` 按资产角色组织：Android 为 `apk`，Windows 为 `installer`（`hosted: true`）与 `portable`（`.zip`，`hosted: false`、`directUrl: null`），macOS 为 `dmg`。
 - 每个资产对象包含：`filename`、`size`、`sha256`、`hosted`、`directUrl`、`githubUrl`。
-- 客户端在下载与安装前必须继续核验渠道、版本递增、包身份与 SHA-256，并在直连关闭或失败时回退至 `githubUrl`。
+- 客户端先校验自建分端清单，有效结果直接采用。清单不可用时才检查 GitHub 备用源。手动检查失败时可前往 `https://lumatile.cn`。
+- Android 在用户下载时查询 `groups.android.mode`。`server` 优先使用 `directUrl`，仅传输或 HTTP 失败可回退至 `githubUrl`。`website` 及策略读取失败时直接使用 `githubUrl`。安装前仍严格校验 APK 的身份、版本号、签名和 SHA-256。
 
 ### `config.json` 通用热更新配置包
 
@@ -113,3 +112,5 @@
 1. **忽略未知模块与未知字段**：仅解析当前客户端支持的 `moduleKey` 与已知字段，不得因服务端新增模块或字段报错。
 2. **模块级故障隔离**：某个模块的 `schemaVersion` 不支持、当前版本不在 `[minClientVersion, maxClientVersion]` 区间内或载荷校验失败时，仅跳过该模块并回退本地缓存或内置默认值，不影响其他模块。
 3. **离线静默与本地优先级**：联网失败、超时或响应非法时完全静默使用本地缓存或内置默认配置，不阻塞启动、不弹窗打扰。优先级固定为：**用户对单份课表的手动设置 > 本地缓存的合法远程模块 > 客户端内置默认值**。
+
+桌面端缓存过期后使用 `If-None-Match` 重验。Android 使用 `fetch` 的 `cache: 'no-cache'` 交由 WebView 自动重验，避免手工发送条件请求头触发 CORS 预检。两端均限制配置包为 `256 KiB`，并按渠道隔离缓存。

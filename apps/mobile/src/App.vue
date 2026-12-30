@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
-import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Download, Eraser, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
+import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Copy, Download, Eraser, ExternalLink, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, Mail, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
 import { calculateGpa, defaultAcademicYear, semesterName } from '@lumatile/academic-core'
-import type { ActiveSchoolChannel, GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, SchoolFetchChannel, SemesterCode } from '@lumatile/contracts'
+import type { ActiveSchoolChannel, GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, ResolvedRemoteConfig, SchoolFetchChannel, SemesterCode } from '@lumatile/contracts'
 import { gradeExport } from './gradeExport'
 import { parseGradeWorkbook } from './gpaWorker'
 import { channelLabel, defaultSemesterCode, keepLoginState, schoolFetchChannel, setKeepLoginState, setSchoolFetchChannel, stepProgress } from './schoolPreferences'
 import { sendStatsBeacon } from './stats'
-import { appUpdate } from './update/appUpdate'
-import { ANDROID_DOWNLOAD_PAGE, fetchAnnouncement, findAvailableUpdate, isServerDistributionEnabled } from './update/updateService'
+import { appUpdate, isUpdateDownloadNetworkError } from './update/appUpdate'
+import { fetchAndroidDistributionMode, fetchAnnouncement, findAvailableUpdate, UPDATE_NETWORK_ERROR, WEBSITE_URL } from './update/updateService'
+import { loadRemoteConfig } from './remoteConfig'
 import type { Announcement, AvailableUpdate, UpdateDownloadProgress } from './update/types'
 import brandIconUrl from '@branding/logo.svg'
 import mobilePackage from '../package.json'
@@ -73,8 +74,13 @@ const updateChecking = ref(false)
 const updateInstalling = ref(false)
 const updateMessage = ref('')
 const updateViaWebsite = ref(false)
+const updateDownloadFailed = ref(false)
 const updateProgress = ref<UpdateDownloadProgress | null>(null)
 const announcement = ref<Announcement | null>(null)
+const remoteConfig = ref<ResolvedRemoteConfig | null>(null)
+const remoteLinks = computed(() => remoteConfig.value?.links)
+const qqGroupNumber = '438767737'
+const qqCopyMessage = ref('')
 const autoUpdateCheck = ref(buildInformation.updatesEnabled && localStorage.getItem('autoUpdateCheck') !== 'false')
 const anonymousStats = ref(buildInformation.telemetryEnabled && localStorage.getItem('anonymousStats') !== 'false')
 const busy = computed(() => task.value?.outcome === 'running')
@@ -205,6 +211,7 @@ async function runStartupTasks() {
   if (autoUpdateCheck.value) void checkForUpdate(false)
   if (nativeAndroid && anonymousStats.value) void sendStatsBeacon(mobilePackage.version)
   void showAnnouncement()
+  void loadRemoteConfig().then(config => { remoteConfig.value = config })
 }
 
 async function showAnnouncement() {
@@ -216,6 +223,13 @@ async function showAnnouncement() {
 function dismissAnnouncement() {
   if (announcement.value) localStorage.setItem('lastAnnouncementId', announcement.value.id)
   announcement.value = null
+}
+
+async function copyQQGroupNumber() {
+  try {
+    await navigator.clipboard.writeText(qqGroupNumber)
+    qqCopyMessage.value = 'QQ群号已复制'
+  } catch { qqCopyMessage.value = `复制失败，请手动搜索 QQ 群 ${qqGroupNumber}` }
 }
 
 function toggleAutoUpdateCheck() {
@@ -241,18 +255,15 @@ async function checkForUpdate(manual = true) {
   updateChecking.value = true
   updateMessage.value = ''
   updateViaWebsite.value = false
+  updateDownloadFailed.value = false
+  updateProgress.value = null
   try {
-    if (!await isServerDistributionEnabled()) {
-      availableUpdate.value = null
-      if (manual) updateViaWebsite.value = true
-      return
-    }
     const current = await appUpdate.getCurrentVersion()
     availableUpdate.value = await findAvailableUpdate(current)
     if (manual && !availableUpdate.value) updateMessage.value = `当前已是最新版本（v${current.versionName}）`
-  } catch (error) {
+  } catch {
     if (manual) {
-      updateMessage.value = error instanceof Error ? error.message : String(error)
+      updateMessage.value = UPDATE_NETWORK_ERROR
       updateViaWebsite.value = true
     }
   } finally {
@@ -264,24 +275,25 @@ async function installAvailableUpdate() {
   const update = availableUpdate.value
   if (!update || updateInstalling.value) return
   updateMessage.value = ''
+  updateDownloadFailed.value = false
+  updateProgress.value = null
   updateInstalling.value = true
   try {
-    if (!await isServerDistributionEnabled()) {
-      availableUpdate.value = null
-      updateViaWebsite.value = true
-      selectPage('settings')
-      return
-    }
     if (!await appUpdate.canInstallPackages()) {
       updateMessage.value = '请在系统设置中允许安装未知应用，返回后再次点击“下载并安装”。'
       await appUpdate.openInstallPermissionSettings()
       return
     }
+    const mode = await fetchAndroidDistributionMode()
     updateProgress.value = { state: 'downloading', received: 0, total: update.size, percent: 0 }
-    await appUpdate.downloadAndInstall(update)
+    await appUpdate.downloadAndInstall(update, mode)
     updateMessage.value = '系统安装界面已打开，请确认覆盖更新。'
   } catch (error) {
-    updateMessage.value = error instanceof Error ? error.message : String(error)
+    updateProgress.value = null
+    updateDownloadFailed.value = isUpdateDownloadNetworkError(error)
+    updateMessage.value = updateDownloadFailed.value
+      ? '无法下载更新，请检查网络连接，或访问 https://lumatile.cn 下载。'
+      : (error as { message?: string } | null)?.message || '暂时无法安装更新'
   } finally {
     updateInstalling.value = false
   }
@@ -569,7 +581,7 @@ onBeforeUnmount(() => {
           </div>
           <button class="setting-row" type="button" :disabled="loginClearing" @click="clearLogin"><Eraser /><span class="setting-row-copy"><strong>清除教务登录状态</strong><small>{{ loginClearing ? '正在清除本地加密会话、Cookie 与站点数据…' : '清除本地加密会话、Cookie、缓存与站点数据' }}</small></span></button>
           <button class="setting-row" type="button" :disabled="updateChecking || !buildInformation.updatesEnabled" @click="checkForUpdate(true)"><RefreshCw :class="{ spin: updateChecking }" /><span class="setting-row-copy"><strong>检查更新</strong><small>{{ updateMessage || `当前版本 v${mobilePackage.version}` }}</small></span><ChevronRight /></button>
-          <a v-if="updateViaWebsite" class="setting-row" :href="ANDROID_DOWNLOAD_PAGE"><Download /><span class="setting-row-copy"><strong>前往官网下载</strong><small>通过官网选择可用下载渠道</small></span><ChevronRight /></a>
+          <a v-if="updateViaWebsite" class="setting-row" :href="WEBSITE_URL" rel="noreferrer"><Download /><span class="setting-row-copy"><strong>前往官网下载</strong><small>{{ WEBSITE_URL }}</small></span><ChevronRight /></a>
           <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>启动时访问公开更新源，获取新版本提醒</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>
           <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.telemetryEnabled" :aria-checked="anonymousStats" @click="toggleAnonymousStats"><ShieldCheck /><span class="setting-row-copy"><strong>匿名使用统计</strong><small>发送随机安装编号、软件版本和系统类型；不含任何个人信息</small></span><span class="switch-track" :class="{ on: anonymousStats }"><i class="switch-thumb"></i></span></button>
         </div>
@@ -606,8 +618,21 @@ onBeforeUnmount(() => {
           <p>使用者应自行承担使用、误用或无法使用本软件产生的风险和后果。在适用法律允许的范围内，开发者不承担由此造成的账号、数据、学业、设备或其他损失。</p>
           <p>应用中出现的学校名称仅用于说明工具的适用场景和兼容对象，不表示学校对本应用的认可、推荐或授权。</p>
         </section>
-        <section class="card contact-section">
-          <div><Code2 /><span><strong>项目与反馈</strong><small>源码公开项目：github.com/C1ouDreamW/qlu-toolbox</small><small>联系邮箱：cloud_aaa@163.com</small><small>QQ 交流群：438767737</small></span></div>
+        <section class="settings-group-block">
+          <h2 class="settings-group-title">项目与反馈</h2>
+          <div class="settings-list">
+            <a class="setting-row" href="https://github.com/C1ouDreamW/qlu-toolbox" rel="noreferrer"><Code2 /><span class="setting-row-copy"><strong>GitHub</strong><small>查看项目源码</small></span><ExternalLink /></a>
+            <button class="setting-row" type="button" @click="copyQQGroupNumber"><Copy /><span class="setting-row-copy"><strong>复制 QQ 群号</strong><small>{{ qqGroupNumber }}</small></span></button>
+            <a class="setting-row" href="mailto:cloud_aaa@163.com"><Mail /><span class="setting-row-copy"><strong>联系作者</strong><small>cloud_aaa@163.com</small></span></a>
+            <button class="setting-row" type="button" @click="feedbackOpen = true"><MessageSquareText /><span class="setting-row-copy"><strong>反馈与建议</strong><small>在应用内告诉我们</small></span><ChevronRight /></button>
+            <template v-if="remoteLinks">
+              <a v-if="remoteLinks.qqGroup" class="setting-row" :href="remoteLinks.qqGroup" rel="noreferrer"><ExternalLink /><span class="setting-row-copy"><strong>QQ 群直达</strong></span></a>
+              <a v-if="remoteLinks.helpDoc" class="setting-row" :href="remoteLinks.helpDoc" rel="noreferrer"><ExternalLink /><span class="setting-row-copy"><strong>帮助文档</strong></span></a>
+              <a v-if="remoteLinks.baiduPan" class="setting-row" :href="remoteLinks.baiduPan" rel="noreferrer"><ExternalLink /><span class="setting-row-copy"><strong>百度网盘</strong></span></a>
+              <a v-for="(link, index) in remoteLinks.extra" :key="index" class="setting-row" :href="link.url" rel="noreferrer"><ExternalLink /><span class="setting-row-copy"><strong>{{ link.label }}</strong><small v-if="link.description">{{ link.description }}</small></span></a>
+            </template>
+          </div>
+          <p v-if="qqCopyMessage" role="status">{{ qqCopyMessage }}</p>
         </section>
       </div>
     </section>
@@ -662,7 +687,8 @@ onBeforeUnmount(() => {
         <p class="eyebrow">{{ announcement.level === 'warning' ? '重要公告' : '公告' }}</p>
         <h1 id="announcement-dialog-title">{{ announcement.title }}</h1>
         <p class="update-notes">{{ announcement.body }}</p>
-        <div class="update-actions single">
+        <div class="update-actions" :class="{ single: !announcement.url }">
+          <a v-if="announcement.url" class="secondary update-action-link" :href="announcement.url" rel="noreferrer">查看详情</a>
           <button class="primary" @click="dismissAnnouncement">知道了</button>
         </div>
         <small class="update-safety">公告由更新源服务器发布；启动时独立读取，不受自动更新和匿名统计开关影响。</small>
@@ -682,6 +708,9 @@ onBeforeUnmount(() => {
           <small v-if="updateProgress.received !== undefined">{{ formatBytes(updateProgress.received) }} / {{ formatBytes(updateProgress.total || availableUpdate.size) }}</small>
         </div>
         <div v-if="updateMessage" class="notice" :class="{ error: !updateMessage.includes('已打开') }">{{ updateMessage }}</div>
+        <div v-if="updateDownloadFailed" class="update-actions single">
+          <a class="secondary update-action-link" :href="WEBSITE_URL" rel="noreferrer">前往官网下载</a>
+        </div>
         <div class="update-actions">
           <button v-if="!availableUpdate.mandatory" class="secondary" :disabled="updateInstalling" @click="availableUpdate = null">稍后提醒</button>
           <button class="primary" :disabled="updateInstalling" @click="installAvailableUpdate"><RefreshCw v-if="updateInstalling" class="spin" /><Download v-else />{{ updateInstalling ? '正在准备更新' : '下载并安装' }}</button>

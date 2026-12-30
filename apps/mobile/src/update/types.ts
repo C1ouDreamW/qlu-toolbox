@@ -22,10 +22,13 @@ export interface UpdateManifest {
   mandatory: boolean
 }
 
-export interface AvailableUpdate extends UpdateManifest {
+export interface AvailableUpdate extends Omit<UpdateManifest, 'apkUrl'> {
   source: string
-  fallbackApkUrls?: string[]
+  directApkUrl: string | null
+  githubApkUrl: string
 }
+
+export type AndroidDistributionMode = 'server' | 'website'
 
 export interface UpdateDownloadProgress {
   state: 'downloading' | 'ready'

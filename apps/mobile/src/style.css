@@ -1687,6 +1687,13 @@ nav.primary-nav svg {
   margin: 0;
 }
 
+.update-action-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
 .update-actions.single {
   grid-template-columns: 1fr;
   max-width: 220px;

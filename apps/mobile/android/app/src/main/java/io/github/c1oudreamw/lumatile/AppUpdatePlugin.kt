@@ -15,7 +15,9 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.MalformedURLException
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
@@ -134,7 +136,7 @@ class AppUpdatePlugin : Plugin() {
             } catch (error: UpdateException) {
                 call.reject(error.message, error.code, error)
             } catch (error: Exception) {
-                call.reject("更新包下载失败：${error.message ?: "未知错误"}", "UPDATE_DOWNLOAD_FAILED", error)
+                call.reject("无法在本机准备更新包，请稍后重试", null, error)
             } finally {
                 downloadRunning = false
             }
@@ -147,21 +149,25 @@ class AppUpdatePlugin : Plugin() {
             if (!AppUpdateSecurity.isAllowedDownloadUrl(current.toString())) {
                 throw UpdateException("更新下载发生了不受信任的跳转", "UNTRUSTED_UPDATE_REDIRECT")
             }
-            val connection = current.openConnection() as HttpURLConnection
+            val connection = readFromNetwork { current.openConnection() as HttpURLConnection }
             connection.instanceFollowRedirects = false
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.setRequestProperty("Accept", "application/vnd.android.package-archive")
             connection.setRequestProperty("User-Agent", "LumaTile-Android-Updater")
             try {
-                val status = connection.responseCode
+                val status = readFromNetwork { connection.responseCode }
                 if (status in 300..399) {
                     if (redirectCount >= MAX_REDIRECTS) {
                         throw UpdateException("更新下载重定向次数过多", "TOO_MANY_REDIRECTS")
                     }
                     val location = connection.getHeaderField("Location")
                         ?: throw UpdateException("更新下载重定向缺少目标地址", "INVALID_REDIRECT")
-                    current = URL(current, location)
+                    current = try {
+                        URL(current, location)
+                    } catch (error: MalformedURLException) {
+                        throw UpdateException("更新下载重定向地址无效", "INVALID_REDIRECT", error)
+                    }
                     return@repeat
                 }
                 if (status != HttpURLConnection.HTTP_OK) {
@@ -174,11 +180,11 @@ class AppUpdatePlugin : Plugin() {
                 val digest = MessageDigest.getInstance("SHA-256")
                 var total = 0L
                 var lastPercent = -1
-                connection.inputStream.use { input ->
+                readFromNetwork { connection.inputStream }.use { input ->
                     FileOutputStream(destination).use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
-                            val count = input.read(buffer)
+                            val count = readFromNetwork { input.read(buffer) }
                             if (count < 0) break
                             total += count
                             if (total > MAX_APK_BYTES) {
@@ -210,6 +216,13 @@ class AppUpdatePlugin : Plugin() {
             }
         }
         throw UpdateException("无法完成更新下载", "UPDATE_DOWNLOAD_FAILED")
+    }
+
+    // 只把连接和读取响应的 I/O 错误标记为可换源；写文件或验包失败不走该分支。
+    private inline fun <T> readFromNetwork(read: () -> T): T = try {
+        read()
+    } catch (error: IOException) {
+        throw UpdateException("下载更新包时网络连接失败", "UPDATE_DOWNLOAD_FAILED", error)
     }
 
     private fun verifyArchive(apk: File, expectedVersionCode: Int) {
@@ -290,12 +303,12 @@ class AppUpdatePlugin : Plugin() {
     }
 
     private data class DownloadResult(val size: Long, val sha256: String)
-    private class UpdateException(message: String, val code: String) : Exception(message)
+    private class UpdateException(message: String, val code: String, cause: Throwable? = null) : Exception(message, cause)
 
     companion object {
         private const val UPDATE_DIRECTORY = "app-updates"
         private const val APK_MIME = "application/vnd.android.package-archive"
-        private const val CONNECT_TIMEOUT_MS = 15_000
+        private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 60_000
         private const val MAX_REDIRECTS = 5
         private const val MAX_APK_BYTES = 250L * 1024 * 1024
