@@ -7,7 +7,7 @@ import {
 } from '../../../../packages/release-contract/update-contract.mjs'
 
 const { native, http, platform, information } = vi.hoisted(() => ({
-  native: { downloadAndInstall: vi.fn() },
+  native: { downloadAndInstall: vi.fn(), getCurrentVersion: vi.fn() },
   http: { get: vi.fn() },
   platform: { android: false },
   information: { channel: 'stable', applicationId: 'io.github.c1oudreamw.lumatile', version: '2.0.0', updatesEnabled: true },
@@ -19,7 +19,7 @@ vi.mock('@capacitor/core', () => ({
 }))
 vi.mock('../build-info', () => ({ buildInformation: information }))
 
-import { DISTRIBUTION_URL, fetchAndroidDistributionMode, fetchAnnouncement, findAvailableUpdate, UPDATE_NETWORK_ERROR } from './updateService'
+import { checkAndroidUpdate, DISTRIBUTION_URL, fetchAndroidDistributionMode, fetchAnnouncement, findAvailableUpdate, UPDATE_NETWORK_ERROR } from './updateService'
 import { appUpdate } from './appUpdate'
 import type { CurrentAppVersion, UpdateManifest } from './types'
 
@@ -28,6 +28,7 @@ const listUrl = (page = 1) => `${api}/releases?per_page=100&page=${page}`
 const primaryUrl = (channel = 'stable') => publicPlatformReleaseUrl(channel, 'android')
 const commit = 'c'.repeat(40)
 let current: CurrentAppVersion
+const cache = new Map<string, string>()
 
 function manifest(channel: 'stable' | 'alpha' = 'stable', version = channel === 'stable' ? '2.0.1' : '2.1.0-alpha.2', code = 11): UpdateManifest {
   const tag = androidReleaseTag(version, channel)
@@ -93,15 +94,43 @@ function releaseRoutes(item: UpdateManifest) {
 }
 
 beforeEach(() => {
+  cache.clear()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => cache.get(key) ?? null,
+    setItem: (key: string, value: string) => cache.set(key, value),
+  })
   platform.android = false
   http.get.mockReset()
   native.downloadAndInstall.mockReset()
   Object.assign(information, { channel: 'stable', applicationId: 'io.github.c1oudreamw.lumatile', version: '2.0.0', updatesEnabled: true })
   current = { applicationId: information.applicationId, versionName: information.version, versionCode: 10, channel: 'stable' }
+  native.getCurrentVersion.mockReset().mockResolvedValue(current)
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('public release and distribution', () => {
+  it('skips both native and network calls during cooldown, keeping manual checks available', async () => {
+    const fetcher = network(new Map([[primaryUrl(), publicManifest()]]))
+    expect(await checkAndroidUpdate(false)).toMatchObject({ status: 'checked', item: { versionCode: 11 } })
+    expect((await checkAndroidUpdate(false)).status).toBe('cooldown')
+    expect((await checkAndroidUpdate(true)).status).toBe('checked')
+    expect((await checkAndroidUpdate(true)).status).toBe('cooldown')
+    information.channel = 'debug'
+    expect((await checkAndroidUpdate(true)).status).toBe('disabled')
+    expect(native.getCurrentVersion).toHaveBeenCalledTimes(2)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect([...cache.values()].join('')).not.toContain('https://')
+  })
+
+  it('rechecks mandatory GitHub updates instead of allowing a restart to hide them', async () => {
+    const item = { ...manifest(), mandatory: true }
+    network(releaseRoutes(item))
+    for (const manual of [true, false]) {
+      expect(await checkAndroidUpdate(manual)).toMatchObject({ status: 'checked', item: { mandatory: true } })
+    }
+    expect(native.getCurrentVersion).toHaveBeenCalledTimes(2)
+  })
+
   it('returns a valid self-hosted update and never reads the distribution policy or GitHub', async () => {
     const item = manifest()
     const fetcher = network(new Map([[primaryUrl(), publicManifest(item)]]))
@@ -202,6 +231,23 @@ describe('public release and distribution', () => {
 })
 
 describe('GitHub backup', () => {
+  it('does not report current or cache success when only malformed release entries remain', async () => {
+    const fetcher = network(new Map([[listUrl(), [{}]]]))
+    expect((await checkAndroidUpdate(false)).status).toBe('failed')
+    const calls = fetcher.mock.calls.length
+    expect((await checkAndroidUpdate(false)).status).toBe('cooldown')
+    expect(fetcher).toHaveBeenCalledTimes(calls)
+    expect((await checkAndroidUpdate(true)).status).toBe('failed')
+    expect(cache.get('lumatile:request:stable:update')).not.toContain('successAt')
+    for (const releases of [[], [record(manifest('alpha')), { ...record(manifest()), draft: true }]]) {
+      network(new Map([[listUrl(), releases]]))
+      expect(await findAvailableUpdate(current)).toBeNull()
+    }
+    const item = manifest()
+    network(releaseRoutes(item).set(listUrl(), [{}, record(item)]))
+    expect(await findAvailableUpdate(current)).toMatchObject({ versionCode: item.versionCode })
+  })
+
   it('keeps cross-source APK conflicts as errors, including for the installed version', async () => {
     for (const item of [manifest(), manifest('stable', '2.0.0', 10)]) {
       const [first, second] = androidBackupManifestSources('stable')
@@ -350,6 +396,30 @@ describe('native GitHub Release asset', () => {
 })
 
 describe('announcement', () => {
+  it('backs off failed envelopes, then caches only a valid empty announcement for one hour', async () => {
+    vi.useFakeTimers()
+    const url = publicChannelAnnouncementUrl('stable')
+    for (const value of [
+      { schemaVersion: 1, active: false }, { schemaVersion: 1, active: true, announcement: null },
+      { schemaVersion: 1, active: false, announcement: {} }, new Response(null, { status: 503 }),
+    ]) {
+      const fetcher = network(new Map([[url, value]]))
+      expect(await fetchAnnouncement()).toBeNull()
+      await vi.advanceTimersByTimeAsync(299_999)
+      expect(await fetchAnnouncement()).toBeNull()
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    const fetcher = network(new Map([[url, { schemaVersion: 1, active: false, announcement: null }]]))
+    expect(await fetchAnnouncement()).toBeNull()
+    await vi.advanceTimersByTimeAsync(3_599_999)
+    expect(await fetchAnnouncement()).toBeNull()
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await fetchAnnouncement()
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it('resolves published envelopes and discards invalid dates, levels and unsafe links', async () => {
     const url = publicChannelAnnouncementUrl('stable')
     const item = { id: 'notice', title: '公告', body: '示例', level: 'warning', url: 'https://lumatile.cn' }
@@ -362,9 +432,11 @@ describe('announcement', () => {
       { schemaVersion: 1, active: true, announcement: { ...item, expiresAt: '2000-01-01T00:00:00Z' } },
       { schemaVersion: 1, active: true, announcement: { ...item, level: 'unknown' } },
     ]) {
+      cache.clear()
       network(new Map([[url, raw]]))
       expect(await fetchAnnouncement()).toBeNull()
     }
+    cache.clear()
     network(new Map([[url, { schemaVersion: 1, active: true, announcement: { ...item, url: 'https://user@example.org' } }]]))
     expect((await fetchAnnouncement())?.url).toBeUndefined()
     Object.assign(information, { channel: 'debug' })

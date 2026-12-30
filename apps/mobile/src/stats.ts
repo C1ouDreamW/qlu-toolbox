@@ -1,4 +1,5 @@
 import { buildInformation } from './build-info'
+import { startupRequests } from './startupRequests'
 import { API_ORIGIN } from '../../../packages/release-contract/update-contract.mjs'
 
 const STATS_BEACON_URL = `${API_ORIGIN}/api/v1/telemetry/beacon`
@@ -23,9 +24,13 @@ export function getInstallId(): string {
   return id
 }
 
-/** 启动心跳：只发送随机安装编号、软件版本和平台，失败静默。 */
+/** 只在设置允许的正式版上调用；每日成功一次，失败静默退避。 */
 export async function sendStatsBeacon(version: string): Promise<void> {
   if (!buildInformation.telemetryEnabled || buildInformation.channel !== 'stable') return
+  await startupRequests.beacon(() => requestBeacon(version))
+}
+
+async function requestBeacon(version: string): Promise<boolean> {
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
@@ -35,7 +40,7 @@ export async function sendStatsBeacon(version: string): Promise<void> {
     url.searchParams.set('v', version)
     url.searchParams.set('os', 'android')
     url.searchParams.set('id', getInstallId())
-    await fetch(url, { cache: 'no-store', redirect: 'error', signal: controller.signal })
-  } catch { /* 统计上报失败静默 */ }
-  finally { window.clearTimeout(timeout) }
+    const response = await fetch(url, { cache: 'no-store', redirect: 'error', signal: controller.signal })
+    return response.status === 204
+  } finally { window.clearTimeout(timeout) }
 }
