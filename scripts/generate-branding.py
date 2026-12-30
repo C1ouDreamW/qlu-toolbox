@@ -160,12 +160,7 @@ def main():
         browser.close()
 
     (BRANDING / "lumatile-alpha.svg").write_text(alpha_svg, encoding="utf-8", newline="\n")
-    for destination in (
-        BRANDING / "lumatile.svg",
-        ROOT / "frontend/website/public/assets/logo.svg",
-        ROOT / "frontend/console/public/logo.svg",
-    ):
-        destination.write_text(logo_svg, encoding="utf-8", newline="\n")
+    (BRANDING / "lumatile.svg").write_text(logo_svg, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

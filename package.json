@@ -4,7 +4,6 @@
   "private": true,
   "workspaces": [
     "apps/mobile",
-    "frontend/console",
     "packages/*"
   ],
   "author": "C1ouDreamW",
