@@ -1,6 +1,9 @@
 package io.github.c1oudreamw.lumatile
 
 import android.content.Context
+import java.io.DataInputStream
+import java.io.File
+import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -24,15 +27,41 @@ internal object ScheduleWidgetData {
         val meetings: List<WidgetMeeting>,
     )
 
+    internal data class ManualDateOverride(val date: String, val sourceDate: String)
+
     internal data class ParsedSchedule(
         val startDate: LocalDate,
         val totalWeeks: Int,
         val periodStarts: List<String>,
         val periodEnds: List<String>,
         val noClassDates: Set<String>,
-        val dateOverrides: Map<String, String> = emptyMap(),
+        val dateOverrides: List<ManualDateOverride> = emptyList(),
         val courses: List<WidgetCourse>,
+        val followRemoteCalendar: Boolean = true,
+        val ignoredCalendarDates: Set<String> = emptySet(),
     )
+
+    internal data class RemoteHoliday(
+        val startDate: String,
+        val endDate: String,
+        val name: String,
+        val suspendClasses: Boolean,
+    )
+
+    internal data class RemoteAdjustment(
+        val date: String,
+        val label: String,
+        val sourceDate: String,
+        val sourceWeek: Long,
+        val actsAsWeekday: Int,
+    )
+
+    internal data class RemoteCalendar(
+        val holidays: List<RemoteHoliday> = emptyList(),
+        val adjustments: List<RemoteAdjustment> = emptyList(),
+    )
+
+    internal data class DaySource(val week: Long, val weekday: Int)
 
     internal data class WidgetItem(
         val courseName: String,
@@ -58,37 +87,142 @@ internal object ScheduleWidgetData {
         return Math.floorDiv(date.toEpochDay() - monday.toEpochDay(), 7).toInt() + 1
     }
 
-    internal fun classesOn(schedule: ParsedSchedule, date: LocalDate, now: LocalTime? = null): List<WidgetItem> {
-        val sourceDate = schedule.dateOverrides[date.toString()]?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: date
-        val isOverrideSource = schedule.dateOverrides.values.any { it == date.toString() }
-        if ((schedule.noClassDates.contains(date.toString()) || isOverrideSource)
-            && !schedule.dateOverrides.containsKey(date.toString())) return emptyList()
-        val week = weekForDate(schedule.startDate, sourceDate)
-        val sourceWeekday = sourceDate.dayOfWeek.value
-        val matched = mutableListOf<Match>()
-        for (course in schedule.courses) {
-            val color = parseColor(course.color, DEFAULT_BAR_COLOR)
-            for (meeting in course.meetings) {
-                val weekday = meeting.weekday ?: continue
-                val startPeriod = meeting.startPeriod ?: continue
-                val endPeriod = meeting.endPeriod ?: continue
-                if (weekday != sourceWeekday || week !in meeting.weeks) continue
-                val start = schedule.periodStarts.getOrNull(startPeriod - 1) ?: continue
-                val end = schedule.periodEnds.getOrNull(endPeriod - 1) ?: continue
-                // 过滤已上完的课：传入 now 时，结束时间不晚于 now 的课不再显示
-                if (now != null) {
-                    val endTime = parseTimeOrNull(end) ?: continue
-                    if (!endTime.isAfter(now)) continue
+    /** 与 academic-core 的 resolveScheduleDay 使用同一优先级，null 表示当天停课。 */
+    internal fun resolveDaySource(schedule: ParsedSchedule, date: LocalDate, remoteCalendar: RemoteCalendar): DaySource? {
+        fun source(day: LocalDate) = DaySource(weekForDate(schedule.startDate, day).toLong(), day.dayOfWeek.value)
+        val key = date.toString()
+        val overrides = schedule.dateOverrides
+        overrides.find { it.date == key }?.let { return source(runCatching { LocalDate.parse(it.sourceDate) }.getOrNull() ?: date) }
+        if (key in schedule.noClassDates || overrides.any { it.sourceDate == key }) return null
+
+        val ignored = schedule.ignoredCalendarDates
+        if (schedule.followRemoteCalendar && key !in ignored) {
+            remoteCalendar.adjustments.find { it.date == key }?.let { return DaySource(it.sourceWeek, it.actsAsWeekday) }
+            if (remoteCalendar.holidays.any { it.suspendClasses && key >= it.startDate && key <= it.endDate }) return null
+            val moved = remoteCalendar.adjustments.any { adjustment ->
+                adjustment.sourceDate == key && adjustment.date !in ignored && adjustment.date !in schedule.noClassDates &&
+                    overrides.none { it.date == adjustment.date || it.sourceDate == adjustment.date }
+            }
+            if (moved) return null
+        }
+        return source(date)
+    }
+
+    private fun meetingsOn(schedule: ParsedSchedule, date: LocalDate, calendar: RemoteCalendar): Sequence<TimedMeeting> {
+        if (weekForDate(schedule.startDate, date) !in 1..schedule.totalWeeks) return emptySequence()
+        val source = resolveDaySource(schedule, date, calendar) ?: return emptySequence()
+        if (source.week !in 1L..Int.MAX_VALUE.toLong()) return emptySequence()
+        val week = source.week.toInt()
+        return sequence {
+            for (course in schedule.courses) {
+                for (meeting in course.meetings) {
+                    if (meeting.weekday != source.weekday || week !in meeting.weeks) continue
+                    val startPeriod = meeting.startPeriod ?: continue
+                    val endPeriod = meeting.endPeriod ?: continue
+                    val start = schedule.periodStarts.getOrNull(startPeriod - 1) ?: continue
+                    val end = schedule.periodEnds.getOrNull(endPeriod - 1) ?: continue
+                    yield(TimedMeeting(course, meeting, startPeriod, endPeriod, start, end))
                 }
-                matched.add(Match(startPeriod, endPeriod, WidgetItem(
-                    courseName = course.name,
-                    location = abbreviateLocation(meeting.location),
-                    timeText = "$start - $end",
-                    color = color,
-                )))
             }
         }
-        return matched.sortedWith(compareBy({ it.startPeriod }, { it.endPeriod })).map { it.item }
+    }
+
+    internal fun classesOn(
+        schedule: ParsedSchedule,
+        date: LocalDate,
+        now: LocalTime? = null,
+        remoteCalendar: RemoteCalendar = RemoteCalendar(),
+    ): List<WidgetItem> = meetingsOn(schedule, date, remoteCalendar)
+        .filter { now == null || parseTimeOrNull(it.end)?.isAfter(now) == true }
+        .sortedWith(compareBy({ it.startPeriod }, { it.endPeriod }))
+        .map {
+            WidgetItem(
+                courseName = it.course.name,
+                location = abbreviateLocation(it.meeting.location),
+                timeText = "${it.start} - ${it.end}",
+                color = parseColor(it.course.color, DEFAULT_BAR_COLOR),
+            )
+        }.toList()
+
+    internal fun nextRefreshTime(
+        schedule: ParsedSchedule,
+        today: LocalDate,
+        now: LocalTime,
+        remoteCalendar: RemoteCalendar = RemoteCalendar(),
+    ): LocalTime? = meetingsOn(schedule, today, remoteCalendar)
+        .mapNotNull { parseTimeOrNull(it.end) }
+        .filter { it.isAfter(now) }
+        .minOrNull()
+
+    internal fun parseRemoteCalendar(payload: String): RemoteCalendar? {
+        return try {
+            val json = JsonCodec.parseObject(payload)
+            if (json.keys != setOf("holidays", "adjustments")) return null
+            val holidays = JsonCodec.asList(json["holidays"])?.map { raw ->
+                val row = JsonCodec.asMap(raw) ?: return null
+                val hasSuspendClasses = "suspendClasses" in row
+                if (row.size != (if (hasSuspendClasses) 4 else 3)) return null
+                val startDate = calendarDate(row["startDate"]) ?: return null
+                val endDate = calendarDate(row["endDate"]) ?: return null
+                val name = calendarLabel(row["name"]) ?: return null
+                val suspendClasses = if (hasSuspendClasses) row["suspendClasses"] as? Boolean ?: return null else true
+                if (endDate < startDate) return null
+                RemoteHoliday(startDate, endDate, name, suspendClasses)
+            } ?: return null
+
+            val targetDates = mutableSetOf<String>()
+            val adjustments = JsonCodec.asList(json["adjustments"])?.map { raw ->
+                val row = JsonCodec.asMap(raw) ?: return null
+                if (row.keys != setOf("date", "label", "sourceDate", "sourceWeek", "actsAsWeekday")) return null
+                val date = calendarDate(row["date"]) ?: return null
+                val label = calendarLabel(row["label"]) ?: return null
+                val sourceDate = calendarDate(row["sourceDate"]) ?: return null
+                val sourceWeek = calendarInteger(row["sourceWeek"]) ?: return null
+                val weekday = calendarInteger(row["actsAsWeekday"]) ?: return null
+                if (weekday !in 1L..7L || !targetDates.add(date) || holidays.any { date >= it.startDate && date <= it.endDate }) return null
+                RemoteAdjustment(date, label, sourceDate, sourceWeek, weekday.toInt())
+            } ?: return null
+
+            RemoteCalendar(holidays, adjustments)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun calendarDate(value: Any?): String? {
+        val date = value as? String ?: return null
+        if (!DATE_KEY.matches(date) || date.startsWith("0000")) return null
+        return runCatching { LocalDate.parse(date).toString().takeIf { it == date } }.getOrNull()
+    }
+
+    private fun calendarLabel(value: Any?): String? {
+        val label = value as? String ?: return null
+        return label.trim().takeIf { it.isNotEmpty() && label.codePointCount(0, label.length) <= 64 }
+    }
+
+    private fun calendarInteger(value: Any?): Long? {
+        if (value !is Number) return null
+        return JsonCodec.asLongOrNull(value)?.takeIf { it in 1L..MAX_SAFE_JS_INTEGER }
+    }
+
+    internal fun loadRemoteCalendar(file: File): RemoteCalendar {
+        return try {
+            file.inputStream().use { input ->
+                val size = input.channel.size()
+                if (size > MAX_REMOTE_CALENDAR_BYTES) return RemoteCalendar()
+                val bytes = ByteArray(size.toInt())
+                DataInputStream(input).readFully(bytes)
+                val payload = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+                parseRemoteCalendar(payload) ?: RemoteCalendar()
+            }
+        } catch (_: Exception) {
+            RemoteCalendar()
+        }
+    }
+
+    internal fun loadRemoteCalendar(context: Context): RemoteCalendar {
+        val directory = runCatching { context.filesDir }.getOrNull() ?: return RemoteCalendar()
+        return loadRemoteCalendar(File(directory, REMOTE_CALENDAR_FILE))
     }
 
     /**
@@ -118,7 +252,7 @@ internal object ScheduleWidgetData {
 
     internal fun loadDay(context: Context, date: LocalDate, now: LocalTime? = null): List<WidgetItem> {
         val active = loadActive(context) ?: return emptyList()
-        return classesOn(active.schedule, date, now)
+        return classesOn(active.schedule, date, now, loadRemoteCalendar(context))
     }
 
     /**
@@ -131,24 +265,7 @@ internal object ScheduleWidgetData {
         today: LocalDate = LocalDate.now(),
     ): Long? {
         val active = loadActive(context) ?: return null
-        val schedule = active.schedule
-        val sourceDate = schedule.dateOverrides[today.toString()]?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: today
-        val isOverrideSource = schedule.dateOverrides.values.any { it == today.toString() }
-        if ((schedule.noClassDates.contains(today.toString()) || isOverrideSource)
-            && !schedule.dateOverrides.containsKey(today.toString())) return null
-        val week = weekForDate(schedule.startDate, sourceDate)
-        var next: LocalTime? = null
-        for (course in schedule.courses) {
-            for (meeting in course.meetings) {
-                val weekday = meeting.weekday ?: continue
-                val endPeriod = meeting.endPeriod ?: continue
-                if (weekday != sourceDate.dayOfWeek.value || week !in meeting.weeks) continue
-                val end = schedule.periodEnds.getOrNull(endPeriod - 1) ?: continue
-                val endTime = parseTimeOrNull(end) ?: continue
-                if (endTime.isAfter(now) && (next == null || endTime.isBefore(next))) next = endTime
-            }
-        }
-        return next?.let {
+        return nextRefreshTime(active.schedule, today, now, loadRemoteCalendar(context))?.let {
             today.atTime(it).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
         }
     }
@@ -186,13 +303,13 @@ internal object ScheduleWidgetData {
                 val date = JsonCodec.asMap(item)?.get("date")?.let(JsonCodec::asTrimmedString).orEmpty()
                 if (date.isNotEmpty()) noClassDates.add(date)
             }
-            val dateOverrides = mutableMapOf<String, String>()
+            val dateOverrides = mutableListOf<ManualDateOverride>()
             val overridesJson = JsonCodec.asList(json["dateOverrides"]) ?: emptyList()
             for (item in overridesJson) {
                 val map = JsonCodec.asMap(item) ?: continue
                 val date = JsonCodec.asTrimmedString(map["date"])
                 val sourceDate = JsonCodec.asTrimmedString(map["sourceDate"])
-                if (date.isNotBlank() && sourceDate.isNotBlank()) dateOverrides[date] = sourceDate
+                if (date.isNotBlank() && sourceDate.isNotBlank()) dateOverrides.add(ManualDateOverride(date, sourceDate))
             }
             val courses = mutableListOf<WidgetCourse>()
             val coursesJson = JsonCodec.asList(json["courses"]) ?: return null
@@ -225,14 +342,27 @@ internal object ScheduleWidgetData {
                 noClassDates = noClassDates,
                 dateOverrides = dateOverrides,
                 courses = courses,
+                followRemoteCalendar = json["followRemoteCalendar"] as? Boolean ?: true,
+                ignoredCalendarDates = JsonCodec.asList(json["ignoredCalendarDates"]).orEmpty().mapNotNull(::calendarDate).toSet(),
             )
         }
     } catch (_: Exception) { null }
 
     private fun parseTimeOrNull(value: String): LocalTime? = try { LocalTime.parse(value) } catch (_: Exception) { null }
 
-    private data class Match(val startPeriod: Int, val endPeriod: Int, val item: WidgetItem)
+    private data class TimedMeeting(
+        val course: WidgetCourse,
+        val meeting: WidgetMeeting,
+        val startPeriod: Int,
+        val endPeriod: Int,
+        val start: String,
+        val end: String,
+    )
 
+    internal const val REMOTE_CALENDAR_FILE = "remote-academic-calendar.json"
+    internal const val MAX_REMOTE_CALENDAR_BYTES = 256 * 1024
+    private const val MAX_SAFE_JS_INTEGER = 9_007_199_254_740_991L
+    private val DATE_KEY = Regex("\\d{4}-\\d{2}-\\d{2}")
     private val WEEKDAY_NAMES = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
     private val DEFAULT_BAR_COLOR: Int = 0xFF4F86C6.toInt()

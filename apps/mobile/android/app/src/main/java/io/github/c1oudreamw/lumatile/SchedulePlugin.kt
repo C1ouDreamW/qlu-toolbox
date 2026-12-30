@@ -15,7 +15,10 @@ import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -92,6 +95,36 @@ class SchedulePlugin : Plugin() {
         if (wasActive) dao.list().firstOrNull()?.let { dao.activate(it.scheduleId) }
         ScheduleWidgetProvider.requestUpdate(context)
         JSObject().apply { put("ok", true) }
+    }
+
+    @PluginMethod
+    fun syncRemoteCalendar(call: PluginCall) = background(call) {
+        val directory = context.filesDir ?: throw IOException("无法访问本地校历目录")
+        val file = File(directory, ScheduleWidgetData.REMOTE_CALENDAR_FILE)
+        val payload = call.data.opt("calendar")
+        when {
+            payload === JSONObject.NULL -> Files.deleteIfExists(file.toPath())
+            payload is String -> {
+                if (payload.length > ScheduleWidgetData.MAX_REMOTE_CALENDAR_BYTES) throw IOException("官方校历超过 256 KiB")
+                val bytes = payload.toByteArray(Charsets.UTF_8)
+                if (bytes.size > ScheduleWidgetData.MAX_REMOTE_CALENDAR_BYTES) throw IOException("官方校历超过 256 KiB")
+                if (ScheduleWidgetData.parseRemoteCalendar(payload) == null) throw IOException("官方校历格式无效")
+                val temporary = File.createTempFile(".remote-academic-calendar-", ".tmp", directory)
+                try {
+                    FileOutputStream(temporary).use { output ->
+                        output.write(bytes)
+                        output.flush()
+                        output.fd.sync()
+                    }
+                    Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } finally {
+                    temporary.delete()
+                }
+            }
+            else -> throw IOException("官方校历格式无效")
+        }
+        ScheduleWidgetProvider.requestUpdate(context)
+        JSObject()
     }
 
     @PluginMethod

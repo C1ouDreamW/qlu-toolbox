@@ -1,21 +1,30 @@
 package io.github.c1oudreamw.lumatile
 
+import io.github.c1oudreamw.lumatile.ScheduleWidgetData.DaySource
+import io.github.c1oudreamw.lumatile.ScheduleWidgetData.ManualDateOverride
+import io.github.c1oudreamw.lumatile.ScheduleWidgetData.RemoteCalendar
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalTime
 
 class ScheduleWidgetDataTest {
+    @get:Rule val temp = TemporaryFolder()
+
     @Test
     fun removingLastMakeupRestoresSourceWithoutAStoredNoClassDate() {
         val source = LocalDate.parse("2026-09-07")
         val target = LocalDate.parse("2026-09-20")
         val original = schedule(courses = listOf(course(meetings = listOf(meeting(weekday = 1)))))
-        val moved = original.copy(dateOverrides = mapOf("2026-09-20" to "2026-09-07", "2026-09-27" to "2026-09-07"))
+        val moved = original.copy(dateOverrides = listOf(ManualDateOverride("2026-09-20", "2026-09-07"), ManualDateOverride("2026-09-27", "2026-09-07")))
         assertEquals(0, ScheduleWidgetData.classesOn(moved, source).size)
         assertEquals(1, ScheduleWidgetData.classesOn(moved, target).size)
-        assertEquals(0, ScheduleWidgetData.classesOn(moved.copy(dateOverrides = mapOf("2026-09-27" to "2026-09-07")), source).size)
-        assertEquals(1, ScheduleWidgetData.classesOn(moved.copy(dateOverrides = emptyMap()), source).size)
+        assertEquals(0, ScheduleWidgetData.classesOn(moved.copy(dateOverrides = moved.dateOverrides.drop(1)), source).size)
+        assertEquals(1, ScheduleWidgetData.classesOn(moved.copy(dateOverrides = emptyList()), source).size)
         assertEquals(0, ScheduleWidgetData.classesOn(moved, target, LocalTime.parse("16:50")).size)
     }
 
@@ -25,9 +34,9 @@ class ScheduleWidgetDataTest {
             courses = listOf(course(meetings = listOf(meeting(weekday = 1)))),
             noClassDates = setOf("2026-09-07"),
         )
-        val moved = original.copy(dateOverrides = mapOf("2026-09-20" to "2026-09-07"))
+        val moved = original.copy(dateOverrides = listOf(ManualDateOverride("2026-09-20", "2026-09-07")))
         assertEquals(1, ScheduleWidgetData.classesOn(moved, LocalDate.parse("2026-09-20")).size)
-        assertEquals(0, ScheduleWidgetData.classesOn(moved.copy(dateOverrides = emptyMap()), LocalDate.parse("2026-09-07")).size)
+        assertEquals(0, ScheduleWidgetData.classesOn(moved.copy(dateOverrides = emptyList()), LocalDate.parse("2026-09-07")).size)
     }
 
     private val periodStarts = listOf(
@@ -64,6 +73,121 @@ class ScheduleWidgetDataTest {
         endPeriod: Int? = 8,
         location: String = "长清校区2号公教楼307",
     ) = ScheduleWidgetData.WidgetMeeting(weeks, weekday, startPeriod, endPeriod, location)
+
+    // 与 academic-core 校历单测使用同一组合成日期。补课明确排第 2 周周四，
+    // 而原日期是第 1 周周一，不能用原日期推算周次或星期。
+    private val remoteJson = """
+        {
+          "holidays": [
+            {"startDate":"2026-09-10","endDate":"2026-09-10","name":"测试假期"},
+            {"startDate":"2026-09-11","endDate":"2026-09-11","name":"测试纪念日","suspendClasses":false}
+          ],
+          "adjustments": [
+            {"date":"2026-09-20","label":"测试补课","sourceDate":"2026-09-07","sourceWeek":2,"actsAsWeekday":4}
+          ]
+        }
+    """.trimIndent()
+    private val source = LocalDate.parse("2026-09-07")
+    private val holiday = LocalDate.parse("2026-09-10")
+    private val festival = LocalDate.parse("2026-09-11")
+    private val target = LocalDate.parse("2026-09-20")
+    private val calendar = requireNotNull(ScheduleWidgetData.parseRemoteCalendar(remoteJson))
+
+    private fun calendarSchedule() = schedule(listOf(
+        course("原日课", meetings = listOf(meeting(weekday = 1))),
+        course("停课日原安排", meetings = listOf(meeting(weekday = 4))),
+        course("纪念日课程", meetings = listOf(meeting(weekday = 5))),
+        course("上午补课", meetings = listOf(meeting(weeks = setOf(2), startPeriod = 1, endPeriod = 2))),
+        course("下午补课", meetings = listOf(meeting(weeks = setOf(2)))),
+        course("本周周日课程", meetings = listOf(meeting(weeks = setOf(2), weekday = 7))),
+    ))
+
+    @Test
+    fun officialCalendarSuspendsHolidaysAndMovedSourcesButKeepsWorkingHolidays() {
+        val schedule = calendarSchedule()
+        fun names(date: LocalDate) = ScheduleWidgetData.classesOn(schedule, date, remoteCalendar = calendar).map { it.courseName }
+        assertEquals(emptyList<String>(), names(holiday))
+        assertEquals(listOf("纪念日课程"), names(festival))
+        assertEquals(emptyList<String>(), names(source))
+        assertEquals(listOf("上午补课", "下午补课"), names(target))
+    }
+
+    @Test
+    fun manualOverridesAndStopsTakePrecedenceAndRestoreTheRemoteSource() {
+        val schedule = calendarSchedule().copy(noClassDates = setOf(target.toString()))
+        fun sourceOn(book: ScheduleWidgetData.ParsedSchedule, date: LocalDate) = ScheduleWidgetData.resolveDaySource(book, date, calendar)
+        assertNull(sourceOn(schedule, target))
+        assertEquals(DaySource(1, 1), sourceOn(schedule, source))
+        val manual = schedule.copy(dateOverrides = listOf(ManualDateOverride(target.toString(), festival.toString())))
+        assertEquals(DaySource(1, 5), sourceOn(manual, target))
+        assertNull(sourceOn(manual, festival))
+        assertEquals(DaySource(1, 1), sourceOn(manual, source))
+        val movedAgain = schedule.copy(noClassDates = emptySet(), dateOverrides = listOf(ManualDateOverride(holiday.toString(), target.toString())))
+        assertEquals(DaySource(2, 7), sourceOn(movedAgain, holiday))
+        assertNull(sourceOn(movedAgain, target))
+        assertEquals(DaySource(1, 1), sourceOn(movedAgain, source))
+    }
+
+    @Test
+    fun togglesRemoteRulesPerDateOrForTheWholeBook() {
+        val schedule = calendarSchedule()
+        fun sourceOn(book: ScheduleWidgetData.ParsedSchedule, date: LocalDate) = ScheduleWidgetData.resolveDaySource(book, date, calendar)
+        val ignoredTarget = schedule.copy(ignoredCalendarDates = setOf(target.toString()))
+        assertEquals(DaySource(2, 7), sourceOn(ignoredTarget, target))
+        assertEquals(DaySource(1, 1), sourceOn(ignoredTarget, source))
+        val ignoredSource = schedule.copy(ignoredCalendarDates = setOf(source.toString(), holiday.toString()))
+        assertEquals(DaySource(2, 4), sourceOn(ignoredSource, target))
+        assertEquals(DaySource(1, 1), sourceOn(ignoredSource, source))
+        assertEquals(DaySource(1, 4), sourceOn(ignoredSource, holiday))
+        assertNull(sourceOn(schedule, source))
+        val disabled = schedule.copy(followRemoteCalendar = false, noClassDates = setOf(festival.toString()))
+        assertEquals(DaySource(2, 7), sourceOn(disabled, target))
+        assertEquals(DaySource(1, 1), sourceOn(disabled, source))
+        assertEquals(DaySource(1, 4), sourceOn(disabled, holiday))
+        assertNull(sourceOn(disabled, festival))
+    }
+
+    @Test
+    fun loadsOldSchedulesAndOptionalCalendarPreferences() {
+        val old = """{"schemaVersion":1,"startDate":"2026-09-07","totalWeeks":19,"periods":[],"courses":[]}"""
+        requireNotNull(ScheduleWidgetData.parseSchedule(old)).let {
+            assertEquals(true, it.followRemoteCalendar)
+            assertEquals(emptySet<String>(), it.ignoredCalendarDates)
+        }
+        val withPreferences = old.dropLast(1) + ""","followRemoteCalendar":false,"ignoredCalendarDates":["2026-09-10","2026-09-20"]}"""
+        requireNotNull(ScheduleWidgetData.parseSchedule(withPreferences)).let {
+            assertEquals(false, it.followRemoteCalendar)
+            assertEquals(setOf("2026-09-10", "2026-09-20"), it.ignoredCalendarDates)
+        }
+        val duplicates = old.dropLast(1) + ""","dateOverrides":[
+            {"date":"2026-09-20","sourceDate":"2026-09-07"},
+            {"date":"2026-09-20","sourceDate":"2026-09-11"}
+        ]}"""
+        val legacy = requireNotNull(ScheduleWidgetData.parseSchedule(duplicates))
+        assertEquals(DaySource(1, 1), ScheduleWidgetData.resolveDaySource(legacy, target, calendar))
+        assertNull(ScheduleWidgetData.resolveDaySource(legacy, festival, calendar))
+    }
+
+    @Test
+    fun loadsOnlyValidBoundedCalendarFilesAndDegradesToEmpty() {
+        val file = File(temp.root, ScheduleWidgetData.REMOTE_CALENDAR_FILE)
+        assertEquals(RemoteCalendar(), ScheduleWidgetData.loadRemoteCalendar(file))
+        file.writeText(remoteJson)
+        assertEquals(calendar, ScheduleWidgetData.loadRemoteCalendar(file))
+        for (broken in listOf("{", "{}", remoteJson.replace("2026-09-10", "2026-02-30"),
+            remoteJson.replace("\"sourceWeek\":2", "\"sourceWeek\":\"2\""), remoteJson.replace("\"actsAsWeekday\":4", "\"actsAsWeekday\":8"),
+            remoteJson.replace("\"suspendClasses\":false", "\"suspendClasses\":\"false\""), remoteJson.replace("2026-09-20", "2026-09-10")
+        )) {
+            file.writeText(broken)
+            assertEquals(RemoteCalendar(), ScheduleWidgetData.loadRemoteCalendar(file))
+        }
+        file.writeBytes(byteArrayOf(0xC3.toByte(), 0x28))
+        assertEquals(RemoteCalendar(), ScheduleWidgetData.loadRemoteCalendar(file))
+        file.writeText("字".repeat(ScheduleWidgetData.MAX_REMOTE_CALENDAR_BYTES / 3 + 1))
+        assertEquals(RemoteCalendar(), ScheduleWidgetData.loadRemoteCalendar(file))
+        val largeWeek = remoteJson.replace("\"sourceWeek\":2", "\"sourceWeek\":9007199254740991")
+        assertEquals(9_007_199_254_740_991L, ScheduleWidgetData.parseRemoteCalendar(largeWeek)?.adjustments?.single()?.sourceWeek)
+    }
 
     @Test
     fun computesWeeksFromMondayAlignedStartDate() {
@@ -169,14 +293,37 @@ class ScheduleWidgetDataTest {
     }
 
     @Test
-    fun computesNextTodayRefreshEpoch() {
-        // nextTodayRefreshEpoch 依赖 Room，无法在纯 JVM 单测中运行，仅验证其依赖的 classesOn 行为一致
-        val parsed = schedule(courses = listOf(
-            course(name = "课", meetings = listOf(meeting(startPeriod = 1, endPeriod = 2, location = "2号公教楼101"))),
-        ))
-        // 上课前(08:00)能看到课，下课后(10:30，第1-2节 10:05 已结束)看不到
-        assertEquals(1, ScheduleWidgetData.classesOn(parsed, LocalDate.parse("2026-09-10"), LocalTime.parse("08:00")).size)
-        assertEquals(0, ScheduleWidgetData.classesOn(parsed, LocalDate.parse("2026-09-10"), LocalTime.parse("10:30")).size)
+    fun findsTheNextCourseEndForTheSameCalendarDaySource() {
+        val schedule = calendarSchedule()
+        fun next(date: LocalDate, now: String, book: ScheduleWidgetData.ParsedSchedule = schedule) =
+            ScheduleWidgetData.nextRefreshTime(book, date, LocalTime.parse(now), calendar)
+        assertNull(next(holiday, "08:00"))
+        assertNull(next(source, "08:00"))
+        assertEquals(LocalTime.parse("16:50"), next(festival, "08:00"))
+        assertEquals(LocalTime.parse("10:05"), next(target, "08:00"))
+        assertEquals(LocalTime.parse("10:05"), next(target, "10:04:59"))
+        assertEquals(LocalTime.parse("16:50"), next(target, "10:05"))
+        assertEquals(listOf("下午补课"), ScheduleWidgetData.classesOn(schedule, target, LocalTime.parse("10:05"), calendar).map { it.courseName })
+        assertNull(next(target, "16:50"))
+        assertEquals(LocalTime.parse("16:50"), next(target, "08:00", schedule.copy(ignoredCalendarDates = setOf(target.toString()))))
+        assertNull(next(target, "08:00", schedule.copy(noClassDates = setOf(target.toString()))))
+    }
+
+    @Test
+    fun onlyShowsCoursesForDisplayedWeeksWithoutLimitingTheMakeupSourceWeek() {
+        val schedule = calendarSchedule().copy(totalWeeks = 1)
+        val now = LocalTime.parse("08:00")
+        val regular = LocalDate.parse("2026-09-17")
+        val inRangeTarget = LocalDate.parse("2026-09-13")
+        assertEquals(emptyList<ScheduleWidgetData.WidgetItem>(), ScheduleWidgetData.classesOn(schedule, regular))
+        assertEquals(emptyList<ScheduleWidgetData.WidgetItem>(), ScheduleWidgetData.classesOn(schedule, target, remoteCalendar = calendar))
+        assertNull(ScheduleWidgetData.nextRefreshTime(schedule, regular, now))
+        assertNull(ScheduleWidgetData.nextRefreshTime(schedule, target, now, calendar))
+        val inRangeCalendar = calendar.copy(adjustments = listOf(calendar.adjustments.single().copy(date = inRangeTarget.toString())))
+        assertEquals(listOf("上午补课", "下午补课"),
+            ScheduleWidgetData.classesOn(schedule, inRangeTarget, remoteCalendar = inRangeCalendar).map { it.courseName })
+        assertEquals(LocalTime.parse("10:05"), ScheduleWidgetData.nextRefreshTime(schedule, inRangeTarget, now, inRangeCalendar))
+        assertEquals(LocalTime.parse("10:05"), ScheduleWidgetData.nextRefreshTime(schedule.copy(totalWeeks = 2), target, now, calendar))
     }
 
     @Test

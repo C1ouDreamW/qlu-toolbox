@@ -2,11 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Copy, Download, Eraser, ExternalLink, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, Mail, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
-import { calculateGpa, defaultAcademicYear, semesterName } from '@lumatile/academic-core'
+import { calculateGpa, resolveDefaultTerm, semesterName } from '@lumatile/academic-core'
 import type { ActiveSchoolChannel, GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, ResolvedRemoteConfig, SchoolFetchChannel, SemesterCode } from '@lumatile/contracts'
 import { gradeExport } from './gradeExport'
 import { parseGradeWorkbook } from './gpaWorker'
-import { channelLabel, defaultSemesterCode, keepLoginState, schoolFetchChannel, setKeepLoginState, setSchoolFetchChannel, stepProgress } from './schoolPreferences'
+import { channelLabel, keepLoginState, schoolFetchChannel, setKeepLoginState, setSchoolFetchChannel, stepProgress } from './schoolPreferences'
+import { scheduleStorage } from './schedule'
 import { sendStatsBeacon } from './stats'
 import { appUpdate, isUpdateDownloadNetworkError } from './update/appUpdate'
 import { fetchAndroidDistributionMode, fetchAnnouncement, findAvailableUpdate, UPDATE_NETWORK_ERROR, WEBSITE_URL } from './update/updateService'
@@ -51,15 +52,21 @@ const schedulePage = ref<InstanceType<typeof SchedulePage> | null>(null)
 const legalNoticeAccepted = ref(localStorage.getItem('legalNoticeAcceptedVersion') === legalNoticeVersion)
 const legalNoticeConfirmed = ref(false)
 const nativeAndroid = gradeExport.isNativeAndroid()
-const currentYear = Number(defaultAcademicYear())
-const years = Array.from({ length: 8 }, (_, index) => currentYear - index)
-const academicYear = ref(String(currentYear))
-const semester = ref<SemesterCode>(defaultSemesterCode())
+const remoteConfig = ref<ResolvedRemoteConfig | null>(null)
+const defaultTerm = computed(() => resolveDefaultTerm(remoteConfig.value?.academicCalendar))
+const currentYear = resolveDefaultTerm().startYear
+const recentYears = Array.from({ length: 8 }, (_, index) => currentYear - index)
+const academicYear = ref(String(defaultTerm.value.startYear))
+const semester = ref<SemesterCode>(defaultTerm.value.semesterCode)
+const years = computed(() => [...new Set([...recentYears, defaultTerm.value.startYear, Number(academicYear.value)])].sort((a, b) => b - a))
+const userTouchedTerm = ref(false)
+function selectSemester(code: SemesterCode) { userTouchedTerm.value = true; semester.value = code }
 const gradeChannel = ref<SchoolFetchChannel>(schoolFetchChannel.value)
 const gradeActiveChannel = ref<ActiveSchoolChannel | ''>('')
 const gradeStep = ref(0)
 const gradeTotalSteps = ref(0)
 const autoSaveTriggeredTaskIds = new Set<string>()
+const gradeStarting = ref(false)
 const task = ref<GradeTaskSnapshot | null>(null)
 const tasks = ref<GradeTaskSnapshot[]>([])
 const uiError = ref('')
@@ -77,13 +84,17 @@ const updateViaWebsite = ref(false)
 const updateDownloadFailed = ref(false)
 const updateProgress = ref<UpdateDownloadProgress | null>(null)
 const announcement = ref<Announcement | null>(null)
-const remoteConfig = ref<ResolvedRemoteConfig | null>(null)
 const remoteLinks = computed(() => remoteConfig.value?.links)
 const qqGroupNumber = '438767737'
 const qqCopyMessage = ref('')
 const autoUpdateCheck = ref(buildInformation.updatesEnabled && localStorage.getItem('autoUpdateCheck') !== 'false')
 const anonymousStats = ref(buildInformation.telemetryEnabled && localStorage.getItem('anonymousStats') !== 'false')
-const busy = computed(() => task.value?.outcome === 'running')
+const busy = computed(() => gradeStarting.value || task.value?.outcome === 'running')
+watch(defaultTerm, term => {
+  if (userTouchedTerm.value || busy.value) return
+  academicYear.value = String(term.startYear)
+  semester.value = term.semesterCode
+})
 const message = computed(() => task.value?.message || '选择范围后即可开始查询')
 const gradeChannelBadge = computed(() => channelLabel(gradeActiveChannel.value))
 const gradeStepPercent = computed(() => stepProgress(gradeStep.value, gradeTotalSteps.value))
@@ -141,7 +152,8 @@ async function receive(event: GradeEvent) {
 }
 
 async function start() {
-  if (!nativeAndroid) return
+  if (!nativeAndroid || busy.value) return
+  gradeStarting.value = true
   task.value = null
   uiError.value = ''
   gradeActiveChannel.value = gradeChannel.value === 'webview' ? 'webview' : 'api'
@@ -159,7 +171,7 @@ async function start() {
   } catch (error) {
     gradeActiveChannel.value = ''
     uiError.value = error instanceof Error ? error.message : String(error)
-  }
+  } finally { gradeStarting.value = false }
 }
 
 async function cancel() { if (task.value) await gradeExport.cancel(task.value.taskId) }
@@ -211,7 +223,10 @@ async function runStartupTasks() {
   if (autoUpdateCheck.value) void checkForUpdate(false)
   if (nativeAndroid && anonymousStats.value) void sendStatsBeacon(mobilePackage.version)
   void showAnnouncement()
-  void loadRemoteConfig().then(config => { remoteConfig.value = config })
+  void loadRemoteConfig().then(config => {
+    remoteConfig.value = config
+    void scheduleStorage.syncRemoteCalendar(config?.academicCalendar ?? null).catch(() => {})
+  })
 }
 
 async function showAnnouncement() {
@@ -422,7 +437,7 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="app-shell">
-    <SchedulePage v-if="page === 'schedule'" ref="schedulePage" :native-android="nativeAndroid" />
+    <SchedulePage v-if="page === 'schedule'" ref="schedulePage" :native-android="nativeAndroid" :academic-calendar="remoteConfig?.academicCalendar ?? null" />
     <CreditReportPage v-else-if="page === 'credit'" :native-android="nativeAndroid" :grade-busy="busy" @back="selectPage('home')" />
 
     <section v-else-if="page === 'home'" class="page primary-page">
@@ -453,9 +468,9 @@ onBeforeUnmount(() => {
       <div class="page">
         <p class="page-lead">请先通过 aTrust 或校园网确保教务系统可访问；导出校验通过后将自动弹出保存位置。</p>
         <div class="card">
-          <label><span>学年</span><select v-model="academicYear" :disabled="busy"><option v-for="year in years" :key="year" :value="String(year)">{{ year }}-{{ year + 1 }}</option></select></label>
+          <label><span>学年</span><select v-model="academicYear" :disabled="busy" @change="userTouchedTerm = true"><option v-for="year in years" :key="year" :value="String(year)">{{ year }}-{{ year + 1 }}</option></select></label>
           <div class="field-label">学期</div>
-          <div class="segments"><button v-for="code in (['3','12'] as SemesterCode[])" :key="code" :class="{ active: semester === code }" :disabled="busy" @click="semester = code">{{ semesterName(code) }}</button></div>
+          <div class="segments"><button v-for="code in (['3','12'] as SemesterCode[])" :key="code" :class="{ active: semester === code }" :disabled="busy" @click="selectSemester(code)">{{ semesterName(code) }}</button></div>
           <div class="field-label">采集通道</div>
           <div class="segments"><button type="button" :class="{ active: gradeChannel === 'auto' }" :disabled="busy" @click="gradeChannel = 'auto'">快速接口（默认）</button><button type="button" :class="{ active: gradeChannel === 'webview' }" :disabled="busy" @click="gradeChannel = 'webview'">教务浏览器</button></div>
           <p class="field-hint">{{ gradeChannel === 'auto' ? '优先复用本地加密登录态直连后台接口，缺登录态时自动打开登录页，异常自动回退浏览器。' : '在独立受限浏览器中完成登录并导出 XLSX。' }}</p>
@@ -474,7 +489,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <button v-if="!busy" class="primary" :disabled="!nativeAndroid" @click="start"><Play />{{ gradeChannel === 'auto' ? '开始导出分项成绩' : '打开教务系统并开始' }}</button>
-        <button v-else class="secondary danger" @click="cancel">取消本次任务</button>
+        <button v-else class="secondary danger" :disabled="gradeStarting" @click="cancel">取消本次任务</button>
         <button v-if="task?.artifactState === 'temporary'" class="secondary" @click="retrySave()"><RotateCcw />重新保存文件</button>
         <button v-if="task?.artifactState === 'saved'" class="secondary" @click="openSaved(task)"><FolderOpen />打开已保存文件</button>
         <button v-if="task?.artifact" class="secondary" @click="share(task)"><FileDown />分享成绩文件</button>

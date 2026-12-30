@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core'
 import type {
-  ScheduleBook, ScheduleImportEvent, ScheduleImportOptions, ScheduleImportSource, StoredSchedule,
+  AcademicCalendarModuleData, ScheduleBook, ScheduleImportEvent, ScheduleImportOptions, ScheduleImportSource, StoredSchedule,
 } from '@lumatile/contracts'
 
 interface NativeSchedulePlugin {
@@ -11,6 +11,7 @@ interface NativeSchedulePlugin {
   pickImport(): Promise<{ source: ScheduleImportSource | null }>
   importFromSchool(options?: ScheduleImportOptions): Promise<{ source: ScheduleImportSource | null }>
   cancelSchoolImport(): Promise<void>
+  syncRemoteCalendar(options: { calendar: string | null }): Promise<void>
   share(options: { fileName: string; payload: string }): Promise<void>
   addListener(eventName: 'scheduleImportEvent', listener: (event: ScheduleImportEvent) => void): Promise<PluginListenerHandle>
 }
@@ -59,6 +60,14 @@ export const scheduleStorage = {
     Capacitor.isNativePlatform() ? (await nativePlugin.importFromSchool(options)).source : null,
   cancelSchoolImport: async () => {
     if (Capacitor.isNativePlatform()) await nativePlugin.cancelSchoolImport()
+  },
+  syncRemoteCalendar: async (calendar: AcademicCalendarModuleData | null) => {
+    if (!Capacitor.isNativePlatform()) return
+    // 延用公开校历的默认值，避免补齐 true 后让合法配置跨过原生 256 KiB 上限。
+    const holidays = calendar?.holidays.map(({ suspendClasses, ...holiday }) =>
+      suspendClasses ? holiday : { ...holiday, suspendClasses: false })
+    const payload = calendar ? JSON.stringify({ holidays, adjustments: calendar.adjustments }) : null
+    await nativePlugin.syncRemoteCalendar({ calendar: payload })
   },
   onImportEvent: (listener: (event: ScheduleImportEvent) => void): Promise<PluginListenerHandle> =>
     Capacitor.isNativePlatform()

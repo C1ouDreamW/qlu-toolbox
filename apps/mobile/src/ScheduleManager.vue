@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { ArrowLeft, BookOpen, CalendarOff, ChevronRight, Clock3, Plus, Trash2 } from 'lucide-vue-next'
-import type { ScheduleBook, ScheduleCourse, WeekendMode } from '@lumatile/contracts'
-import { validateSchedule } from '@lumatile/academic-core'
+import { computed, ref } from 'vue'
+import { ArrowLeft, BookOpen, CalendarDays, CalendarOff, ChevronRight, Clock3, Plus, Trash2 } from 'lucide-vue-next'
+import type { AcademicCalendarModuleData, ScheduleBook, ScheduleCourse } from '@lumatile/contracts'
+import { calendarEventsForSchedule, validateSchedule } from '@lumatile/academic-core'
 
-const props = defineProps<{ book: ScheduleBook; initialTab: 'courses' | 'settings'; saveError?: string }>()
+const props = defineProps<{ book: ScheduleBook; initialTab: 'courses' | 'settings'; saveError?: string; academicCalendar?: AcademicCalendarModuleData | null }>()
 const emit = defineEmits<{ close: []; add: []; edit: [course: ScheduleCourse]; saved: [book: ScheduleBook]; deleteBook: [] }>()
 const tab = ref(props.initialTab)
 const draft = ref<ScheduleBook>({
@@ -16,6 +16,10 @@ const newMakeUpDate = ref('')
 const newMakeUpSourceDate = ref('')
 const newMakeUpReason = ref('调休补课')
 const error = ref('')
+const officialTerm = computed(() => props.academicCalendar?.terms.find(
+  term => term.academicYear === draft.value.academicYear && term.semester === draft.value.semester,
+))
+const calendarEvents = computed(() => calendarEventsForSchedule(draft.value, props.academicCalendar))
 
 function pending(course: ScheduleCourse) { return course.meetings.some(meeting => meeting.weekday === null) }
 function addNoClassDate() {
@@ -40,6 +44,23 @@ function addDateOverride() {
   save()
 }
 function removeDateOverride(index: number) { draft.value.dateOverrides?.splice(index, 1); save() }
+function setFollowRemoteCalendar(event: Event) {
+  draft.value.followRemoteCalendar = (event.target as HTMLInputElement).checked
+  save()
+}
+function applyOfficialTerm() {
+  if (!officialTerm.value) return
+  const { startDate, totalWeeks } = officialTerm.value
+  Object.assign(draft.value, { startDate, totalWeeks })
+  save()
+}
+function toggleIgnoredDate(date: string) {
+  const dates = new Set(draft.value.ignoredCalendarDates)
+  if (dates.has(date)) dates.delete(date)
+  else dates.add(date)
+  draft.value.ignoredCalendarDates = [...dates].sort()
+  save()
+}
 function save() {
   try {
     error.value = ''
@@ -71,6 +92,38 @@ function save() {
           <label><span>周末显示</span><select v-model="draft.weekendMode" @change="save"><option value="auto">有课时显示</option><option value="show">始终显示</option><option value="hide">始终隐藏</option></select></label>
           <label><span>非本周课程</span><select v-model="draft.showOtherWeekCourses" @change="save"><option :value="true">空闲时显示</option><option :value="false">不显示</option></select></label>
         </div>
+      </section>
+      <section class="settings-group">
+        <h2><CalendarDays />官方校历</h2>
+        <div class="settings-card">
+          <label class="calendar-switch">
+            <span>应用官方校历（放假与调休）</span>
+            <input type="checkbox" role="switch" :checked="draft.followRemoteCalendar !== false" @change="setFollowRemoteCalendar" />
+          </label>
+          <div v-if="officialTerm" class="calendar-term-row">
+            <span>官方学期 {{ officialTerm.startDate }} 至 {{ officialTerm.endDate }} · {{ officialTerm.totalWeeks }} 周</span>
+            <button
+              v-if="officialTerm.startDate !== draft.startDate || officialTerm.totalWeeks !== draft.totalWeeks"
+              type="button" class="secondary" @click="applyOfficialTerm"
+            >一键应用官方开学日期与周数</button>
+          </div>
+        </div>
+        <p v-if="!academicCalendar" class="setting-hint">暂无可用的官方校历。</p>
+        <p v-else-if="!calendarEvents.length" class="setting-hint">当前课表范围内暂无官方放假或调休。</p>
+        <template v-else>
+          <p class="setting-hint">手工设置优先。忽略补课日会解除这次补课对原日期的自动停课。</p>
+          <div v-for="event in calendarEvents" :key="event.date" class="off-row calendar-event">
+            <span>
+              <strong>{{ event.date }}</strong>
+              <small v-for="(holiday, index) in event.holidays" :key="index">{{ holiday.name }} · {{ holiday.suspendClasses ? '停课' : '照常上课' }}</small>
+              <small v-if="event.adjustment">{{ event.adjustment.label }} · 补 {{ event.adjustment.sourceDate }} 的课</small>
+              <small v-for="adjustment in event.movedTo" :key="adjustment.date">原日停课 · 调至 {{ adjustment.date }}</small>
+            </span>
+            <button type="button" :aria-label="`${draft.ignoredCalendarDates?.includes(event.date) ? '恢复' : '忽略'} ${event.date} 的官方校历`" @click="toggleIgnoredDate(event.date)">
+              {{ draft.ignoredCalendarDates?.includes(event.date) ? '恢复' : '忽略' }}
+            </button>
+          </div>
+        </template>
       </section>
       <section class="settings-group">
         <h2><CalendarOff />整天停课</h2>
@@ -136,6 +189,14 @@ function save() {
 .off-row span{display:flex;flex:1;flex-direction:column;gap:3px}
 .off-row small{color:var(--muted)}
 .off-row button{width:38px;height:38px;color:var(--red);background:var(--red-soft)}
+.settings-card .calendar-switch{grid-template-columns:minmax(0,1fr) auto;gap:10px;border-bottom:0}
+.calendar-switch input{width:20px;height:20px;margin:0;accent-color:var(--primary-btn)}
+.calendar-switch input:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.calendar-term-row{padding:10px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+.calendar-term-row .secondary{margin-top:8px}
+.calendar-event{gap:8px}
+.calendar-event>span{min-width:0;overflow-wrap:anywhere}
+.calendar-event button{flex:none;width:auto;min-width:44px;padding:0 10px;color:var(--primary);background:var(--primary-soft);font-size:12px;font-weight:700}
 .period-list{overflow:hidden}
 .period-list label{display:grid;grid-template-columns:24px minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:5px;padding:8px 9px;border-bottom:1px solid var(--line)}
 .period-list label:last-child{border-bottom:0}
