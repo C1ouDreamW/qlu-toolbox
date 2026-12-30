@@ -1,10 +1,10 @@
 import type {
+  AcademicCalendarModuleData,
   GPACourse,
   GPAScoreRow,
   GPASummary,
   GPAWorkbook,
   GradeWorkbookRows,
-  NoClassDate,
   PeriodTime,
   QluScheduleApiMeta,
   QluScheduleApiPayload,
@@ -13,10 +13,11 @@ import type {
   ScheduleCourse,
   ScheduleImportPreview,
   ScheduleMeeting,
-  ScheduleDateOverride,
   SemesterCode,
 } from '@lumatile/contracts'
+import { datesForWeek, resolveDefaultTerm, resolveScheduleDay, resolveTermSettings, scheduleDateKey } from './calendar'
 
+export * from './calendar'
 export * from './remoteConfig'
 
 export const GRADE_EXPORT_MAX_BYTES = 20 * 1024 * 1024
@@ -38,7 +39,6 @@ export function createShowcaseSchedule(now = new Date()): ScheduleBook {
   const evenWeeks = allWeeks.filter(week => week % 2 === 0)
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   start.setDate(start.getDate() - (start.getDay() + 6) % 7 - 14)
-  const dateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
   const noClassDate = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 18)
   const academicYear = start.getMonth() >= 7 ? start.getFullYear() : start.getFullYear() - 1
   const meeting = (
@@ -52,12 +52,13 @@ export function createShowcaseSchedule(now = new Date()): ScheduleBook {
     name: '全场景展示课表（虚拟）',
     academicYear: `${academicYear}-${academicYear + 1}`,
     semester: start.getMonth() >= 7 ? '1' : '2',
-    startDate: dateKey(start),
+    startDate: scheduleDateKey(start),
     totalWeeks: 19,
     weekendMode: 'show',
     showOtherWeekCourses: true,
     periods: QLU_PERIODS.map(period => ({ ...period })),
-    noClassDates: [{ date: dateKey(noClassDate), reason: '虚拟活动日（展示）' }],
+    noClassDates: [{ date: scheduleDateKey(noClassDate), reason: '虚拟活动日（展示）' }],
+    followRemoteCalendar: false,
     courses: [
       {
         id: 'showcase-course-regular', name: '界面构成基础', code: 'DEMO-1001', teachingClass: '虚拟展示班-01',
@@ -155,10 +156,6 @@ export const EXPORT_COLUMNS = [
   'xmcj@成绩',
   'xmblmc@成绩分项',
 ] as const
-
-export function defaultAcademicYear(now = new Date()): string {
-  return String(now.getMonth() >= 7 ? now.getFullYear() : now.getFullYear() - 1)
-}
 
 export function isAcademicYear(value: string): boolean {
   return /^20\d{2}$/.test(value)
@@ -267,12 +264,6 @@ function periodRanges(value: string, maxPeriod = QLU_PERIODS.length): Array<[num
     if (start < 1 || end > maxPeriod || start > end) throw new ScheduleParseError(`节次需在 1-${maxPeriod} 内：${raw.trim()}`)
     return [start, end]
   })
-}
-
-function defaultTermSettings(academicYear: string, semester: string): { startDate: string; totalWeeks: number } {
-  if (academicYear === '2026-2027' && semester === '1') return { startDate: '2026-09-07', totalWeeks: 19 }
-  const year = Number(academicYear.slice(0, 4)) || new Date().getFullYear()
-  return { startDate: semester === '2' ? `${year + 1}-03-01` : `${year}-09-01`, totalWeeks: 20 }
 }
 
 function splitTeachers(value: string): string[] {
@@ -421,17 +412,19 @@ function mergeAdjacentMeetings(courses: ScheduleCourse[]): void {
 
 function schedulePreview(
   courses: ScheduleCourse[], warnings: string[], academicYear: string, semester: string, now: Date,
+  calendar?: AcademicCalendarModuleData | null,
 ): ScheduleImportPreview {
   if (!courses.length) throw new ScheduleParseError('课表中没有可识别的课程')
   mergeAdjacentMeetings(courses)
-  const defaults = defaultTermSettings(academicYear, semester)
+  const { startDate, totalWeeks, source } = resolveTermSettings(academicYear, semester, calendar)
   const schedule: ScheduleBook = {
     schemaVersion: 1,
     id: `schedule-${now.getTime()}`,
     name: `${academicYear} 第${semester}学期课表`,
     academicYear,
     semester,
-    ...defaults,
+    startDate,
+    totalWeeks,
     weekendMode: 'show',
     showOtherWeekCourses: true,
     periods: QLU_PERIODS.map(period => ({ ...period })),
@@ -442,10 +435,14 @@ function schedulePreview(
   const meetings = courses.flatMap(course => course.meetings)
   const lastWeek = Math.max(0, ...meetings.flatMap(meeting => meeting.weeks))
   if (lastWeek > schedule.totalWeeks) {
-    schedule.totalWeeks = lastWeek
-    warnings.push(`检测到第 ${lastWeek} 周课程，已扩展学期周数，请确认校历。`)
+    if (source === 'remote') {
+      warnings.push(`检测到第 ${lastWeek} 周课程，超出官方校历的 ${totalWeeks} 周；如需显示，请在保存前调整学期周数。`)
+    } else {
+      schedule.totalWeeks = lastWeek
+      warnings.push(`检测到第 ${lastWeek} 周课程，已扩展学期周数，请确认校历。`)
+    }
   }
-  if (!(academicYear === '2026-2027' && semester === '1')) warnings.push('开学日期为估计值，请按学校校历确认；星期列按所在周的周一对齐。')
+  if (source === 'estimated') warnings.push('开学日期为估计值，请按学校校历确认；星期列按所在周的周一对齐。')
   return {
     schedule,
     scheduledMeetings: meetings.filter(meeting => meeting.weekday !== null).length,
@@ -454,7 +451,7 @@ function schedulePreview(
   }
 }
 
-export function parseQluScheduleDom(dom: QluScheduleDomPayload, now = new Date()): ScheduleImportPreview {
+export function parseQluScheduleDom(dom: QluScheduleDomPayload, now = new Date(), calendar?: AcademicCalendarModuleData | null): ScheduleImportPreview {
   if (!dom || !Array.isArray(dom.records) || !Number.isInteger(dom.candidateCount) || dom.candidateCount < 1) {
     throw new ScheduleParseError('网页课表数据不完整')
   }
@@ -505,7 +502,7 @@ export function parseQluScheduleDom(dom: QluScheduleDomPayload, now = new Date()
   if (failures.length) throw new ScheduleParseError(`网页课表有 ${failures.length} 个课程块解析失败：${failures.join('；')}`)
   const warnings: string[] = []
   addPendingCourses(courses, Array.isArray(dom.pendingItems) ? dom.pendingItems : [], warnings, meetingNumber)
-  return schedulePreview(courses, warnings, dom.academicYear, dom.semester, now)
+  return schedulePreview(courses, warnings, dom.academicYear, dom.semester, now, calendar)
 }
 
 function apiText(value: unknown): string {
@@ -574,7 +571,7 @@ function cleanApiOptionalText(raw: unknown): string {
   return value === '无' ? '' : value
 }
 
-export function parseQluScheduleApi(payload: QluScheduleApiPayload, now = new Date()): ScheduleImportPreview {
+export function parseQluScheduleApi(payload: QluScheduleApiPayload, now = new Date(), calendar?: AcademicCalendarModuleData | null): ScheduleImportPreview {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new ScheduleParseError('教务接口课表数据不完整')
   }
@@ -702,10 +699,10 @@ export function parseQluScheduleApi(payload: QluScheduleApiPayload, now = new Da
     }
   }
 
-  return schedulePreview(courses, warnings, academicYear, semester, now)
+  return schedulePreview(courses, warnings, academicYear, semester, now, calendar)
 }
 
-export function parseScheduleRows(source: GradeWorkbookRows, now = new Date()): ScheduleImportPreview {
+export function parseScheduleRows(source: GradeWorkbookRows, now = new Date(), calendar?: AcademicCalendarModuleData | null): ScheduleImportPreview {
   const headerIndex = source.rows.slice(0, 10).findIndex(row => row.some(cell => normalized(cell) === '星期一'))
   if (headerIndex < 0) throw new ScheduleParseError('课表中没有找到星期表头')
   const headers = source.rows[headerIndex].map(normalized)
@@ -718,8 +715,9 @@ export function parseScheduleRows(source: GradeWorkbookRows, now = new Date()): 
 
   const heading = source.rows.slice(0, headerIndex + 1).flat().join(' ')
   const term = heading.match(/(20\d{2})-(20\d{2})年第([12])学期/)
-  const academicYear = term ? `${term[1]}-${term[2]}` : `${now.getFullYear()}-${now.getFullYear() + 1}`
-  const semester = term?.[3] || '1'
+  const { academicYear, semester } = term
+    ? { academicYear: `${term[1]}-${term[2]}`, semester: term[3] }
+    : resolveDefaultTerm(calendar, now)
   const courses: ScheduleCourse[] = []
   const warnings: string[] = []
   const scheduledFailures: string[] = []
@@ -754,56 +752,17 @@ export function parseScheduleRows(source: GradeWorkbookRows, now = new Date()): 
   const other = source.rows.find(row => /^其[他它]课程/.test(normalized(row[0] || '')))?.[0] || ''
   const pendingItems = other.replace(/^\s*其[他它]课程[：:]?/, '').split(/\s*;\s*/).map(item => item.trim()).filter(Boolean)
   addPendingCourses(courses, pendingItems, warnings, meetingNumber)
-  return schedulePreview(courses, warnings, academicYear, semester, now)
+  return schedulePreview(courses, warnings, academicYear, semester, now, calendar)
 }
 
-export function weekForDate(schedule: ScheduleBook, date = new Date()): number {
-  const start = datesForWeek(schedule, 1)[0]
-  return Math.floor((Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
-    - Date.UTC(start.getFullYear(), start.getMonth(), start.getDate())) / 604_800_000) + 1
-}
-
-export function datesForWeek(schedule: ScheduleBook, week: number): Date[] {
-  const start = new Date(`${schedule.startDate}T00:00:00`)
-  start.setDate(start.getDate() - (start.getDay() + 6) % 7)
-  start.setDate(start.getDate() + (week - 1) * 7)
-  return Array.from({ length: 7 }, (_, index) => new Date(start.getFullYear(), start.getMonth(), start.getDate() + index))
-}
-
-export function isNoClassDate(schedule: ScheduleBook, date: Date): NoClassDate | undefined {
-  const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-  return schedule.noClassDates.find(item => item.date === key)
-}
-
-function dateKey(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
-export function dateOverrideFor(schedule: ScheduleBook, date: Date): ScheduleDateOverride | undefined {
-  return schedule.dateOverrides?.find(item => item.date === dateKey(date))
-}
-
-function isOverrideSourceDate(schedule: ScheduleBook, date: Date): boolean {
-  const key = dateKey(date)
-  return Boolean(schedule.dateOverrides?.some(item => item.sourceDate === key))
-}
-
-/** Returns the timetable source date for a displayed calendar date. */
-export function effectiveScheduleDate(schedule: ScheduleBook, date: Date): Date {
-  const override = dateOverrideFor(schedule, date)
-  return override ? new Date(`${override.sourceDate}T00:00:00`) : date
-}
-
-export function visibleWeekdays(schedule: ScheduleBook, week: number): number[] {
+export function visibleWeekdays(schedule: ScheduleBook, week: number, calendar?: AcademicCalendarModuleData | null): number[] {
   if (schedule.weekendMode === 'show') return [1, 2, 3, 4, 5, 6, 7]
   if (schedule.weekendMode === 'hide') return [1, 2, 3, 4, 5]
   const hasWeekend = schedule.courses.some(course => course.meetings.some(
     meeting => (meeting.weekday === 6 || meeting.weekday === 7) && meeting.weeks.includes(week),
   ))
-  const weekDates = datesForWeek(schedule, week)
-  const hasOverrideWeekend = weekDates.some((date, index) => index >= 5 && dateOverrideFor(schedule, date))
-  if (hasOverrideWeekend) return [1, 2, 3, 4, 5, 6, 7]
-  return hasWeekend ? [1, 2, 3, 4, 5, 6, 7] : [1, 2, 3, 4, 5]
+  const hasMakeupWeekend = datesForWeek(schedule, week).slice(5).some(date => resolveScheduleDay(schedule, date, calendar).kind === 'adjustment')
+  return hasWeekend || hasMakeupWeekend ? [1, 2, 3, 4, 5, 6, 7] : [1, 2, 3, 4, 5]
 }
 
 export function meetingConflicts(meetings: ScheduleMeeting[]): [string, string][] {
@@ -835,25 +794,19 @@ export type ScheduleSegment = {
 /** Display-only segments. Original meetings remain intact for editing and export. */
 export function scheduleSegments(
   schedule: ScheduleBook, week: number, choices: Record<string, string> = {}, showOtherWeekCourse = false,
+  calendar?: AcademicCalendarModuleData | null,
 ): ScheduleSegment[] {
   const result: ScheduleSegment[] = []
   const scheduled = schedule.courses.flatMap(course => course.meetings
     .filter(meeting => meeting.weekday !== null && meeting.startPeriod !== null && meeting.endPeriod !== null)
     .map(meeting => ({ course, meeting })))
   const dates = datesForWeek(schedule, week)
-  for (const weekday of visibleWeekdays(schedule, week)) {
-    const targetDate = dates[weekday - 1]
-    const sourceDate = effectiveScheduleDate(schedule, targetDate)
-    const sourceNoClass = Boolean(isNoClassDate(schedule, sourceDate) || isOverrideSourceDate(schedule, targetDate))
-    const override = dateOverrideFor(schedule, targetDate)
-    const sourceWeek = weekForDate(schedule, sourceDate)
-    const sourceWeekday = sourceDate.getDay() === 0 ? 7 : sourceDate.getDay()
-    if (sourceNoClass && !override) continue
-    const meetings = schedule.courses.flatMap(course => course.meetings
-      .filter(meeting => meeting.weekday === sourceWeekday && meeting.startPeriod !== null
-        && meeting.endPeriod !== null && meeting.weeks.includes(sourceWeek))
-      .map(meeting => ({ course, meeting })))
-    const day = meetings.sort((a, b) =>
+  for (const weekday of visibleWeekdays(schedule, week, calendar)) {
+    const resolved = resolveScheduleDay(schedule, dates[weekday - 1], calendar)
+    if (resolved.kind === 'no-class') continue
+    const sourceWeek = resolved.kind === 'adjustment' ? resolved.makeupTarget.sourceWeek : resolved.week
+    const sourceWeekday = resolved.kind === 'adjustment' ? resolved.makeupTarget.actsAsWeekday : resolved.weekday
+    const day = scheduled.filter(({ meeting }) => meeting.weekday === sourceWeekday && meeting.weeks.includes(sourceWeek)).sort((a, b) =>
       a.meeting.startPeriod! - b.meeting.startPeriod!
       || a.meeting.id.localeCompare(b.meeting.id))
     const boundaries = [...new Set(day.flatMap(({ meeting }) => [meeting.startPeriod!, meeting.endPeriod! + 1]))]
@@ -873,7 +826,7 @@ export function scheduleSegments(
     }
     // A make-up day is a one-off copy of the source date, not a recurring weekday.
     // Both clients show only that date's actual courses, never other-week previews.
-    if (!showOtherWeekCourse || override) continue
+    if (!showOtherWeekCourse || resolved.kind === 'adjustment') continue
     const future = scheduled.filter(({ meeting }) => meeting.weekday === weekday
       && !meeting.weeks.includes(week) && meeting.weeks.some(item => item > week)).sort((a, b) =>
       Number(b.meeting.weeks.includes(week + 1)) - Number(a.meeting.weeks.includes(week + 1))
@@ -921,6 +874,10 @@ export function validateSchedule(value: unknown): asserts value is ScheduleBook 
   require(date(s.startDate) && integer(s.totalWeeks, 30), '开学日期需有效，学期周数需为 1–30 的整数')
   require(['auto', 'show', 'hide'].includes(s.weekendMode), '周末显示设置无效')
   require(s.showOtherWeekCourses === undefined || typeof s.showOtherWeekCourses === 'boolean', '非本周课程显示设置无效')
+  require(s.followRemoteCalendar === undefined || typeof s.followRemoteCalendar === 'boolean', '官方校历显示设置无效')
+  const ignoredDates = s.ignoredCalendarDates
+  require(ignoredDates === undefined || (Array.isArray(ignoredDates) && [...ignoredDates].every((d, index) =>
+    date(d) && !d.startsWith('0000') && (index === 0 || ignoredDates[index - 1] < d))), '忽略的校历日期须有效且按日期排序，不得重复')
   require(Array.isArray(s.periods) && s.periods.length === 11 && s.periods.every((p: unknown, i: number) =>
     record(p) && p.period === i + 1 && time(p.start) && time(p.end) && p.start < p.end), '需提供 11 节有效的上课时间，结束时间须晚于开始时间')
   require(Array.isArray(s.noClassDates) && s.noClassDates.every((d: unknown) => record(d) && date(d.date) && text(d.reason)), '停课日期格式无效')

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { ScheduleBook, ScheduleMeeting } from '@lumatile/contracts'
-import { parseScheduleRows, scheduleSegments } from './index'
+import type { AcademicCalendarModuleData, ScheduleBook, ScheduleMeeting } from '@lumatile/contracts'
+import { parseScheduleRows, scheduleSegments, visibleWeekdays } from './index'
 
 function book(ranges: [number, number][]): ScheduleBook {
   const schedule = parseScheduleRows({ fileName: 'synthetic.xls', rows: [
@@ -16,6 +16,39 @@ function book(ranges: [number, number][]): ScheduleBook {
 }
 
 describe('schedule display segments', () => {
+  it('renders official day sources without previews on a make-up day and reveals auto weekends only while it applies', () => {
+    const schedule = book([[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]])
+    const currentTerm = { academicYear: '2026-2027', semester: '1' } as const
+    const calendar: AcademicCalendarModuleData = {
+      currentTerm,
+      terms: [{ ...currentTerm, startDate: '2026-09-07', endDate: '2027-01-17', totalWeeks: 19 }],
+      holidays: [
+        { startDate: '2026-09-10', endDate: '2026-09-10', name: '测试假期', suspendClasses: true },
+        { startDate: '2026-09-11', endDate: '2026-09-11', name: '测试纪念日', suspendClasses: false },
+      ],
+      adjustments: [{ date: '2026-09-20', label: '测试补课', sourceDate: '2026-09-07', sourceWeek: 2, actsAsWeekday: 4 }],
+    }
+    schedule.weekendMode = 'auto'
+    Object.assign(schedule.courses[0].meetings[0], { weekday: 4, weeks: [2] })
+    Object.assign(schedule.courses[1].meetings[0], { weekday: 7, weeks: [3] })
+    Object.assign(schedule.courses[2].meetings[0], { weekday: 4, weeks: [1] })
+    Object.assign(schedule.courses[3].meetings[0], { weekday: 5, weeks: [1] })
+    Object.assign(schedule.courses[4].meetings[0], { weekday: 1, weeks: [1] })
+    expect(scheduleSegments(schedule, 1, {}, true, calendar).map(segment => segment.item.meeting.id)).toEqual(['meeting-3'])
+    expect(visibleWeekdays(schedule, 2, calendar)).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(scheduleSegments(schedule, 2, {}, true, calendar).filter(segment => segment.weekday === 7)
+      .map(segment => [segment.item.meeting.id, Boolean(segment.otherWeek)])).toEqual([['meeting-0', false]])
+    schedule.ignoredCalendarDates = ['2026-09-20']
+    expect(visibleWeekdays(schedule, 2, calendar)).toEqual([1, 2, 3, 4, 5])
+    expect(scheduleSegments(schedule, 1, {}, true, calendar).map(segment => segment.item.meeting.id)).toEqual(['meeting-4', 'meeting-3'])
+    schedule.ignoredCalendarDates = []
+    schedule.noClassDates = [{ date: '2026-09-20', reason: '手工停课' }]
+    expect(visibleWeekdays(schedule, 2, calendar)).toEqual([1, 2, 3, 4, 5])
+    schedule.weekendMode = 'hide'
+    schedule.noClassDates = []
+    expect(visibleWeekdays(schedule, 2, calendar)).toEqual([1, 2, 3, 4, 5])
+  })
+
   it('restores a moved source only after its last override is removed', () => {
     const schedule = book([[1, 2]])
     schedule.startDate = '2026-09-07'

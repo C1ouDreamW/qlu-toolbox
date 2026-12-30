@@ -50,6 +50,23 @@ export interface AcademicCalendarModuleData {
   adjustments: AcademicCalendarAdjustment[]
 }
 
+export interface ResolvedDefaultTerm extends AcademicCalendarTermRef {
+  startYear: number
+  semesterCode: SemesterCode
+  fromRemote: boolean
+}
+
+export interface ResolvedTermSettings {
+  startDate: string
+  totalWeeks: number
+  source: 'remote' | 'builtin' | 'estimated'
+}
+
+export type ResolvedScheduleDay =
+  | { kind: 'normal'; source: 'none' | 'remote'; label: string; week: number; weekday: number; holidayBanner?: string }
+  | { kind: 'no-class'; source: 'manual' | 'remote'; label: string; movedToDate?: string }
+  | { kind: 'adjustment'; source: 'manual' | 'remote'; label: string; makeupTarget: Pick<AcademicCalendarAdjustment, 'sourceDate' | 'sourceWeek' | 'actsAsWeekday'> }
+
 export interface RemoteLinksExtraItem {
   label: string
   url: string
@@ -278,6 +295,8 @@ export interface ScheduleBook {
   periods: PeriodTime[]
   noClassDates: NoClassDate[]
   dateOverrides?: ScheduleDateOverride[]
+  followRemoteCalendar?: boolean
+  ignoredCalendarDates?: string[]
   courses: ScheduleCourse[]
   updatedAt: string
 }
