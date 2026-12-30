@@ -14,4 +14,4 @@ Before the repository rename, the second URL may return 404. After the rename, t
 
 独立发布保留 Android schema 1、应用 ID 和以上地址。主源与备用清单指向同一个已签名 APK，SHA-256、大小和 versionCode 相同，只改变下载 URL。独立工作流从发布构件复制 `update-android.json` 到单独 worktree 的分支，不在已注入临时版本的构建 checkout 中切换 main；仍须创建并合并 PR。
 
-桌面独立清单使用 schema 2，分别为 `stable/windows-x64.json`、`stable/macos-arm64.json`，GitHub 备用读取对应 Release 的 `update-<target>.json`。旧 `stable/desktop.json` 在阶段 D 冻结于桥接版，不能改成 schema 2 或跟随某一端的新版本。生产切换和部署说明见 [`config/README.md`](../config/README.md)、[`deploy/update-source/README.md`](../deploy/update-source/README.md)。
+桌面独立清单使用 schema 2，分别为 `stable/windows-x64.json`、`stable/macos-arm64.json`，GitHub 备用读取对应 Release 的 `update-<target>.json`。旧 `stable/desktop.json` 在阶段 D 冻结于桥接版，不能改成 schema 2 或跟随某一端的新版本。自建更新源的入库与激活统一由独立维护者控制台管理；公开端点与渠道说明见 [`config/README.md`](../config/README.md)、[`docs/server-api.md`](../docs/server-api.md) 与 [`docs/releasing.md`](../docs/releasing.md)。

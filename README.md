@@ -333,19 +333,15 @@ Release APK 必须配置长期正式签名，具体环境变量和密钥库要�
 | --- | --- |
 | [`apps/desktop/`](apps/desktop/) | Windows 和 macOS 应用。Vue 界面在 `src/`，原生 Tauri 工程在 `src-tauri/`，打包素材在 `assets/` 和 `installer-assets/`。 |
 | [`apps/mobile/`](apps/mobile/) | Android 应用。Vue、Web Worker 在 `src/`，Capacitor 原生工程和 Kotlin 代码在 `android/`。 |
-| [`frontend/website/`](frontend/website/) | 公开官网。静态页面和下载逻辑在 `public/`，测试在 `tests/`。 |
-| [`frontend/console/`](frontend/console/) | 独立运营控制台。登录、反馈、发布、统计与操作记录通过 API 域名访问后端。 |
-| [`backend/`](backend/) | 全项目共享的线上后端。Django 项目配置在 `config/`，API、模型与迁移在 `portal/`，定时任务入口是 `jobs.py`。 |
 | [`packages/`](packages/) | 共享数据契约、学业规则、课表交互、更新说明、发布契约、教务页面脚本和品牌素材。 |
-| [`deploy/`](deploy/) | 生产 Compose、Nginx、部署脚本以及旧更新源的部署资料。 |
 | [`config/`](config/)、[`changelogs/`](changelogs/) | 平台版本、发布渠道配置和三端变更日志。 |
 | [`scripts/`](scripts/)、[`tests/`](tests/) | 仓库级开发与发布工具、Python 与 Node.js 测试。 |
-| [`docs/`](docs/) | 项目文档、README 截图和演示素材。 |
+| [`docs/`](docs/) | 项目文档、公开服务端契约、README 截图和演示素材。 |
 | [`tools/`](tools/) | 独立工具。目前是自带依赖的 Remotion 标志动画工程。 |
 | [`updates/`](updates/) | Android 客户端使用的 GitHub 备用更新清单，公开路径为 `updates/android.json`。 |
-| [`.github/`](.github/) | CI、客户端发布、官网和服务端部署工作流及贡献模板。 |
+| [`.github/`](.github/) | CI、三端客户端发布工作流及贡献模板。 |
 
-根目录的 npm 和 uv 配置提供客户端开发、测试和打包命令。线上服务使用 `backend/` 内独立的 Python 依赖配置，部署入口见[生产服务说明](deploy/server/README.md)。
+根目录的 npm 和 uv 配置提供客户端开发、测试和打包命令。服务端、官网与维护者控制台已拆分至独立私有仓库维护，本仓库仅通过[公开服务端契约](docs/server-api.md)与 GitHub Release 产物解耦对接。
 
 桌面端和 Android 端使用不同的自动化与文件处理实现，但目标是在学年、学期、导出字段、课程分组和 GPA 结果上保持一致。移动端共享规则集中在 `packages/academic-core`；桌面端对应规则位于 Python 领域模块。
 

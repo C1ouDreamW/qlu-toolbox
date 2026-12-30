@@ -16,7 +16,7 @@ Alpha / Debug 可以与 Stable 共存，私有数据互不读取；需要转移�
 2. 在 `config/release-migration.json` 启用该渠道发布开关，合入 main。
 3. 给已合入 `main` 的提交创建并推送一个标签。Stable 用 `vX.Y.Z`，Alpha 用 `vX.Y.Z-alpha.N`。见 [版本配置](../config/README.md)。
 4. `Release LumaTile` 分别构建 Windows、macOS 和 Android。Android 在独立任务中签名。三端产物齐全并验证后，工作流公开同一条 GitHub Release。Stable 标记为 Latest，Alpha 标记为 prerelease。
-5. Android 自动部署同一签名 APK 到对应渠道的自建源，并生成 GitHub 备用清单分支。部署失败时可在原工作流重试部署任务，见[部署说明](../deploy/server/README.md)。
+5. 工作流同时生成 `updates/android*.json` 备用清单分支，打开工作流汇总中的 PR 链接并在检查通过后合并。GitHub Release 公开后，在独立维护者控制台执行两阶段入库（从 GitHub Release 拉取验签）与渠道生效切换；公开接口与分发策略约定见[服务端公开契约](server-api.md)。
 
 正式版和 Alpha 分别构建，不把 Alpha APK 改名当作 Stable。Android Alpha 使用独立固定证书，Stable 沿用现有正式证书。已公开版本和标签不能覆盖；失败上传可在摘要一致时补齐，修改包则增加版本和构建号。
 

@@ -38,7 +38,7 @@
 
 ## 本地开发
 
-按[项目结构](README.md#项目结构)查找源码。`apps/` 下按桌面端、Android、官网和服务端分目录，仓库级开发和打包命令在根目录运行。官网与服务端有自己的[本地验证命令](deploy/server/README.md#本地检查)。
+按[项目结构](README.md#项目结构)查找源码。`apps/` 下按桌面端与 Android 分目录，仓库级开发和打包命令在根目录运行。服务端、官网与维护者控制台已在独立仓库维护，本仓库对接约定见[公开服务端契约](docs/server-api.md)。
 
 客户端使用 Node.js 22。桌面需要通过 rustup 安装 Rust stable，Windows x64 还需 MSVC C++ Build Tools、Windows SDK 和 WebView2 Runtime，macOS arm64 需要原生 Node、Rust 和 Xcode Command Line Tools。Android 需要 JDK 21、SDK API 36 和 build-tools 36.0.0。
 
@@ -85,7 +85,7 @@ Windows 也可运行[便携 ZIP 构建脚本](apps/desktop/scripts/build.bat)或
 
 PR CI 和构建演练只使用 Debug / 临时密钥；同仓库与 fork PR 均不接收 Alpha 或正式长期签名 Secret。Alpha 是独立的长期测试应用，需要单独的版本、包身份、更新源及 Android 签名；把 Debug 包重新命名或把 Alpha 包覆盖到 Stable 都不构成发布。流程与停点见[签名规则](docs/release-security.md)。
 
-修改桌面原生依赖使用 Cargo，前端依赖使用 npm，同时提交相应锁文件。`backend/` 的 Python 依赖和根目录 `tooling` 组中的可选素材与浏览器工具分别由 uv 管理。
+修改桌面原生依赖使用 Cargo，前端依赖使用 npm，同时提交相应锁文件。根目录 `tooling` 组中的可选素材与浏览器工具由 uv 管理。
 
 ### CI 按改动范围执行
 
@@ -96,7 +96,6 @@ PR CI 和构建演练只使用 Debug / 临时密钥；同仓库与 fork PR 均�
 | Android 应用源码或构建入口 | Android 的测试、Debug 打包及包内身份校验 |
 | 双端共享包、根 npm 锁文件 | Windows、macOS 和 Android 检查 |
 | 发布工具、渠道配置、工作流 | 对应的发布工具测试、工作流检查和受影响的客户端构建 |
-| 官网、Console、后端 | 各自的验证和 `main` 自动部署，详见[生产服务说明](deploy/server/README.md#github-actions-自动部署) |
 
 一次提交触及多个范围时，相关任务都会运行。客户端 PR 保留原有检查名称，无关任务在工作流内跳过。需要完整重跑客户端检查时，可手动运行 `CI`。
 
