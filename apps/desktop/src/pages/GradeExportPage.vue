@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import {
   ArrowLeft, FileSpreadsheet, FolderOpen, Play, Square, Check, Circle,
   Loader2, LogIn, ExternalLink, RotateCcw, ChevronDown, ChevronUp,
   ShieldCheck, Wifi, Calculator, ArrowRight, Sparkles,
 } from 'lucide-vue-next'
+import { resolveDefaultTerm } from '@lumatile/academic-core'
 import BaseSelect from '@/components/BaseSelect.vue'
 import { appStore } from '@/store'
 import type { BootstrapData, PageName, SchoolFetchChannel } from '@/types'
@@ -13,19 +14,29 @@ const props = defineProps<{ data: BootstrapData }>()
 const api = window.lumatile
 const emit = defineEmits<{ navigate: [page: PageName] }>()
 const baseYear = Number(props.data.defaultAcademicYear)
-const academicYears = Array.from({ length: 8 }, (_, index) => {
+const recentYears = Array.from({ length: 8 }, (_, index) => {
   const year = baseYear - index
   return `${year}-${year + 1}`
 })
-const academicYearOptions = academicYears.map(year => ({ value: year, label: `${year} 学年` }))
+const defaultTerm = computed(() => resolveDefaultTerm(appStore.state.remoteConfig?.academicCalendar))
 const form = reactive({
-  academicYear: academicYears[0],
-  semester: props.data.semesters['1'],
+  academicYear: defaultTerm.value.academicYear,
+  semester: defaultTerm.value.semesterCode as string,
   outputDir: props.data.settings.default_output_dir,
   channel: (props.data.settings.school_fetch_channel || 'auto') as SchoolFetchChannel,
 })
 const showLogs = ref(false)
 const grade = appStore.state.grade
+const academicYearOptions = computed(() => [...new Set([...recentYears, defaultTerm.value.academicYear, form.academicYear])]
+  .sort((a, b) => b.localeCompare(a)).map(year => ({ value: year, label: `${year} 学年` })))
+let userTouchedTerm = false
+watch(defaultTerm, term => {
+  if (userTouchedTerm || grade.running) return
+  form.academicYear = term.academicYear
+  form.semester = term.semesterCode
+})
+function selectAcademicYear(year: string) { userTouchedTerm = true; form.academicYear = year }
+function selectSemester(code: string) { userTouchedTerm = true; form.semester = code }
 const apiStages = [
   { id: 'query', label: '直拉分项成绩' },
   { id: 'validate', label: '校验 Excel' },
@@ -114,12 +125,12 @@ function reset() {
         <div class="panel-heading"><span>01</span><div><h2>导出设置</h2><p>选择需要查询的学期和保存位置</p></div></div>
         <div class="field">
           <span>学年</span>
-          <BaseSelect v-model="form.academicYear" :options="academicYearOptions" :disabled="grade.running" aria-label="选择学年" />
+          <BaseSelect :model-value="form.academicYear" :options="academicYearOptions" :disabled="grade.running" aria-label="选择学年" @update:model-value="selectAcademicYear" />
         </div>
         <label class="field">
           <span>学期</span>
           <div class="semester-options">
-            <button v-for="(value, label) in data.semesters" :key="value" :class="{ active: form.semester === value }" :disabled="grade.running" @click="form.semester = value">
+            <button v-for="(value, label) in data.semesters" :key="value" :class="{ active: form.semester === value }" :disabled="grade.running" @click="selectSemester(value)">
               <strong>第 {{ label }} 学期</strong><small>{{ label === '1' ? '秋季学期' : '春季学期' }}</small>
             </button>
           </div>

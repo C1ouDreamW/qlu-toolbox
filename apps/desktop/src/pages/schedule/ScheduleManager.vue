@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { CalendarOff, ChevronRight, Clock3, Plus, Trash2 } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { CalendarDays, CalendarOff, ChevronRight, Clock3, Plus, Trash2 } from 'lucide-vue-next'
 import BaseModal from '@/components/BaseModal.vue'
 import BaseSelect from '@/components/BaseSelect.vue'
-import { validateSchedule } from '@lumatile/academic-core'
-import type { ScheduleBook, ScheduleCourse, WeekendMode } from '@lumatile/contracts'
+import { calendarEventsForSchedule, validateSchedule } from '@lumatile/academic-core'
+import type { AcademicCalendarModuleData, ScheduleBook, ScheduleCourse, WeekendMode } from '@lumatile/contracts'
 
-const props = defineProps<{ book: ScheduleBook; initialTab: 'courses' | 'settings' }>()
+const props = defineProps<{ book: ScheduleBook; initialTab: 'courses' | 'settings'; academicCalendar?: AcademicCalendarModuleData | null }>()
 const emit = defineEmits<{
   cancel: []; add: []; edit: [course: ScheduleCourse]; saved: [book: ScheduleBook]; deleteBook: []
 }>()
@@ -16,7 +16,14 @@ const draft = ref<ScheduleBook>({
 })
 const newOffDate = ref('')
 const newOffReason = ref('停课')
+const newMakeUpDate = ref('')
+const newMakeUpSourceDate = ref('')
+const newMakeUpReason = ref('调休补课')
 const error = ref('')
+const officialTerm = computed(() => props.academicCalendar?.terms.find(
+  term => term.academicYear === draft.value.academicYear && term.semester === draft.value.semester,
+))
+const calendarEvents = computed(() => calendarEventsForSchedule(draft.value, props.academicCalendar))
 const weekendOptions = [
   { value: 'auto', label: '有课时显示' },
   { value: 'show', label: '始终显示' },
@@ -52,6 +59,38 @@ function addNoClassDate() {
 }
 function removeNoClassDate(index: number) {
   draft.value.noClassDates.splice(index, 1)
+  save()
+}
+function addDateOverride() {
+  const date = newMakeUpDate.value
+  const sourceDate = newMakeUpSourceDate.value
+  if (!date || !sourceDate || date === sourceDate || draft.value.dateOverrides?.some(item => item.date === date)) return
+  const overrides = draft.value.dateOverrides ??= []
+  overrides.push({ date, sourceDate, reason: newMakeUpReason.value.trim() || '调休补课' })
+  overrides.sort((left, right) => left.date.localeCompare(right.date))
+  newMakeUpDate.value = ''
+  newMakeUpSourceDate.value = ''
+  save()
+}
+function removeDateOverride(index: number) {
+  draft.value.dateOverrides?.splice(index, 1)
+  save()
+}
+function setFollowRemoteCalendar(event: Event) {
+  draft.value.followRemoteCalendar = (event.target as HTMLInputElement).checked
+  save()
+}
+function applyOfficialTerm() {
+  if (!officialTerm.value) return
+  const { startDate, totalWeeks } = officialTerm.value
+  Object.assign(draft.value, { startDate, totalWeeks })
+  save()
+}
+function toggleIgnoredDate(date: string) {
+  const dates = new Set(draft.value.ignoredCalendarDates)
+  if (dates.has(date)) dates.delete(date)
+  else dates.add(date)
+  draft.value.ignoredCalendarDates = [...dates].sort()
   save()
 }
 </script>
@@ -105,6 +144,39 @@ function removeNoClassDate(index: number) {
       </section>
 
       <section class="settings-group">
+        <h2><CalendarDays :size="15" /> 官方校历</h2>
+        <div class="settings-card">
+          <label class="calendar-switch">
+            <span>应用官方校历（放假与调休）</span>
+            <input type="checkbox" role="switch" :checked="draft.followRemoteCalendar !== false" @change="setFollowRemoteCalendar" />
+          </label>
+          <div v-if="officialTerm" class="calendar-term-row">
+            <span>官方学期 {{ officialTerm.startDate }} 至 {{ officialTerm.endDate }} · {{ officialTerm.totalWeeks }} 周</span>
+            <button
+              v-if="officialTerm.startDate !== draft.startDate || officialTerm.totalWeeks !== draft.totalWeeks"
+              class="secondary-button" type="button" @click="applyOfficialTerm"
+            >一键应用官方开学日期与周数</button>
+          </div>
+        </div>
+        <p v-if="!academicCalendar" class="setting-hint">暂无可用的官方校历。</p>
+        <p v-else-if="!calendarEvents.length" class="setting-hint">当前课表范围内暂无官方放假或调休。</p>
+        <template v-else>
+          <p class="setting-hint">手工设置优先。忽略补课日会解除这次补课对原日期的自动停课。</p>
+          <div v-for="event in calendarEvents" :key="event.date" class="off-row calendar-event">
+            <span class="off-info">
+              <strong>{{ event.date }}</strong>
+              <small v-for="(holiday, index) in event.holidays" :key="index">{{ holiday.name }} · {{ holiday.suspendClasses ? '停课' : '照常上课' }}</small>
+              <small v-if="event.adjustment">{{ event.adjustment.label }} · 补 {{ event.adjustment.sourceDate }} 的课</small>
+              <small v-for="adjustment in event.movedTo" :key="adjustment.date">原日停课 · 调至 {{ adjustment.date }}</small>
+            </span>
+            <button type="button" :aria-label="`${draft.ignoredCalendarDates?.includes(event.date) ? '恢复' : '忽略'} ${event.date} 的官方校历`" @click="toggleIgnoredDate(event.date)">
+              {{ draft.ignoredCalendarDates?.includes(event.date) ? '恢复' : '忽略' }}
+            </button>
+          </div>
+        </template>
+      </section>
+
+      <section class="settings-group">
         <h2><CalendarOff :size="15" /> 整天停课</h2>
         <div class="off-adder">
           <input v-model="newOffDate" type="date" aria-label="停课日期" />
@@ -115,6 +187,22 @@ function removeNoClassDate(index: number) {
         <div v-for="(item, index) in draft.noClassDates" :key="item.date" class="off-row">
           <span class="off-info"><strong>{{ item.date }}</strong><small>{{ item.reason }}</small></span>
           <button type="button" aria-label="移除停课日期" @click="removeNoClassDate(index)"><Trash2 :size="15" /></button>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h2><CalendarOff :size="15" /> 调休/补课</h2>
+        <p class="setting-hint">原日期自动停课。删除全部关联调休后恢复，手动设置的停课日期仍保留。补课日仅显示对应日期的课程。</p>
+        <div class="settings-card makeup-adder">
+          <label><span>实际补课日</span><input v-model="newMakeUpDate" type="date" /></label>
+          <label><span>补哪一天的课</span><input v-model="newMakeUpSourceDate" type="date" /></label>
+          <label><span>原因</span><input v-model="newMakeUpReason" placeholder="调休补课" /></label>
+          <button class="secondary-button" type="button" @click="addDateOverride"><Plus :size="15" /> 添加调休</button>
+        </div>
+        <p v-if="!draft.dateOverrides?.length" class="setting-hint">尚未设置调休日期</p>
+        <div v-for="(item, index) in draft.dateOverrides" :key="`${item.date}-${item.sourceDate}`" class="off-row">
+          <span class="off-info"><strong>{{ item.date }} ← {{ item.sourceDate }}</strong><small>{{ item.reason }}</small></span>
+          <button type="button" aria-label="移除调休日期" @click="removeDateOverride(index)"><Trash2 :size="15" /></button>
         </div>
       </section>
 

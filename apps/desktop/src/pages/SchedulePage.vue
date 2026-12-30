@@ -11,11 +11,12 @@ import ScheduleCourseEditor from '@/pages/schedule/ScheduleCourseEditor.vue'
 import ScheduleManager from '@/pages/schedule/ScheduleManager.vue'
 import { appStore } from '@/store'
 import {
-  createShowcaseSchedule, datesForWeek, isNoClassDate, parseQluScheduleApi, parseQluScheduleDom,
+  createShowcaseSchedule, datesForWeek, parseQluScheduleApi, parseQluScheduleDom,
   parseScheduleBackup, parseScheduleRows, QLU_PERIODS, visibleWeekdays, weekForDate, validateSchedule,
-  scheduleSegments, normalizeScheduleColor,
+  scheduleSegments, normalizeScheduleColor, resolveDefaultTerm, resolveScheduleDay, resolveTermSettings,
 } from '@lumatile/academic-core'
 import type { ScheduleSegment, SchedulePlacement } from '@lumatile/academic-core'
+import type { ResolvedScheduleDay } from '@lumatile/contracts'
 import { readScheduleDisplayChoices, saveScheduleDisplayChoices } from '@lumatile/schedule-ui'
 import type {
   ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
@@ -44,20 +45,39 @@ const managerOpen = ref(false)
 const managerTab = ref<'courses' | 'settings'>('courses')
 const menu = ref<'import' | 'more' | null>(null)
 const schoolImportOpen = ref(false)
+const importState = appStore.state.scheduleImport
+const academicCalendar = computed(() => appStore.state.remoteConfig?.academicCalendar ?? null)
+const defaultTerm = computed(() => resolveDefaultTerm(academicCalendar.value))
 const baseYear = Number(props.data.defaultAcademicYear)
-const schoolYearOptions = Array.from({ length: 8 }, (_, index) => {
+const recentYears = Array.from({ length: 8 }, (_, index) => {
   const year = baseYear - index
-  return { value: `${year}-${year + 1}`, label: `${year}-${year + 1} 学年` }
+  return `${year}-${year + 1}`
 })
-const currentSemesterCode = new Date().getMonth() >= 7 ? props.data.semesters['1'] : props.data.semesters['2']
 const schoolImportForm = ref<{ academicYear: string; semester: string; channel: SchoolFetchChannel }>({
-  academicYear: `${baseYear}-${baseYear + 1}`,
-  semester: currentSemesterCode || '3',
+  academicYear: defaultTerm.value.academicYear,
+  semester: defaultTerm.value.semesterCode,
   channel: props.data.settings.school_fetch_channel || 'auto',
 })
+const schoolYearOptions = computed(() => [...new Set([...recentYears, defaultTerm.value.academicYear, schoolImportForm.value.academicYear])]
+  .sort((a, b) => b.localeCompare(a)).map(year => ({ value: year, label: `${year} 学年` })))
+let userTouchedImportTerm = false
+watch(defaultTerm, term => {
+  if (!schoolImportOpen.value || userTouchedImportTerm || busy.value || importState.running) return
+  schoolImportForm.value.academicYear = term.academicYear
+  schoolImportForm.value.semester = term.semesterCode
+})
+function selectImportYear(year: string) { userTouchedImportTerm = true; schoolImportForm.value.academicYear = year }
+function selectImportSemester(code: string) { userTouchedImportTerm = true; schoolImportForm.value.semester = code }
 const importPreview = ref<ScheduleImportPreview | null>(null)
 const importMode = ref<'create' | 'overwrite'>('create')
 const overwriteId = ref('')
+const userTouchedImportPreview = ref(false)
+let rebuildImportPreview: (() => ScheduleImportPreview) | undefined
+watch(academicCalendar, calendar => {
+  if (calendar && importPreview.value && !userTouchedImportPreview.value && !busy.value && !importState.running && rebuildImportPreview) {
+    importPreview.value = rebuildImportPreview()
+  }
+})
 
 const rows = computed(() => props.data.schedules || [])
 const weekOptions = computed(() => Array.from({ length: schedule.value?.totalWeeks ?? 0 }, (_, index) => ({
@@ -68,7 +88,14 @@ const pendingCount = computed(() => schedule.value?.courses.reduce(
   (sum, course) => sum + course.meetings.filter(meeting => meeting.weekday === null).length, 0,
 ) || 0)
 const dates = computed(() => schedule.value ? datesForWeek(schedule.value, week.value) : [])
-const days = computed(() => schedule.value ? visibleWeekdays(schedule.value, week.value) : [])
+const days = computed(() => {
+  const book = schedule.value
+  if (!book) return []
+  return visibleWeekdays(book, week.value, academicCalendar.value).map(weekday => {
+    const date = dates.value[weekday - 1]
+    return { weekday, date, resolved: resolveScheduleDay(book, date, academicCalendar.value) }
+  })
+})
 const todayWeekday = new Date().getDay() === 0 ? 7 : new Date().getDay()
 const isCurrentWeek = computed(() => schedule.value ? weekForDate(schedule.value) === week.value : false)
 const currentWeek = computed(() => {
@@ -95,8 +122,9 @@ watch(() => schedule.value?.id, id => {
   displayChoiceError.value = ''
 })
 const segments = computed(() => schedule.value
-  ? scheduleSegments(schedule.value, week.value, displayChoices.value, schedule.value.showOtherWeekCourses !== false) : [])
+  ? scheduleSegments(schedule.value, week.value, displayChoices.value, schedule.value.showOtherWeekCourses !== false, academicCalendar.value) : [])
 const selectedSegment = computed(() => segments.value.find(segment => segment.key === selectedSegmentKey.value))
+const selectedDay = computed(() => days.value.find(day => day.weekday === selectedSegment.value?.weekday)?.resolved)
 function openSegment(segment: ScheduleSegment) {
   selectedSegmentKey.value = segment.key
   selected.value = segment.item.course
@@ -110,17 +138,16 @@ function chooseDisplay(item: SchedulePlacement) {
     ? '' : '已切换显示，但未能记住选择；重启后可能恢复默认。'
   if (!displayChoiceError.value) window.lumatile.saveUiState?.()
 }
-function dayDate(day: number) { return dates.value[day - 1] }
-function noClass(day: number) {
-  const date = dayDate(day)
-  return schedule.value && date ? isNoClassDate(schedule.value, date) : undefined
-}
 function weekdayName(day: number) { return '一二三四五六日'[day - 1] }
+function makeupContext(day: Extract<ResolvedScheduleDay, { kind: 'adjustment' }>) {
+  const { sourceDate, sourceWeek, actsAsWeekday } = day.makeupTarget
+  return `${day.label} · 补第 ${sourceWeek} 周周${weekdayName(actsAsWeekday)}的课（原日期 ${sourceDate}）`
+}
 function periodText(period: number) {
   const item = schedule.value?.periods.find(candidate => candidate.period === period)
   return item ? `${item.start}\n${item.end}` : ''
 }
-function columnFor(day: number) { return days.value.indexOf(day) + 2 }
+function columnFor(day: number) { return days.value.findIndex(item => item.weekday === day) + 2 }
 function formatTime(value: string) {
   return value ? new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(new Date(value)) : '—'
 }
@@ -221,11 +248,12 @@ function newId() { return `${Date.now()}-${Math.random().toString(36).slice(2, 1
 
 function emptyBook(): ScheduleBook {
   const now = new Date()
-  const year = now.getMonth() >= 7 ? now.getFullYear() : now.getFullYear() - 1
+  const { academicYear, semester } = resolveDefaultTerm(academicCalendar.value, now)
+  const { startDate, totalWeeks } = resolveTermSettings(academicYear, semester, academicCalendar.value)
   return {
-    schemaVersion: 1, id: newId(), name: '我的课表', academicYear: `${year}-${year + 1}`,
-    semester: '1', startDate: '2026-09-07', totalWeeks: 19, weekendMode: 'show', showOtherWeekCourses: true,
-    periods: QLU_PERIODS.map(period => ({ ...period })), noClassDates: [], courses: [], updatedAt: new Date().toISOString(),
+    schemaVersion: 1, id: newId(), name: '我的课表', academicYear, semester, startDate, totalWeeks,
+    weekendMode: 'show', showOtherWeekCourses: true,
+    periods: QLU_PERIODS.map(period => ({ ...period })), noClassDates: [], courses: [], updatedAt: now.toISOString(),
   }
 }
 
@@ -316,12 +344,16 @@ function toggleMenu(target: 'import' | 'more') {
 }
 
 function openImportPreview(source: ScheduleImportSource) {
+  const now = new Date()
+  let parse: (() => ScheduleImportPreview) | undefined
   if (source.kind === 'qlu-api') {
-    if (!source.api) throw new Error('教务接口课表数据为空')
-    importPreview.value = parseQluScheduleApi(source.api)
+    const api = source.api
+    if (!api) throw new Error('教务接口课表数据为空')
+    parse = () => parseQluScheduleApi(api, now, academicCalendar.value)
   } else if (source.kind === 'qlu-dom') {
-    if (!source.dom) throw new Error('网页课表数据为空')
-    importPreview.value = parseQluScheduleDom(source.dom)
+    const dom = source.dom
+    if (!dom) throw new Error('网页课表数据为空')
+    parse = () => parseQluScheduleDom(dom, now, academicCalendar.value)
   } else if (source.kind === 'backup') {
     const book = parseScheduleBackup(source.payload || '')
     const meetings = book.courses.flatMap(course => course.meetings)
@@ -332,10 +364,18 @@ function openImportPreview(source: ScheduleImportSource) {
       warnings: [],
     }
   } else {
-    importPreview.value = parseScheduleRows({ fileName: source.fileName, rows: source.rows || [] })
+    parse = () => parseScheduleRows({ fileName: source.fileName, rows: source.rows || [] }, now, academicCalendar.value)
   }
+  if (parse) importPreview.value = parse()
+  rebuildImportPreview = parse
+  userTouchedImportPreview.value = false
   importMode.value = 'create'
   overwriteId.value = ''
+}
+
+function closeImportPreview() {
+  importPreview.value = null
+  rebuildImportPreview = undefined
 }
 
 function importFromFile() {
@@ -359,15 +399,15 @@ function importShowcase() {
   })
 }
 
-const importState = appStore.state.scheduleImport
 const importChannelLabel = computed(() => importState.channel === 'webview' ? '教务浏览器' : '快速接口')
 const importStepLabel = computed(() => importState.totalSteps > 0 ? `第 ${importState.step}/${importState.totalSteps} 步` : '')
 
 function importFromSchool() {
   menu.value = null
+  userTouchedImportTerm = false
   schoolImportForm.value = {
-    academicYear: `${baseYear}-${baseYear + 1}`,
-    semester: currentSemesterCode || '3',
+    academicYear: defaultTerm.value.academicYear,
+    semester: defaultTerm.value.semesterCode,
     channel: props.data.settings.school_fetch_channel || 'auto',
   }
   schoolImportOpen.value = true
@@ -405,7 +445,7 @@ async function confirmImport() {
     updatedAt: new Date().toISOString(),
   }
   if (!await saveBook(book, true)) return
-  importPreview.value = null
+  closeImportPreview()
   if (target) {
     displayChoices.value = {}
     if (!saveScheduleDisplayChoices(book.id, {})) {
@@ -511,22 +551,23 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <div class="timetable" :style="{ '--day-count': days.length }">
           <div class="tt-corner">节次</div>
           <div
-            v-for="day in days" :key="`head-${day}`"
-            class="tt-day" :class="{ 'tt-today': isCurrentWeek && day === todayWeekday }"
-            :style="{ gridColumn: String(columnFor(day)) }"
+            v-for="(day, index) in days" :key="`head-${day.weekday}`"
+            class="tt-day" :class="{ 'tt-today': isCurrentWeek && day.weekday === todayWeekday }"
+            :style="{ gridColumn: String(index + 2) }"
           >
-            <span class="tt-day-name">周{{ weekdayName(day) }}</span>
-            <span class="tt-day-date">
-              <template v-if="dayDate(day)">{{ dayDate(day)!.getMonth() + 1 }}/{{ dayDate(day)!.getDate() }}</template>
-            </span>
+            <span class="tt-day-name">周{{ weekdayName(day.weekday) }}</span>
+            <span class="tt-day-date">{{ day.date.getMonth() + 1 }}/{{ day.date.getDate() }}</span>
+            <span v-if="day.resolved.kind === 'no-class'" class="tt-day-badge tt-day-off" :title="day.resolved.label" :aria-label="`停课：${day.resolved.label}`">休</span>
+            <span v-else-if="day.resolved.kind === 'adjustment'" class="tt-day-badge tt-day-makeup" :title="makeupContext(day.resolved)" :aria-label="makeupContext(day.resolved)">补周{{ weekdayName(day.resolved.makeupTarget.actsAsWeekday) }}</span>
+            <span v-else-if="day.resolved.holidayBanner" class="tt-day-badge tt-day-festival" :title="day.resolved.holidayBanner">{{ day.resolved.holidayBanner }}</span>
           </div>
 
           <div
-            v-for="day in days" :key="`bg-${day}`"
-            class="tt-col" :class="{ 'tt-col-today': isCurrentWeek && day === todayWeekday, 'tt-col-noclass': noClass(day) }"
-            :style="{ gridColumn: String(columnFor(day)) }"
+            v-for="(day, index) in days" :key="`bg-${day.weekday}`"
+            class="tt-col" :class="{ 'tt-col-today': isCurrentWeek && day.weekday === todayWeekday, 'tt-col-noclass': day.resolved.kind === 'no-class', 'tt-col-makeup': day.resolved.kind === 'adjustment' }"
+            :style="{ gridColumn: String(index + 2) }"
           >
-            <span v-if="noClass(day)" class="tt-noclass-reason">{{ noClass(day)!.reason || '本日停课' }}</span>
+            <span v-if="day.resolved.kind === 'no-class'" class="tt-noclass-reason">{{ day.resolved.label }}</span>
           </div>
 
           <div v-for="period in 11" :key="`period-${period}`" class="tt-period" :style="{ gridRow: String(period + 1) }">
@@ -574,7 +615,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
     <BaseModal v-if="selected" class="course-detail-modal" :title="selected.name" dismissible @close="selected = null">
       <div class="course-detail">
-        <p v-if="selectedSegment" class="course-segment-context">第 {{ week }} 周 · 周{{ weekdayName(selectedSegment.weekday) }} · 当前片段 {{ selectedSegment.startPeriod }}–{{ selectedSegment.endPeriod }}节<span v-if="selectedSegment.otherWeek"> · 非本周预览</span><span v-if="noClass(selectedSegment.weekday)"> · 本日停课</span></p>
+        <p v-if="selectedSegment" class="course-segment-context">第 {{ week }} 周 · 周{{ weekdayName(selectedSegment.weekday) }} · 当前片段 {{ selectedSegment.startPeriod }}–{{ selectedSegment.endPeriod }}节<span v-if="selectedSegment.otherWeek"> · 非本周预览</span></p>
+        <p v-if="selectedDay?.kind === 'adjustment'" class="course-segment-context">{{ makeupContext(selectedDay) }}</p>
+        <p v-else-if="selectedDay?.kind === 'normal' && selectedDay.holidayBanner" class="course-segment-context">{{ selectedDay.holidayBanner }} · 照常上课</p>
         <p v-if="selected.teachers.length" class="course-detail-line"><strong>教师</strong>{{ selected.teachers.join('、') }}</p>
         <p v-if="selected.code" class="course-detail-line"><strong>课程代码</strong>{{ selected.code }}</p>
         <p v-if="selected.teachingClass" class="course-detail-line"><strong>教学班</strong>{{ selected.teachingClass }}</p>
@@ -588,7 +631,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         </div>
         <p v-if="selected.note" class="course-detail-line"><strong>备注</strong>{{ selected.note }}</p>
         <fieldset v-if="selectedSegment && selectedSegment.candidates.length > 1" class="course-conflict-picker">
-          <legend>{{ noClass(selectedSegment.weekday) ? '停课日原安排' : '重叠时段' }} · 第{{ selectedSegment.startPeriod }}–{{ selectedSegment.endPeriod }}节</legend>
+          <legend>重叠时段 · 第{{ selectedSegment.startPeriod }}–{{ selectedSegment.endPeriod }}节</legend>
           <p>选择在课表中显示的课程，仅本周生效，不改变课程安排。</p>
           <label v-for="item in selectedSegment.candidates" :key="item.meeting.id" class="course-conflict-option" :class="{ active: selectedSegment.item.meeting.id === item.meeting.id }">
             <i :style="{ background: normalizeScheduleColor(item.course.color) }" />
@@ -612,7 +655,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
     <ScheduleManager
       v-if="schedule && managerOpen"
-      :book="schedule" :initial-tab="managerTab"
+      :book="schedule" :initial-tab="managerTab" :academic-calendar="academicCalendar"
       @cancel="managerOpen = false" @add="openAddCourse"
       @edit="(course: ScheduleCourse) => { returnToManager = true; editingCourse = course; managerOpen = false; editorOpen = true }"
       @saved="onBookSaved" @delete-book="requestDeleteBook"
@@ -649,7 +692,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       <div class="school-import-form">
         <div class="field">
           <span>学年</span>
-          <BaseSelect v-model="schoolImportForm.academicYear" :options="schoolYearOptions" aria-label="选择学年" />
+          <BaseSelect :model-value="schoolImportForm.academicYear" :options="schoolYearOptions" aria-label="选择学年" @update:model-value="selectImportYear" />
         </div>
         <div class="field">
           <span>学期</span>
@@ -659,7 +702,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               :key="value"
               type="button"
               :class="{ active: schoolImportForm.semester === value }"
-              @click="schoolImportForm.semester = value"
+              @click="selectImportSemester(value)"
             >
               <strong>第 {{ label }} 学期</strong><small>{{ label === '1' ? '秋季学期' : '春季学期' }}</small>
             </button>
@@ -679,7 +722,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
     </BaseModal>
 
-    <BaseModal v-if="importPreview" class="modal-wide" title="导入预览" dismissible @close="importPreview = null">
+    <BaseModal v-if="importPreview" class="modal-wide" title="导入预览" dismissible @close="closeImportPreview">
       <div class="import-preview">
         <div class="import-summary">
           <div class="import-stat"><strong>{{ importPreview.scheduledMeetings }}</strong><span>已排课程时段</span></div>
@@ -698,8 +741,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         </div>
 
         <div class="editor-grid">
-          <label class="editor-field"><span>开学日期</span><input v-model="importPreview.schedule.startDate" type="date" /></label>
-          <label class="editor-field"><span>学期周数</span><input v-model.number="importPreview.schedule.totalWeeks" type="number" min="1" max="30" /></label>
+          <label class="editor-field"><span>开学日期</span><input v-model="importPreview.schedule.startDate" type="date" @input="userTouchedImportPreview = true" /></label>
+          <label class="editor-field"><span>学期周数</span><input v-model.number="importPreview.schedule.totalWeeks" type="number" min="1" max="30" @input="userTouchedImportPreview = true" /></label>
           <div v-if="importMode === 'overwrite'" class="editor-field span-2"><span>覆盖目标</span>
             <BaseSelect
               v-model="overwriteId" :options="overwriteOptions" aria-label="选择覆盖目标"
@@ -710,7 +753,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <p v-if="importMode === 'overwrite'" class="import-overwrite-hint">覆盖会替换目标课表中的全部课程与设置，且无法撤销。</p>
       </div>
       <div class="modal-actions">
-        <button class="secondary-button" @click="importPreview = null">取消</button>
+        <button class="secondary-button" @click="closeImportPreview">取消</button>
         <button class="primary-button" :disabled="busy || (importMode === 'overwrite' && !overwriteId)" @click="confirmImport">确认导入</button>
       </div>
     </BaseModal>
