@@ -329,20 +329,25 @@ pub async fn desktop_network(
     }
     match method.as_str() {
         "checkUpdate" => response(crate::network::check_update(&state.info).await),
-        "fetchAnnouncement" => Ok(crate::network::fetch_announcement(&state.info)
-            .await
-            .unwrap_or(Value::Null)),
-        "fetchRemoteConfig" => Ok(crate::network::fetch_remote_config(
-            &state.info,
-            &state.paths.config_dir,
-            params["force"].as_bool().unwrap_or(false),
+        "fetchAnnouncement" => crate::network::fetch_announcement(&state.info).await,
+        "fetchRemoteConfig" => serde_json::to_value(
+            crate::network::fetch_remote_config(
+                &state.info,
+                &state.paths.config_dir,
+                params["force"].as_bool().unwrap_or(false),
+                params["cacheOnly"].as_bool().unwrap_or(false),
+            )
+            .await,
         )
-        .await),
+        .map_err(err),
         "sendStatsBeacon" => {
-            if state.info.telemetry_enabled && state.settings.load().map_err(err)?.anonymous_stats {
-                crate::network::send_stats(&state.info, &state.paths.config_dir).await;
+            let settings = state.settings.load().map_err(err)?;
+            if settings.welcome_accepted && settings.anonymous_stats {
+                return Ok(json!(
+                    crate::network::send_stats(&state.info, &state.paths.config_dir).await
+                ));
             }
-            Ok(Value::Null)
+            Ok(Value::Bool(false))
         }
         "submitFeedback" => crate::network::submit_feedback(&state.info, &params).await,
         _ => Err("未知联网操作".into()),

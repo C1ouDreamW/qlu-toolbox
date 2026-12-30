@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
+import { MANUAL_CHECK_HINT } from '@lumatile/academic-core'
 import {
   FolderOpen, Monitor, Moon, Sun, RefreshCw, Shield, Database, Trash2,
   ExternalLink, Save,
@@ -13,7 +14,7 @@ import type { BootstrapData, Settings } from '@/types'
 const props = defineProps<{
   data: BootstrapData
   checkingUpdate: boolean
-  updateResult: 'current' | 'failed' | null
+  updateResult: 'current' | 'failed' | 'cooldown' | null
 }>()
 const api = window.lumatile
 const emit = defineEmits<{ 'check-update': []; 'open-download-page': [] }>()
@@ -64,8 +65,8 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
         <div class="setting-row"><div><strong>启动页</strong><span>打开应用时默认显示的页面</span></div><div class="segmented theme-segments"><button :class="{active:form.start_page==='schedule'}" @click="form.start_page='schedule'"><CalendarDays :size="15" />课表</button><button :class="{active:form.start_page==='home'}" @click="form.start_page='home'"><Home :size="15" />首页</button><button :class="{active:form.start_page==='last'}" @click="form.start_page='last'"><History :size="15" />上次页面</button></div></div>
         <label class="setting-row toggle-row"><div><strong>保留教务登录状态</strong><span>下次使用时可能无需重新登录</span></div><input v-model="form.keep_login_state" type="checkbox" class="switch" /></label>
         <div class="setting-row"><div><strong>教务采集通道</strong><span>优先通过加密保存的登录态直连后台接口，失败或过期时自动回退到教务浏览器</span></div><div class="segmented theme-segments"><button :class="{active:form.school_fetch_channel==='auto'}" @click="form.school_fetch_channel='auto'">快速接口优先</button><button :class="{active:form.school_fetch_channel==='webview'}" @click="form.school_fetch_channel='webview'">仅用教务浏览器</button></div></div>
-        <label class="setting-row toggle-row"><div><strong>启动时检查更新</strong><span>{{ data.channel === 'debug' ? 'Debug 版本使用开发构建，不提供在线更新' : '只访问公开更新源，获取新版本提醒' }}</span></div><input v-model="form.check_updates" :disabled="data.channel === 'debug'" type="checkbox" class="switch" /></label>
-        <label class="setting-row toggle-row"><div><strong>匿名使用统计</strong><span>发送随机安装编号、软件版本和系统类型，帮助我们了解使用情况；不含任何个人信息，可随时关闭</span></div><input v-model="form.anonymous_stats" :disabled="data.channel === 'debug' || data.channel === 'alpha'" type="checkbox" class="switch" /></label>
+        <label class="setting-row toggle-row"><div><strong>启动时检查更新</strong><span>{{ data.channel === 'debug' ? 'Debug 版本使用开发构建，不提供在线更新' : '检查成功后 6 小时内不再自动检查，仍可手动检查' }}</span></div><input v-model="form.check_updates" :disabled="data.channel === 'debug'" type="checkbox" class="switch" /></label>
+        <label class="setting-row toggle-row"><div><strong>匿名使用统计</strong><span>正式版每天成功上报一次，仅含随机安装编号、版本、渠道和系统信息</span></div><input v-model="form.anonymous_stats" :disabled="data.channel === 'debug' || data.channel === 'alpha'" type="checkbox" class="switch" /></label>
       </div>
     </section>
 
@@ -84,6 +85,7 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
           <div role="status">
             <strong v-if="checkingUpdate">正在检查更新…</strong>
             <strong v-else-if="updateResult === 'current'">已是最新版本</strong>
+            <strong v-else-if="updateResult === 'cooldown'">{{ MANUAL_CHECK_HINT }}</strong>
             <strong v-else-if="updateResult === 'failed'">无法检查更新，请检查网络连接</strong>
             <strong v-else>在线更新</strong>
             <span v-if="updateResult === 'failed'">也可访问 https://lumatile.cn 下载</span>

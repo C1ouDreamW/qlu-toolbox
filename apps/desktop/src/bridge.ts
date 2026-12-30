@@ -7,7 +7,8 @@ import type { BootstrapData } from './types'
 const taskEvents = ['gradeExport', 'scheduleImport', 'creditReport'] as const
 const networkMethods = new Set(['checkUpdate', 'sendStatsBeacon', 'fetchAnnouncement', 'fetchRemoteConfig', 'submitFeedback'])
 const presentationKey = (key: string) => key === 'lastPage' || key === 'lastAnnouncementId' ||
-  key === 'lumatile:theme' || key.startsWith('lumatile.scheduleDisplayChoices.')
+  key === 'lumatile:theme' || key.startsWith('lumatile.scheduleDisplayChoices.') ||
+  /^lumatile:request:(stable|alpha):(update|beacon|announcement|config)$/.test(key)
 
 const tools = [
   { id: 'schedule', name: '课表', description: '导入或手工维护每周课表，查看周次课程与作息安排。', category: '校园工具', icon_text: '课' },
@@ -33,6 +34,7 @@ async function invoke<T>(method: string, params: Record<string, unknown> = {}): 
 export async function installDesktopBridge() {
   if (window.lumatile) return
   let persistUi = false
+  let pendingSave = Promise.resolve()
   try {
     const state = await invoke<Record<string, unknown> | null>('readUiState')
     persistUi = state !== null
@@ -60,7 +62,7 @@ export async function installDesktopBridge() {
     openDownloadPage: () => invoke('openDownloadPage'),
     sendStatsBeacon: () => invoke('sendStatsBeacon'),
     fetchAnnouncement: () => invoke('fetchAnnouncement'),
-    fetchRemoteConfig: (force = false) => invoke('fetchRemoteConfig', { force }),
+    fetchRemoteConfig: (force = false, cacheOnly = false) => invoke('fetchRemoteConfig', { force, cacheOnly }),
     submitFeedback: payload => invoke('submitFeedback', payload),
     windowAction: action => { void invoke('windowAction', { action }) },
     syncTheme: theme => {
@@ -70,7 +72,9 @@ export async function installDesktopBridge() {
     saveUiState: () => {
       if (!persistUi) return
       const state = Object.fromEntries(Object.keys(localStorage).filter(presentationKey).map(key => [key, localStorage.getItem(key)]))
-      void invoke('writeUiState', state).catch(() => {})
+      // 旧 macOS 使用非持久 WebView。串行保存快照，避免并发请求完成时旧记录覆盖新记录。
+      pendingSave = pendingSave.then(() => invoke<void>('writeUiState', state)).catch(() => {})
+      return pendingSave
     },
   }
 }

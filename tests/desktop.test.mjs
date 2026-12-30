@@ -18,6 +18,7 @@ function loadBridge(mocks, window) {
       return mocks[name]
     },
     window,
+    localStorage: window.localStorage,
     navigator: { platform: 'MacIntel' },
   }, { filename: file.pathname })
   return exports
@@ -51,15 +52,21 @@ test('the Tauri bridge routes commands and forwards events and native file drops
   assert.equal(api.platform, 'darwin')
   await api.invoke('listTasks', { limit: 2 })
   await api.checkUpdate()
+  await api.sendStatsBeacon()
+  await api.fetchAnnouncement()
   await api.fetchRemoteConfig()
   await api.fetchRemoteConfig(true)
+  await api.fetchRemoteConfig(false, true)
   await api.invoke('clearProfiles')
   assert.deepEqual(calls, [
     ['desktop_invoke', { method: 'readUiState', params: {} }],
     ['desktop_invoke', { method: 'listTasks', params: { limit: 2 } }],
     ['desktop_network', { method: 'checkUpdate', params: {} }],
-    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: false } }],
-    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: true } }],
+    ['desktop_network', { method: 'sendStatsBeacon', params: {} }],
+    ['desktop_network', { method: 'fetchAnnouncement', params: {} }],
+    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: false, cacheOnly: false } }],
+    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: true, cacheOnly: false } }],
+    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: false, cacheOnly: true } }],
     ['clear_school_login'],
   ])
 
@@ -76,6 +83,46 @@ test('the Tauri bridge routes commands and forwards events and native file drops
   assert.deepEqual(drops, [{ type: 'drop', paths: ['/tmp/synthetic.xlsx'] }])
   endDrop()
   assert.equal(dropListener, undefined)
+})
+
+test('nonpersistent macOS WebViews restore only scoped request records and serialize snapshots', async () => {
+  let snapshot = {}
+  let writes = 0
+  let overlapping = false
+  async function launch() {
+    const window = { localStorage: {
+      getItem(key) { return this[key] ?? null },
+      setItem(key, value) { this[key] = value },
+    } }
+    const { installDesktopBridge } = loadBridge({
+      '@tauri-apps/api/core': { async invoke(_, { method, params }) {
+        if (method === 'readUiState') return snapshot
+        assert.equal(method, 'writeUiState')
+        if (writes++) overlapping = true
+        await Promise.resolve()
+        snapshot = structuredClone(params)
+        writes--
+      } },
+      '@tauri-apps/api/event': {},
+      '@tauri-apps/api/webview': {},
+      '@lumatile/academic-core': {},
+    }, window)
+    await installDesktopBridge()
+    return window
+  }
+  const first = await launch()
+  const update = 'lumatile:request:alpha:update'
+  const notice = 'lumatile:request:alpha:announcement'
+  first.localStorage.setItem('lumatile:request:alpha:other', 'ignored')
+  first.localStorage.setItem(update, '{"manualAt":1}')
+  const saving = first.lumatile.saveUiState()
+  first.localStorage.setItem(notice, '{"successAt":2,"announcement":null}')
+  await Promise.all([saving, first.lumatile.saveUiState()])
+  assert.equal(overlapping, false)
+  assert.deepEqual(Object.keys(snapshot), [update, notice])
+  const second = await launch()
+  assert.equal(second.localStorage.getItem(update), first.localStorage.getItem(update))
+  assert.equal(second.localStorage.getItem(notice), first.localStorage.getItem(notice))
 })
 
 function restoreStartupTheme(initial, { readError = false, writeError = false } = {}) {
