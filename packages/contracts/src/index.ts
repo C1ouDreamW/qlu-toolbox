@@ -1,5 +1,74 @@
 export type Theme = 'light' | 'dark' | 'system'
 export type SemesterCode = '3' | '12'
+
+export interface RemoteConfigModuleEnvelope {
+  schemaVersion: number
+  minClientVersion?: string | null
+  maxClientVersion?: string | null
+  data: unknown
+}
+
+export interface RemoteConfigEnvelope {
+  schemaVersion: 1
+  channel: 'stable' | 'alpha'
+  revision: number
+  publishedAt: string
+  ttlSeconds: number
+  modules: Record<string, unknown>
+}
+
+export interface AcademicCalendarTermRef {
+  academicYear: string
+  semester: '1' | '2'
+}
+
+export interface AcademicCalendarTerm extends AcademicCalendarTermRef {
+  startDate: string
+  endDate: string
+  totalWeeks: number
+}
+
+export interface AcademicCalendarHoliday {
+  startDate: string
+  endDate: string
+  name: string
+  suspendClasses: boolean
+}
+
+export interface AcademicCalendarAdjustment {
+  date: string
+  label: string
+  sourceDate: string
+  sourceWeek: number
+  actsAsWeekday: number
+}
+
+export interface AcademicCalendarModuleData {
+  currentTerm: AcademicCalendarTermRef
+  terms: AcademicCalendarTerm[]
+  holidays: AcademicCalendarHoliday[]
+  adjustments: AcademicCalendarAdjustment[]
+}
+
+export interface RemoteLinksExtraItem {
+  label: string
+  url: string
+  description: string
+}
+
+export interface RemoteLinksModuleData {
+  qqGroup: string | null
+  baiduPan: string | null
+  helpDoc: string | null
+  extra: RemoteLinksExtraItem[]
+}
+
+export interface ResolvedRemoteConfig {
+  envelope: RemoteConfigEnvelope
+  academicCalendar: AcademicCalendarModuleData | null
+  links: RemoteLinksModuleData | null
+}
+
 export type SchoolFetchChannel = 'auto' | 'webview'
 export type ActiveSchoolChannel = 'api' | 'webview'
 export type GradeStage =
