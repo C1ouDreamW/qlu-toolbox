@@ -92,7 +92,7 @@
 | macOS Apple Silicon | 2.0.4 | [DMG](https://github.com/C1ouDreamW/qlu-toolbox/releases/download/v2.0.4/LumaTile_v2.0.4_arm64.dmg) | 使用 ad-hoc 签名，未公证，首次打开需在系统设置中确认 |
 | Android 7.0 及以上 | 2.0.4（versionCode 15） | [APK](https://github.com/C1ouDreamW/qlu-toolbox/releases/download/v2.0.4/LumaTile-Android-v2.0.4.apk) | 使用系统 WebView（Chromium 80 及以上），支持系统文件保存和应用内更新检查 |
 
-安装包同时发布在 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 与自建更新源 `lumatile.ishua.cloud`（互为备用渠道）。详细版本变化见 [历史更新日志](changelogs/legacy.md)。
+下载请先看[官网](https://lumatile.cn)，优先使用 QQ 群（群号 `438767737`）的群文件或官网提供的网盘链接，也可通过 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 下载。详细版本变化见 [历史更新日志](changelogs/legacy.md)。
 
 下载表列出已公开的正式版，当前三端为 2.0.4。三端的安装包和更新说明按版本汇总到同一条 Release。各平台更新日志见[版本说明](config/README.md)。
 
@@ -132,7 +132,7 @@ Alpha 和 Stable 各自使用一个三端共用版本号。Windows、macOS 和 A
 
 ### 下载与安装
 
-前往 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 下载对应平台的文件：
+从[官网](https://lumatile.cn)提供的群文件、网盘或备用的 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 下载对应平台的文件：
 
 - Windows 推荐使用 `LumaTile-Windows-v*-x64-Setup.exe`。系统缺少 WebView2 Runtime 时，安装程序会联网安装。使用便携版时，解压 Windows ZIP 后运行其中的 `LumaTile.exe`，系统需已安装 WebView2 Runtime。旧版 2.0.4 的安装包文件名为 `LumaTile_v2.0.4_x64_Setup.exe`。
 - Apple Silicon Mac 下载 arm64 DMG，打开后将 `LumaTile.app` 拖入“应用程序”。新版文件名为 `LumaTile-macOS-v*-arm64.dmg`，2.0.4 的文件名为 `LumaTile_v2.0.4_arm64.dmg`。当前不提供 Intel Mac 版本。
@@ -200,7 +200,7 @@ macOS 构建使用 ad-hoc 签名校验完整应用及其内嵌组件，尚未使
 
 ### 下载与安装
 
-1. 首次安装可从 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 下载 `LumaTile-Android-v*.apk`；已安装用户可在应用内检查更新，由自建更新源提供新版本 APK。
+1. 首次安装可通过[官网](https://lumatile.cn)查看群文件和网盘入口，或从 [GitHub Releases](https://github.com/C1ouDreamW/qlu-toolbox/releases) 下载 `LumaTile-Android-v*.apk`。已安装用户可在应用内检查更新；自建直连关闭时，应用内下载使用 GitHub，不会把群文件或网盘分享页当作 APK 地址。
 2. 在 Android 系统设置中允许当前浏览器或文件管理器“安装未知应用”。
 3. 打开 APK 完成安装；安装后可关闭该来源的安装权限。
 
@@ -235,8 +235,9 @@ LumaTile 保持迁移版的 applicationId 和正式签名，并持续递增 vers
 - 成绩文件和 GPA 结果只在本地处理；用户主动通过其他应用分享文件不在此范围内。
 - 桌面与 Android 的教务登录状态保存在各自的专用 WebView 数据中，均可由用户清除。
 - 桌面将文件、存储和系统权限授予本地渲染窗口，通过独立的教务 WebView 采集数据。Android 对顶层导航、TLS、XLSX 和更新 APK 进行额外校验。
-- 启动时更新检查只读取公开更新源上的静态清单。「匿名使用统计」开启时，客户端每次启动额外向同一服务器发送一次心跳，内容仅为随机安装编号、软件版本和系统类型，不含任何个人信息，也不与账号或成绩关联；该功能与"启动时检查更新"是两个独立开关，可分别关闭。
-- 应用每次启动还会读取一次更新源公告（对静态文件的普通 GET 请求，不带任何标识符），同一公告只弹窗一次。
+- 首次同意使用须知后和后续启动时，客户端按需读取公开更新清单、公告和配置，不在后台轮询。更新检查成功后 6 小时内不自动重复检查（Android 强制更新需在下次启动重新核验）；手动检查不受此限制，两次手动检查至少间隔 30 秒。
+- 公告独立于更新和统计开关，成功读取后缓存 1 小时，已读公告不再提示。公开配置按服务端有效期重验，离线时可使用合法旧值。自动请求失败后，至少等 5 分钟才在下次触发时重试。
+- 「匿名使用统计」与「启动时检查更新」可分别关闭。仅正式版在用户同意使用须知且开启统计时，每个本地自然日成功上报一次心跳，仅含随机安装编号、客户端类型、渠道、版本和系统信息（桌面端含架构），不与账号或成绩关联。Alpha 不上报，Debug 不发起上述启动请求。
 
 本项目不是齐鲁工业大学官方软件，与学校及教务系统服务商不存在隶属、授权、合作或担保关系。学校系统、认证流程和页面结构变化可能导致功能暂时不可用。
 
