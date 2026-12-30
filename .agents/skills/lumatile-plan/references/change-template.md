@@ -26,7 +26,7 @@
 
 ## 3. 受影响面与技术方案
 
-- **涉及端与模块**：如 `packages/academic-core`、`apps/desktop/src-tauri`、`apps/mobile/src`、`backend/portal` 等。
+- **涉及端与模块**：如 `packages/academic-core`、`apps/desktop/src-tauri`、`apps/mobile/src` 等。
 - **双端对称 / 契约同步说明**：明确哪些端需要同步修改、哪些端明确不动。
 - **关键改动点**：按模块列出核心文件、数据结构/接口/状态变化及兼容策略。
 - **红线与风险**：安全/隐私/存储/协议注意点。

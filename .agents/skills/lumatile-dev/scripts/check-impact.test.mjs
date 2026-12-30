@@ -32,12 +32,27 @@ test('packages/academic-core triggers package, desktop and mobile checks', () =>
   assert.ok(result.reminders.some(item => item.includes('npm run mobile:build && npm run mobile:sync')))
 })
 
-test('backend openapi change triggers console build and test', () => {
-  const result = analyzeImpact(['backend/openapi.yaml', 'backend/portal/console_api.py'])
-  assert.ok(result.commands.includes('LUMATILE_SECRET_KEY=local-tests uv run --python 3.12 --directory backend --locked python manage.py test portal'))
-  assert.ok(result.commands.includes('npm run build --workspace @lumatile/console'))
-  assert.ok(result.commands.includes('npm test --workspace @lumatile/console'))
-  assert.ok(result.highRisk.some(item => item.category === '安全隔离与鉴权边界'))
+test('docs/server-api.md is treated as docsOnly', () => {
+  const result = analyzeImpact(['docs/server-api.md'])
+  assert.equal(result.docsOnly, true)
+  assert.deepEqual(result.areas, ['docs-only'])
+  assert.equal(result.highRisk.length, 0)
+})
+
+test('release workflow changes trigger workflows, release tests, and high-risk review', () => {
+  const result = analyzeImpact(['.github/workflows/release-android.yml'])
+  assert.ok(result.areas.includes('workflows'))
+  assert.ok(result.areas.includes('release'))
+  assert.ok(result.commands.includes('node --test .github/scripts/affected-ci.test.mjs'))
+  assert.ok(result.commands.includes('npm run test:release'))
+  assert.ok(result.highRisk.some(item => item.category === '发布、更新与签名链路'))
+})
+
+test('removed server, console, and deploy paths no longer trigger deleted checks or backend high-risk hits', () => {
+  const result = analyzeImpact(['backend/openapi.yaml', 'frontend/console/src/App.vue', 'deploy/server/compose.yaml'])
+  assert.deepEqual(result.areas, [])
+  assert.deepEqual(result.commands, [])
+  assert.deepEqual(result.highRisk, [])
 })
 
 test('optional mobile browser tests use the standalone tooling environment', () => {

@@ -12,7 +12,7 @@
 - **两阶段车道（跨端 / 跨层 / 新功能 / 复杂排查）**：通过本地 `.changes/<YYYY-MM-DD>-<slug>.md`（已被 `.gitignore` 忽略）在两个会话间交接单文件方案：
   1. **规划会话**（`lumatile-plan`）：只读调研多端影响面并对齐方案，经用户确认后落盘单文件交接方案；**确认前严禁修改业务代码**。
   2. **实施会话**（`lumatile-dev`）：新开干净会话按方案单施工，运行 `node .agents/skills/lumatile-dev/scripts/check-impact.mjs` 执行精准验证与版本注入排雷；命中安全隔离、存储/迁移或发布/签名等高危区时，提交前由内部只读 `research` 子代理复核 diff，最后完成原子提交。
-- **专项维护**：三端统一发版与渠道配置使用 `lumatile-release`；腾讯云服务器巡检与部署使用 `tencent-server-ops`。
+- **专项维护**：三端统一发版与渠道配置使用 `lumatile-release`。
 
 ## 项目事实与目录
 
@@ -23,14 +23,13 @@
 | `apps/desktop/src/` | 桌面 Vue 3 + TypeScript 页面、组件、样式与 `store.ts` 状态 |
 | `apps/desktop/src-tauri/` | Tauri 2 原生壳，负责本地存储、Excel 读写、系统对话框、联网与独立教务 WebView |
 | `apps/mobile/src/`、`apps/mobile/android/` | 移动 Vue / Web Worker；Capacitor 8、Kotlin、Room、受限教务 WebView 与原生插件 |
-| `frontend/website/`、`frontend/console/` | 公开官网直接部署 `public/`，维护者控制台使用 Vue、TypeScript 和 Vite 构建后部署 `dist/` |
-| `backend/` | 共享 Django API、认证、数据和定时任务。项目配置在 `config/`，业务与迁移在 `portal/`。 |
 | `packages/` | `contracts` 数据契约、`academic-core` 学业规则、`schedule-ui` 课表交互逻辑、`update-notes` 更新说明解析、`release-contract` 版本和更新协议、`school-web` 共用教务脚本、`branding` 品牌素材 |
-| `tests/` | 仓库级 Node.js 测试与可选的移动端浏览器回归。桌面 Rust 测试与本地代码就近存放。服务端回归放在 `backend/tests/`，Vitest 测试与移动端和共享包源码就近存放。 |
-| `config/`、`changelogs/`、`scripts/`、`.github/workflows/` | 平台渠道配置、变更日志、开发和发布脚本、CI 与部署工作流 |
-| `deploy/server/`、`deploy/update-source/` | 生产 Compose、Nginx 和部署脚本；旧版更新源部署资料 |
-| `docs/`、`tools/logo-animation/` | 项目文档与 README 素材；自带依赖的独立 React / Remotion 工程 |
+| `tests/` | 仓库级 Node.js 测试与可选的移动端浏览器回归。桌面 Rust 测试与本地代码就近存放。Vitest 测试与移动端和共享包源码就近存放。 |
+| `config/`、`changelogs/`、`scripts/`、`.github/workflows/` | 平台渠道配置、变更日志、开发和发布脚本、CI 与发布工作流 |
+| `docs/`、`tools/logo-animation/` | 项目文档（含公开服务端契约 [docs/server-api.md](docs/server-api.md)）与 README 素材；自带依赖的独立 React / Remotion 工程 |
 | `updates/` | Android GitHub 备用清单，已发布客户端读取固定公开路径 `updates/android.json` |
+
+服务端、公开官网与维护者控制台已拆分至独立私有仓库维护；本仓库仅通过 [docs/server-api.md](docs/server-api.md) 与 GitHub Release 产物解耦对接。
 
 按任务阅读：贡献与环境见 [CONTRIBUTING.md](CONTRIBUTING.md)；Android 构建见 [apps/mobile/README.md](apps/mobile/README.md)；版本与发布见 [config/README.md](config/README.md)、[发布指南](docs/releasing.md)；签名与隐私见 [docs/release-security.md](docs/release-security.md)、[SECURITY.md](SECURITY.md)。`docs/` 中的历史设计方案含未完成规划，不能据此认定功能已实现；无需每次加载全部文档。
 
@@ -59,14 +58,13 @@
 | 发布脚本与锁文件检查 | `npm run test:release`；Python 依赖变更时 `uv lock --check` |
 | 桌面 Debug 打包 | Windows 用 `npm run dist:installer`（NSIS 和 ZIP）或 `npm run dist:zip`（仅 ZIP），macOS 用 `npm run dist:mac`（DMG） |
 
-根应用目前没有统一的 Lint / 格式化脚本，不要假设存在 `npm run lint` 或全仓 Prettier。动画工程的命令在其目录内执行，见[动画工程说明](tools/logo-animation/README.md)。官网与服务端的验证命令见[生产服务说明](deploy/server/README.md)。
+根应用目前没有统一的 Lint / 格式化脚本，不要假设存在 `npm run lint` 或全仓 Prettier。动画工程的命令在其目录内执行，见[动画工程说明](tools/logo-animation/README.md)。
 
 ## 架构与代码组织
 
 - 桌面调用链为 Vue → `window.lumatile`（`src/bridge.ts`）→ Tauri IPC → Rust。仅本地 `main` 窗口持有特权 capability。`school-session` 教务窗口通过受来源、任务令牌、大小和摘要约束的原生通道回传数据。
 - 修改桌面 IPC 方法或事件时，同步检查渲染桥接、类型、调用方、Rust 命令、capability 与测试。文件系统、数据库和进程操作留在原生层。
 - 移动端通过已有 Capacitor 插件访问原生能力；教务页面留在无通用 JavaScript Bridge 的独立 WebView，不能导航到拥有 Capacitor 权限的主 WebView 中。
-- 控制台静态前端从 `console.lumatile.cn` 请求 `api.lumatile.cn/v1/`。管理操作使用 API 域名的 Django 会话 Cookie、精确的跨域来源和 CSRF 校验，后端接口自行验证维护者权限。
 - 共享 TypeScript 领域规则放在 `packages/academic-core`，契约放在 `packages/contracts`。共享包保持平台无关。变更学年、学期、导出字段、GPA 或学分规则时核对桌面与 Android 消费方及现有合成样本。
 - Vue 使用 `<script setup lang="ts">`、Composition API；保持 TypeScript `strict`。沿用文件局部风格；Android 原生源码使用 Kotlin。
 - 依赖改动使用 npm、Cargo 或 `uv add` / `uv remove`，同步对应锁文件。遵守 `.gitattributes` 换行规则，避免无关格式化。

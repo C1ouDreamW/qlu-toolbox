@@ -23,7 +23,7 @@ description: >-
 1. 阅读根目录 [AGENTS.md](../../../AGENTS.md) 与受影响模块的现有源码、测试。
 2. 对照 [多端联动与红线速查](./references/platform-map.md)，逐项快速核对以下 5 个问题（不涉及直接标“无”）：
    - **双端规则/教务脚本对称性**：`packages/academic-core` 与 `packages/school-web/` 的变化会影响哪些桌面和 Android 调用方？
-   - **调用链与契约**：是否跨桌面（Vue → `src/bridge.ts` → Tauri IPC → Rust）、Android（Vue ↔ Capacitor 插件 ↔ Kotlin/Room）或服务端（`backend/openapi.yaml` ↔ `frontend/console`）？
+   - **调用链与契约**：是否跨桌面（Vue → `src/bridge.ts` → Tauri IPC → Rust）、Android（Vue ↔ Capacitor 插件 ↔ Kotlin/Room）或服务端公开接口契约（`docs/server-api.md`）？
    - **安全与隐私底线**：是否保持本地处理、用户手动登录、桌面与 Android 的独立教务 WebView 及最小权限？
    - **存储与兼容边界**：是否涉及本地文件/SQLite/Room 结构变更、已有数据兼容、或版本/更新格式兼容？
    - **高危复核判定**：本次改动是否命中「安全隔离/鉴权」「存储格式或 DB 迁移」「发布/更新/签名链路」之一？（命中则在方案单标明 `高危复核：是`，实施收口时自动触发只读子代理复核 diff，无需人工另开 QA 会话。）

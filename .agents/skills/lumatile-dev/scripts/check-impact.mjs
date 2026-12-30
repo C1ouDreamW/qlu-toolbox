@@ -214,64 +214,10 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     addUnique(reminders, 'Android 渠道边界：Windows 使用 ./gradlew.bat；遇 Debug 签名冲突只处理 Debug 应用，严禁卸载 Stable')
   }
 
-  // 4. 服务端（Django / jobs / feedback / stats）
-  const touchedBackendPortal = starts('backend/portal/', 'backend/config/') || files.includes('backend/manage.py')
-  const touchedBackendJobs = files.includes('backend/jobs.py') || files.includes('backend/test_jobs.py')
-  const touchedBackendOther = starts('backend/stats/', 'backend/feedback/', 'backend/tests/') || files.includes('scripts/publish_announcement.py')
-  const touchedOpenApi = files.includes('backend/openapi.yaml')
-
-  if (touchedBackendPortal) {
-    addUnique(areas, 'backend-portal')
-    addUnique(commands, 'LUMATILE_SECRET_KEY=local-tests uv run --python 3.12 --directory backend --locked python manage.py test portal')
-    addUnique(commands, 'LUMATILE_SECRET_KEY=local-tests uv run --python 3.12 --directory backend --locked python manage.py makemigrations --check --dry-run')
-  }
-  if (touchedBackendJobs) {
-    addUnique(areas, 'backend-jobs')
-    addUnique(commands, 'uv run --python 3.12 --directory backend --locked python -m unittest test_jobs')
-  }
-  if (touchedBackendOther) {
-    addUnique(areas, 'backend-tests')
-    addUnique(commands, 'uv run --python 3.12 --directory backend --locked python -B -m unittest discover -s tests -v')
-  }
-
-  // 5. Console & Website
-  const touchedConsole = starts('frontend/console/')
-  const touchedWebsite = starts('frontend/website/')
-
-  if (touchedConsole || touchedOpenApi) {
-    addUnique(areas, 'frontend-console')
-    addUnique(commands, 'npm run build --workspace @lumatile/console')
-    addUnique(commands, 'npm test --workspace @lumatile/console')
-    if (touchedOpenApi) {
-      addUnique(reminders, 'OpenAPI 契约同步：改了 backend/openapi.yaml，执行 Console build 会通过 pretypecheck 自动重新生成 src/api/schema.d.ts 并校验类型')
-    }
-    if (starts('frontend/console/src/views/', 'frontend/console/src/router.ts', 'frontend/console/src/useSession.ts')) {
-      addUnique(reminders, 'Console 交互验证：涉及核心视图或会话路由，按需补充运行 npm run test:e2e --workspace @lumatile/console')
-    }
-  }
-  if (touchedWebsite) {
-    addUnique(areas, 'frontend-website')
-    addUnique(commands, 'node --test frontend/website/tests/downloads.test.mjs')
-  }
-
-  // 6. Deploy / Server / Update source
-  const touchedDeployServerSh = files.filter(file => /^deploy\/server\/.+\.sh$/.test(file))
-  for (const script of touchedDeployServerSh) {
-    addUnique(areas, 'deploy-server')
-    addUnique(commands, `bash -n ${script}`)
-  }
-  if (starts('deploy/server/') && has(file => file.startsWith('deploy/server/') && !file.endsWith('.md') && !['deploy/server/deploy-web.sh', 'deploy/server/deploy-console.sh', 'deploy/server/promote-android.sh'].includes(file))) {
-    addUnique(areas, 'deploy-server')
-    addUnique(reminders, '生产 Compose 验证：如在 Linux Docker 环境，运行 bash deploy/server/check-compose.sh 验证路由、会话与备份')
-  }
-  if (starts('deploy/update-source/') || files.includes('scripts/check-update-source.sh')) {
-    addUnique(areas, 'legacy-update-source')
-    addUnique(commands, 'bash scripts/check-update-source.sh')
-  }
-
-  // 7. Release / Workflows / Tooling
+  // 4. Release / Workflows / Tooling
   const touchedReleaseTools = touchedReleaseContract
     || starts('config/release-', 'changelogs/', 'updates/')
+    || matches(/^\.github\/workflows\/release-.*\.yml$/)
     || matches(/^scripts\/.+\.mjs$/, /^tests\/.+\.test\.mjs$/)
       && files.some(file =>
         (/^scripts\/.+\.mjs$/.test(file) && !['scripts/doctor.mjs', 'scripts/workflow-powershell.mjs'].includes(file))
@@ -289,30 +235,23 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     addUnique(commands, 'node --test .agents/skills/lumatile-dev/scripts/check-impact.test.mjs')
   }
 
-  // 8. Lockfiles
+  // 5. Lockfiles
   if (files.includes('pyproject.toml') || files.includes('uv.lock')) {
     addUnique(commands, 'uv lock --check')
   }
-  if (files.includes('backend/pyproject.toml') || files.includes('backend/uv.lock')) {
-    addUnique(commands, 'uv lock --check --directory backend')
-  }
 
-  // 9. 高危区判定（用于决定是否在提交前调用只读 research 子代理做第二双眼睛复核）
+  // 6. 高危区判定（用于决定是否在提交前调用只读 research 子代理做第二双眼睛复核）
   const securityMatches = files.filter(file =>
     /^apps\/desktop\/src-tauri\/(build\.rs|tauri\.conf\.json|capabilities\/|src\/(commands|main|school_window)\.rs|src\/school_window\/)/.test(file)
     || /^apps\/mobile\/android\/.*(Security|Activity|Plugin)\.kt$/.test(file)
-    || /^apps\/mobile\/android\/.*\/AndroidManifest\.xml$/.test(file)
-    || /^backend\/portal\/(auth_api|console_api|middleware)\.py$/.test(file)
-    || file === 'backend/config/settings.py')
+    || /^apps\/mobile\/android\/.*\/AndroidManifest\.xml$/.test(file))
   if (securityMatches.length > 0) {
     highRisk.push({ category: '安全隔离与鉴权边界', files: securityMatches })
   }
 
   const storageMatches = files.filter(file =>
     /^apps\/desktop\/src-tauri\/src\/(identity|storage|workbook)\.rs$/.test(file)
-    || /^apps\/mobile\/android\/.*(Database|Repository)\.kt$/.test(file)
-    || file === 'backend/portal/models.py'
-    || file.startsWith('backend/portal/migrations/'))
+    || /^apps\/mobile\/android\/.*(Database|Repository)\.kt$/.test(file))
   if (storageMatches.length > 0) {
     highRisk.push({ category: '持久化存储与数据迁移', files: storageMatches })
   }
@@ -331,7 +270,7 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     highRisk.push({ category: '发布、更新与签名链路', files: releaseRiskMatches })
   }
 
-  // 10. 提交卫生警告
+  // 7. 提交卫生警告
   const touchedCarriers = files.filter(file => VERSION_CARRIER_FILES.has(file))
   if (touchedCarriers.length > 0) {
     if (suspectedDebugInjection.length > 0) {

@@ -71,11 +71,9 @@ npm run release:prepare -- --platform android --channel <alpha|stable> --check
 
 1. **三端产物与清单核验**：
    - `Release LumaTile` 分别构建 Windows、macOS、Android 并独立签名 Android APK；三端齐全校验通过后公开同一条 GitHub Release（Stable 为 Latest，Alpha 为 prerelease）。
-   - 自动推广签名 APK 到对应渠道自建源，并生成 `updates/android.json` 备用清单更新 PR。
-2. **部署环节失败**：
-   - 优先在**原 GitHub Actions 工作流**重试部署任务，不要删标签或重打同名标签；上传中断仅在摘要完全一致时补齐。
+   - 工作流同步生成 `updates/android*.json` 备用清单分支；打开汇总中的 PR 链接，检查通过后合并。
+2. **自建源两阶段入库与生效**：
+   - GitHub Release 公开后，在独立维护者控制台执行两阶段操作：先从 GitHub Release 拉取并验签入库（不影响线上），再按渠道/平台切换生效。服务端公开接口与双独立直连开关见 [docs/server-api.md](../../../docs/server-api.md)。
 3. **线上发布发现问题**：
-   - 立即先停推广（通过维护者控制台关闭 APK 分发或撤回公告），保留本次 workflow run、commit SHA 与 `SHA256SUMS`。
+   - 立即先停推广（在独立维护者控制台关闭对应直连开关、回退生效版本或撤回公告），保留本次 workflow run、commit SHA 与 `SHA256SUMS`。
    - 用更高版本号与构建号走完整发布流程修复，不把回退伪装成正常升级。
-4. **排查自建源或服务器状态**：
-   - 涉及登录腾讯云主机核对 `/srv/data/lumatile/updates/` 或 Nginx 分发路由时，配合加载 `tencent-server-ops` 技能与 [deploy/server/README.md](../../../deploy/server/README.md)。
