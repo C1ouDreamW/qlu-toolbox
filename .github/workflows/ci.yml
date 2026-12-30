@@ -284,6 +284,11 @@ jobs:
       - name: Run Android tests and build debug APK
         working-directory: apps/mobile/android
         run: |
+          # GitHub 托管 runner 跨境拉取阿里云 Gradle 镜像易挂起超时；CI 内临时切回官方源并保留 SHA-256 校验。
+          wrapper_props="gradle/wrapper/gradle-wrapper.properties"
+          trap 'git checkout -- "$wrapper_props" || true' EXIT
+          sed -i -E '/^distributionUrl=/s|mirrors\.aliyun\.com/gradle/distributions/v[^/]+/|services.gradle.org/distributions/|' "$wrapper_props"
+          grep -Fq 'distributionUrl=https\://services.gradle.org/distributions/' "$wrapper_props"
           chmod +x gradlew
           ./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug
 

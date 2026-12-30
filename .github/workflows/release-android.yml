@@ -161,6 +161,11 @@ jobs:
           node scripts/prepare-release.mjs --platform android
           npm run mobile:build
           npm run mobile:sync
+          # GitHub 托管 runner 跨境拉取阿里云 Gradle 镜像易挂起超时；CI 内临时切回官方源并保留 SHA-256 校验。
+          wrapper_props="apps/mobile/android/gradle/wrapper/gradle-wrapper.properties"
+          trap 'git checkout -- "$wrapper_props" || true' EXIT
+          sed -i -E '/^distributionUrl=/s|mirrors\.aliyun\.com/gradle/distributions/v[^/]+/|services.gradle.org/distributions/|' "$wrapper_props"
+          grep -Fq 'distributionUrl=https\://services.gradle.org/distributions/' "$wrapper_props"
           bash apps/mobile/android/gradlew -p apps/mobile/android --no-daemon lintDebug testDebugUnitTest assembleRelease -PunsignedRelease=true
           mkdir unsigned
           cp apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk unsigned/app-release-unsigned.apk
