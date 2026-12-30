@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Copy, Download, Eraser, ExternalLink, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, Mail, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
-import { calculateGpa, resolveDefaultTerm, semesterName } from '@lumatile/academic-core'
+import { calculateGpa, MANUAL_CHECK_HINT, resolveDefaultTerm, semesterName } from '@lumatile/academic-core'
 import type { ActiveSchoolChannel, GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, ResolvedRemoteConfig, SchoolFetchChannel, SemesterCode } from '@lumatile/contracts'
 import { gradeExport } from './gradeExport'
 import { parseGradeWorkbook } from './gpaWorker'
@@ -10,7 +10,7 @@ import { channelLabel, keepLoginState, schoolFetchChannel, setKeepLoginState, se
 import { scheduleStorage } from './schedule'
 import { sendStatsBeacon } from './stats'
 import { appUpdate, isUpdateDownloadNetworkError } from './update/appUpdate'
-import { fetchAndroidDistributionMode, fetchAnnouncement, findAvailableUpdate, UPDATE_NETWORK_ERROR, WEBSITE_URL } from './update/updateService'
+import { checkAndroidUpdate, fetchAndroidDistributionMode, fetchAnnouncement, UPDATE_NETWORK_ERROR, WEBSITE_URL } from './update/updateService'
 import { loadRemoteConfig } from './remoteConfig'
 import type { Announcement, AvailableUpdate, UpdateDownloadProgress } from './update/types'
 import brandIconUrl from '@branding/logo.svg'
@@ -219,9 +219,12 @@ function acceptLegalNotice() {
   void runStartupTasks()
 }
 
-async function runStartupTasks() {
+let startupDone = false
+function runStartupTasks() {
+  if (startupDone || !nativeAndroid || !legalNoticeAccepted.value) return
+  startupDone = true
   if (autoUpdateCheck.value) void checkForUpdate(false)
-  if (nativeAndroid && anonymousStats.value) void sendStatsBeacon(mobilePackage.version)
+  if (anonymousStats.value) void sendStatsBeacon(mobilePackage.version)
   void showAnnouncement()
   void loadRemoteConfig().then(config => {
     remoteConfig.value = config
@@ -231,12 +234,17 @@ async function runStartupTasks() {
 
 async function showAnnouncement() {
   const item = await fetchAnnouncement()
-  if (!item || localStorage.getItem('lastAnnouncementId') === item.id) return
+  if (!item) return
+  try {
+    if (localStorage.getItem('lastAnnouncementId') === item.id) return
+  } catch { /* 无法读取已读状态时照常展示。 */ }
   announcement.value = item
 }
 
 function dismissAnnouncement() {
-  if (announcement.value) localStorage.setItem('lastAnnouncementId', announcement.value.id)
+  try {
+    if (announcement.value) localStorage.setItem('lastAnnouncementId', announcement.value.id)
+  } catch { /* 存储已满时仍可关闭。 */ }
   announcement.value = null
 }
 
@@ -248,14 +256,14 @@ async function copyQQGroupNumber() {
 }
 
 function toggleAutoUpdateCheck() {
-  if (!buildInformation.updatesEnabled) return
+  if (!legalNoticeAccepted.value || !buildInformation.updatesEnabled) return
   autoUpdateCheck.value = !autoUpdateCheck.value
   localStorage.setItem('autoUpdateCheck', String(autoUpdateCheck.value))
   if (autoUpdateCheck.value) void checkForUpdate(false)
 }
 
 function toggleAnonymousStats() {
-  if (!buildInformation.telemetryEnabled) return
+  if (!legalNoticeAccepted.value || !buildInformation.telemetryEnabled) return
   anonymousStats.value = !anonymousStats.value
   localStorage.setItem('anonymousStats', String(anonymousStats.value))
   if (anonymousStats.value && nativeAndroid) void sendStatsBeacon(mobilePackage.version)
@@ -266,21 +274,25 @@ async function checkForUpdate(manual = true) {
     if (manual) updateMessage.value = 'Debug 版本不提供在线更新，请使用开发构建'
     return
   }
-  if (!appUpdate.isNativeAndroid() || updateChecking.value) return
+  if (!legalNoticeAccepted.value || !appUpdate.isNativeAndroid() || updateChecking.value ||
+      updateInstalling.value || availableUpdate.value?.mandatory) return
   updateChecking.value = true
-  updateMessage.value = ''
-  updateViaWebsite.value = false
-  updateDownloadFailed.value = false
-  updateProgress.value = null
+  if (manual) updateMessage.value = ''
   try {
-    const current = await appUpdate.getCurrentVersion()
-    availableUpdate.value = await findAvailableUpdate(current)
-    if (manual && !availableUpdate.value) updateMessage.value = `当前已是最新版本（v${current.versionName}）`
-  } catch {
-    if (manual) {
-      updateMessage.value = UPDATE_NETWORK_ERROR
-      updateViaWebsite.value = true
+    const result = await checkAndroidUpdate(manual)
+    if (result.status !== 'checked') {
+      if (manual && result.status === 'cooldown') updateMessage.value = MANUAL_CHECK_HINT
+      if (manual && result.status === 'failed') {
+        updateMessage.value = UPDATE_NETWORK_ERROR
+        updateViaWebsite.value = true
+      }
+      return
     }
+    updateViaWebsite.value = false
+    updateDownloadFailed.value = false
+    updateProgress.value = null
+    availableUpdate.value = result.item
+    updateMessage.value = manual && !result.item ? `当前已是最新版本（v${buildInformation.version}）` : ''
   } finally {
     updateChecking.value = false
   }
@@ -597,8 +609,8 @@ onBeforeUnmount(() => {
           <button class="setting-row" type="button" :disabled="loginClearing" @click="clearLogin"><Eraser /><span class="setting-row-copy"><strong>清除教务登录状态</strong><small>{{ loginClearing ? '正在清除本地加密会话、Cookie 与站点数据…' : '清除本地加密会话、Cookie、缓存与站点数据' }}</small></span></button>
           <button class="setting-row" type="button" :disabled="updateChecking || !buildInformation.updatesEnabled" @click="checkForUpdate(true)"><RefreshCw :class="{ spin: updateChecking }" /><span class="setting-row-copy"><strong>检查更新</strong><small>{{ updateMessage || `当前版本 v${mobilePackage.version}` }}</small></span><ChevronRight /></button>
           <a v-if="updateViaWebsite" class="setting-row" :href="WEBSITE_URL" rel="noreferrer"><Download /><span class="setting-row-copy"><strong>前往官网下载</strong><small>{{ WEBSITE_URL }}</small></span><ChevronRight /></a>
-          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>启动时访问公开更新源，获取新版本提醒</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>
-          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.telemetryEnabled" :aria-checked="anonymousStats" @click="toggleAnonymousStats"><ShieldCheck /><span class="setting-row-copy"><strong>匿名使用统计</strong><small>发送随机安装编号、软件版本和系统类型；不含任何个人信息</small></span><span class="switch-track" :class="{ on: anonymousStats }"><i class="switch-thumb"></i></span></button>
+          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>启动时检查，成功后 6 小时内仍可手动检查</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>
+          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.telemetryEnabled" :aria-checked="anonymousStats" @click="toggleAnonymousStats"><ShieldCheck /><span class="setting-row-copy"><strong>匿名使用统计</strong><small>正式版每天成功上报一次，仅含随机安装编号、版本、渠道和系统信息</small></span><span class="switch-track" :class="{ on: anonymousStats }"><i class="switch-thumb"></i></span></button>
         </div>
       </div>
 
@@ -690,7 +702,7 @@ onBeforeUnmount(() => {
           <article class="critical"><ShieldAlert /><span><strong>非学校官方</strong><small>本应用与齐鲁工业大学及教务系统服务商不存在隶属、授权、合作或担保关系，不代表学校官方立场。</small></span></article>
           <article><Heart /><span><strong>仅供学习交流</strong><small>仅限个人学习、交流和非商业用途，禁止用于收费服务、商业推广、代运营或其他营利活动。</small></span></article>
           <article><UserRoundCheck /><span><strong>职责与使用责任</strong><small>工具仅提供本地辅助；请仅处理本人有权访问的数据，遵守学校与目标系统规则，自行核对结果并承担使用风险。</small></span></article>
-          <article><ShieldCheck /><span><strong>隐私与登录</strong><small>登录在教务系统原始页面完成；成绩仅在本机处理，不会上传给开发者。</small></span></article>
+          <article><ShieldCheck /><span><strong>隐私与登录</strong><small>登录在教务系统原始页面完成；成绩仅在本机处理，不会上传给开发者。<template v-if="buildInformation.channel === 'stable'">匿名统计默认开启，每天仅发送随机安装编号、版本、渠道和系统信息，可在设置中关闭。</template></small></span></article>
         </div>
         <label class="legal-confirm"><input v-model="legalNoticeConfirmed" type="checkbox" /><span>我已阅读、理解并同意上述声明与使用须知</span></label>
         <button class="primary" :disabled="!legalNoticeConfirmed" @click="acceptLegalNotice"><Check />确认并开始使用</button>
@@ -706,7 +718,7 @@ onBeforeUnmount(() => {
           <a v-if="announcement.url" class="secondary update-action-link" :href="announcement.url" rel="noreferrer">查看详情</a>
           <button class="primary" @click="dismissAnnouncement">知道了</button>
         </div>
-        <small class="update-safety">公告由更新源服务器发布；启动时独立读取，不受自动更新和匿名统计开关影响。</small>
+        <small class="update-safety">启动时按需读取公告，成功后缓存 1 小时，不受自动更新和匿名统计开关影响。</small>
       </section>
     </div>
 

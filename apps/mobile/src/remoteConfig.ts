@@ -2,6 +2,7 @@ import { MAX_REMOTE_CONFIG_BYTES, parseRemoteConfigEnvelope } from '@lumatile/ac
 import type { ResolvedRemoteConfig } from '@lumatile/contracts'
 import { publicChannelConfigUrl } from '../../../packages/release-contract/update-contract.mjs'
 import { buildInformation } from './build-info'
+import { startupRequests } from './startupRequests'
 
 const REQUEST_TIMEOUT_MS = 5_000
 
@@ -26,10 +27,14 @@ async function readConfigBody(response: Response): Promise<string | null> {
 }
 
 export async function loadRemoteConfig(): Promise<ResolvedRemoteConfig | null> {
-  const { channel, version } = buildInformation
+  const { channel } = buildInformation
   if (channel === 'debug') return null
+  return startupRequests.config(channel, cacheOnly => readRemoteConfig(channel, cacheOnly))
+}
+
+async function readRemoteConfig(channel: 'stable' | 'alpha', cacheOnly: boolean) {
   const key = `lumatile:remote-config:${channel}`
-  const options = { expectedChannel: channel, clientVersion: version }
+  const options = { expectedChannel: channel, clientVersion: buildInformation.version }
   let cached: ResolvedRemoteConfig | null = null
   try {
     const text = localStorage.getItem(key)
@@ -38,25 +43,29 @@ export async function loadRemoteConfig(): Promise<ResolvedRemoteConfig | null> {
       cached = parseRemoteConfigEnvelope(entry?.envelope, options)
       if (cached && Number.isSafeInteger(entry.fetchedAt) && entry.fetchedAt >= 0 &&
           entry.ttlSeconds === cached.envelope.ttlSeconds &&
-          Date.now() >= entry.fetchedAt && Date.now() - entry.fetchedAt < entry.ttlSeconds * 1000) return cached
+          Date.now() >= entry.fetchedAt && Date.now() - entry.fetchedAt < entry.ttlSeconds * 1000) {
+        return { value: cached, failed: false }
+      }
     }
   } catch { /* 缓存不可读时尝试公开配置。 */ }
 
+  if (cacheOnly) return { value: cached, failed: false }
+  const failed = { value: cached, failed: true }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
     const response = await fetch(publicChannelConfigUrl(channel), {
       cache: 'no-cache', redirect: 'error', signal: controller.signal,
     })
-    if (!response.ok) return cached
+    if (response.status !== 200) return failed
     const next = parseRemoteConfigEnvelope(await readConfigBody(response), options)
-    if (!next) return cached
+    if (!next) return failed
     try {
       localStorage.setItem(key, JSON.stringify({
         fetchedAt: Date.now(), ttlSeconds: next.envelope.ttlSeconds, envelope: next.envelope,
       }))
     } catch { /* 缓存不可写时仍可使用这次已校验的配置。 */ }
-    return next
-  } catch { return cached }
+    return { value: next, failed: false }
+  } catch { return failed }
   finally { clearTimeout(timer) }
 }

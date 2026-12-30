@@ -9,6 +9,7 @@ import {
   publicDistributionUrl, publicPlatformReleaseUrl, UPDATE_ORIGIN, validateDistributionPolicy, WEBSITE_ORIGIN,
 } from '../../../../packages/release-contract/update-contract.mjs'
 import { buildInformation } from '../build-info'
+import { startupRequests } from '../startupRequests'
 import { appUpdate } from './appUpdate'
 
 const REQUEST_TIMEOUT_MS = 5_000
@@ -27,14 +28,6 @@ class HttpError extends Error {
   constructor(readonly status: number) { super(`更新源返回 HTTP ${status}`) }
 }
 
-function validAnnouncementExpiry(value: unknown): value is string {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ||
-      value.startsWith('0000') || !(Date.parse(value) > Date.now())) return false
-  const localDate = value.slice(0, 10)
-  const date = new Date(`${localDate}T00:00:00Z`)
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === localDate
-}
-
 function remaining(deadline: number): number {
   const milliseconds = deadline - performance.now()
   if (milliseconds <= 0) throw new GithubUnavailable('更新请求超时')
@@ -48,7 +41,7 @@ async function requestJson(url: string, deadline: number, options: RequestInit =
   const timer = setTimeout(() => controller.abort(), remaining(deadline))
   try {
     const response = await fetch(url, { cache: 'no-store', redirect: 'error', ...options, signal: controller.signal })
-    if (!response.ok) throw new HttpError(response.status)
+    if (response.status !== 200) throw new HttpError(response.status)
     const value: unknown = await response.json()
     remaining(deadline)
     return { value, response }
@@ -67,25 +60,20 @@ export async function fetchAndroidDistributionMode(): Promise<AndroidDistributio
 export async function fetchAnnouncement(): Promise<Announcement | null> {
   const { channel } = buildInformation
   if (channel === 'debug') return null
-  try {
+  return startupRequests.announcement(channel, async () => {
     const { value } = await requestJson(publicChannelAnnouncementUrl(channel), newDeadline())
-    const envelope = value as { schemaVersion?: unknown; active?: unknown; announcement?: Record<string, unknown> } | null
-    if (envelope?.schemaVersion !== 1 || envelope.active !== true) return null
-    const item = envelope.announcement
-    if (!item || typeof item.id !== 'string' || !item.id.trim() ||
-        typeof item.title !== 'string' || !item.title.trim() || typeof item.body !== 'string' || !item.body.trim() ||
-        (item.level !== 'info' && item.level !== 'warning')) return null
-    const expiresAt = item.expiresAt
-    if (expiresAt != null && !validAnnouncementExpiry(expiresAt)) return null
-    let url: string | undefined
-    if (typeof item.url === 'string' && /^https:\/\/[^/@\\?#]+(?:[/?#]|$)/.test(item.url)) {
-      try {
-        const parsed = new URL(item.url)
-        if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) url = item.url
-      } catch { /* 无效外链不影响公告正文。 */ }
-    }
-    return { id: item.id, title: item.title, body: item.body, level: item.level, url, expiresAt: expiresAt ?? undefined }
-  } catch { return null }
+    const envelope = value as { schemaVersion?: unknown; active?: unknown; announcement?: unknown } | null
+    if (envelope?.schemaVersion !== 1) return undefined
+    if (envelope.active === false && envelope.announcement === null) return null
+    return envelope.active === true ? envelope.announcement ?? undefined : undefined
+  })
+}
+
+export async function checkAndroidUpdate(manual: boolean) {
+  const { channel, updatesEnabled } = buildInformation
+  if (!updatesEnabled || channel === 'debug') return { status: 'disabled' } as const
+  return startupRequests.update(channel, manual,
+    async () => findAvailableUpdate(await appUpdate.getCurrentVersion()), update => update.mandatory)
 }
 
 function updateOrder(item: Pick<UpdateManifest, 'versionCode' | 'versionName'>, current: CurrentAppVersion, channel: 'stable' | 'alpha') {
@@ -242,11 +230,17 @@ async function fetchGithubAsset(url: string, tag: string, deadline: number): Pro
 
 async function fetchGithubManifests(current: CurrentAppVersion, channel: 'stable' | 'alpha', deadline: number): Promise<UpdateManifest[]> {
   const candidates: GithubRelease[] = []
+  let invalid = false
   for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
     const { value, response } = await githubJson(`${GITHUB_API}/releases?per_page=100&page=${page}`, deadline)
     if (!Array.isArray(value)) throw new Error('GitHub 发布列表无效')
     for (const item of value) {
-      if (!item || item.draft !== false || item.prerelease !== (channel === 'alpha') || typeof item.tag_name !== 'string') continue
+      if (!item || typeof item.draft !== 'boolean' || typeof item.prerelease !== 'boolean' ||
+          typeof item.tag_name !== 'string' || !item.tag_name.trim()) {
+        invalid = true
+        continue
+      }
+      if (item.draft || item.prerelease !== (channel === 'alpha')) continue
       const version = androidTagVersion(item.tag_name, channel)
       if (!version || compareChannelVersions(version, current.versionName, channel) <= 0) continue
       // 无独立清单的历史共享 Stable 发布仍由两份 raw 清单覆盖。
@@ -258,7 +252,6 @@ async function fetchGithubManifests(current: CurrentAppVersion, channel: 'stable
     if (page === MAX_RELEASE_PAGES) throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
   }
   const manifests: UpdateManifest[] = []
-  let invalid = false
   for (const release of candidates) {
     try {
       const assets = release.assets

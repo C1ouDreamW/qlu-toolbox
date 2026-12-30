@@ -60,13 +60,30 @@ it('falls back to valid stale data on network, size, status and schema failures'
     () => new Response(JSON.stringify({ ...envelope, future: '字'.repeat(90_000) })),
     () => new Response(JSON.stringify({ ...envelope, channel: 'alpha' })),
   ]) {
-    vi.stubGlobal('fetch', vi.fn(response))
+    cache.delete('lumatile:request:stable:config')
+    const fetcher = vi.fn(response)
+    vi.stubGlobal('fetch', fetcher)
     expect((await loadRemoteConfig())?.envelope.revision).toBe(1)
+    expect((await loadRemoteConfig())?.envelope.revision).toBe(1)
+    expect(fetcher).toHaveBeenCalledTimes(1)
     expect(cache.get(key)).toBe(original)
   }
   cache.set(key, '{broken')
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
   expect(await loadRemoteConfig()).toBeNull()
+})
+
+it('resumes revalidation after five minutes without extending the stale entry TTL', async () => {
+  saveCache(now - 300_000)
+  const fetcher = vi.fn().mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue(new Response(JSON.stringify({ ...envelope, revision: 2 })))
+  vi.stubGlobal('fetch', fetcher)
+  expect((await loadRemoteConfig())?.envelope.revision).toBe(1)
+  vi.mocked(Date.now).mockReturnValue(now + 299_999)
+  expect((await loadRemoteConfig())?.envelope.revision).toBe(1)
+  vi.mocked(Date.now).mockReturnValue(now + 300_000)
+  expect((await loadRemoteConfig())?.envelope.revision).toBe(2)
+  expect(fetcher).toHaveBeenCalledTimes(2)
 })
 
 it('aborts after five seconds and still returns the stale config', async () => {
