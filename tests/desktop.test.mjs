@@ -51,11 +51,15 @@ test('the Tauri bridge routes commands and forwards events and native file drops
   assert.equal(api.platform, 'darwin')
   await api.invoke('listTasks', { limit: 2 })
   await api.checkUpdate()
+  await api.fetchRemoteConfig()
+  await api.fetchRemoteConfig(true)
   await api.invoke('clearProfiles')
   assert.deepEqual(calls, [
     ['desktop_invoke', { method: 'readUiState', params: {} }],
     ['desktop_invoke', { method: 'listTasks', params: { limit: 2 } }],
     ['desktop_network', { method: 'checkUpdate', params: {} }],
+    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: false } }],
+    ['desktop_network', { method: 'fetchRemoteConfig', params: { force: true } }],
     ['clear_school_login'],
   ])
 

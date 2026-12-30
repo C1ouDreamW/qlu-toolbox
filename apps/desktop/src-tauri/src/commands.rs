@@ -111,7 +111,8 @@ pub fn desktop_invoke(
                     let profile_dir = state.paths.profile_dir.clone();
                     let vault_path = state.vault.path.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = school_window::clear_login(app_handle, profile_dir, vault_path).await;
+                        let _ =
+                            school_window::clear_login(app_handle, profile_dir, vault_path).await;
                     });
                 }
             }
@@ -150,7 +151,9 @@ pub fn desktop_invoke(
             &params, "filePath",
         )?))),
         "getCreditSnapshot" => response(state.credit_rules.progress_snapshot()),
-        "clearCreditSnapshot" => response(state.credit_rules.clear_progress_snapshot().map(|()| true)),
+        "clearCreditSnapshot" => {
+            response(state.credit_rules.clear_progress_snapshot().map(|()| true))
+        }
         "startGradeExport" | "startScheduleImport" | "startCreditReport" => {
             let requested_channel = params["channel"]
                 .as_str()
@@ -273,9 +276,7 @@ pub fn desktop_invoke(
         "openExternal" => response(open::that_detached(
             external_url(string(&params, "url")?)?.as_str(),
         )),
-        "openDownloadPage" => response(open::that_detached(crate::network::download_page(
-            &state.info,
-        ))),
+        "openDownloadPage" => response(open::that_detached(crate::network::download_page())),
         "clearLogs" => response(clear_directory(&state.paths.log_dir)),
         "readUiState" => {
             #[cfg(target_os = "macos")]
@@ -331,6 +332,12 @@ pub async fn desktop_network(
         "fetchAnnouncement" => Ok(crate::network::fetch_announcement(&state.info)
             .await
             .unwrap_or(Value::Null)),
+        "fetchRemoteConfig" => Ok(crate::network::fetch_remote_config(
+            &state.info,
+            &state.paths.config_dir,
+            params["force"].as_bool().unwrap_or(false),
+        )
+        .await),
         "sendStatsBeacon" => {
             if state.info.telemetry_enabled && state.settings.load().map_err(err)?.anonymous_stats {
                 crate::network::send_stats(&state.info, &state.paths.config_dir).await;

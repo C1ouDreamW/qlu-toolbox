@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Github, Mail, Bug, ExternalLink, Copy, ShieldCheck, Heart, Code2 } from 'lucide-vue-next'
 import PageHeader from '@/components/PageHeader.vue'
 import type { BootstrapData } from '@/types'
@@ -9,6 +10,7 @@ defineProps<{ data: BootstrapData }>()
 const emit = defineEmits<{ feedback: [] }>()
 const api = window.lumatile
 const qqGroupNumber = '438767737'
+const remoteLinks = computed(() => appStore.state.remoteConfig?.links)
 
 function copyWithSelection(value: string) {
   const textarea = document.createElement('textarea')
@@ -65,6 +67,12 @@ async function copyQQGroupNumber() {
           <button class="about-contact-card" type="button" title="点击复制群号" :aria-label="`复制 QQ 群号 ${qqGroupNumber}`" @click="copyQQGroupNumber"><span class="qq-symbol">Q</span><span><strong>加入 QQ 群</strong><small>{{ qqGroupNumber }}</small></span><Copy :size="13" /></button>
           <button @click="api.openExternal(`mailto:${data.metadata.email}`)"><Mail :size="18" /><span><strong>联系作者</strong><small>cloud_aaa@163.com</small></span></button>
           <button @click="emit('feedback')"><Bug :size="18" /><span><strong>反馈问题</strong><small>在应用内告诉我们</small></span></button>
+          <template v-if="remoteLinks">
+            <button v-if="remoteLinks.qqGroup" @click="api.openExternal(remoteLinks.qqGroup!)"><ExternalLink :size="18" /><span><strong>QQ 群直达</strong></span></button>
+            <button v-if="remoteLinks.helpDoc" @click="api.openExternal(remoteLinks.helpDoc!)"><ExternalLink :size="18" /><span><strong>帮助文档</strong></span></button>
+            <button v-if="remoteLinks.baiduPan" @click="api.openExternal(remoteLinks.baiduPan!)"><ExternalLink :size="18" /><span><strong>百度网盘</strong></span></button>
+            <button v-for="(link, index) in remoteLinks.extra" :key="index" @click="api.openExternal(link.url)"><ExternalLink :size="18" /><span><strong>{{ link.label }}</strong><small v-if="link.description">{{ link.description }}</small></span></button>
+          </template>
         </div>
       </div>
     </section>

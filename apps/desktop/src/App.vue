@@ -17,7 +17,7 @@ import SchedulePage from '@/pages/SchedulePage.vue'
 import CreditReportPage from '@/pages/CreditReportPage.vue'
 import { appStore } from '@/store'
 import { logoUrl } from '@/assets'
-import type { Announcement, PageName } from '@/types'
+import type { Announcement, PageName, UpdateInfo } from '@/types'
 
 const update = ref<UpdateInfo | null>(null)
 const announcement = ref<Announcement | null>(null)
@@ -25,9 +25,13 @@ const disclaimerConfirmed = ref(false)
 const api = window.lumatile
 const reloadApp = () => window.location.reload()
 const checkingUpdate = ref(false)
+const manualUpdateResult = ref<'current' | 'failed' | null>(null)
 const feedbackOpen = ref(false)
 const boot = appStore.boot
-const pageComponent = computed(() => ({ schedule: SchedulePage, home: HomePage, tools: ToolsPage, tasks: TasksPage, settings: SettingsPage, about: AboutPage, grade: GradeExportPage, gpa: GPACalculatorPage, credit: CreditReportPage }[appStore.state.page]))
+const pageComponent = computed(() => {
+  const page = appStore.state.page
+  return page === 'settings' ? null : ({ schedule: SchedulePage, home: HomePage, tools: ToolsPage, tasks: TasksPage, about: AboutPage, grade: GradeExportPage, gpa: GPACalculatorPage, credit: CreditReportPage }[page])
+})
 
 function navigate(page: PageName) {
   appStore.navigate(page)
@@ -48,19 +52,21 @@ async function acceptWelcome() {
   await appStore.saveSettings({ welcome_accepted: true })
   runStartupTasks()
 }
-async function checkUpdate() {
-  if (!boot.value || checkingUpdate.value) return
+async function checkUpdate(manual = false) {
+  if (!boot.value || boot.value.channel === 'debug' || checkingUpdate.value) return
   checkingUpdate.value = true
+  if (manual) manualUpdateResult.value = null
   try {
-    update.value = await window.lumatile.checkUpdate(boot.value.version)
+    update.value = await api.checkUpdate()
+    if (manual && !update.value) manualUpdateResult.value = 'current'
   } catch {
-    // 启动检查失败时仍可从设置打开官网下载页。
+    if (manual) manualUpdateResult.value = 'failed'
   } finally { checkingUpdate.value = false }
 }
 
 async function openDownloadPage() {
   try { await api.openDownloadPage() }
-  catch { appStore.notify('无法打开浏览器，请访问 lumatile.cn/download/', 'error') }
+  catch { appStore.notify('无法打开浏览器，请访问 https://lumatile.cn', 'error') }
 }
 
 async function showAnnouncement() {
@@ -87,6 +93,7 @@ function runStartupTasks() {
   if (boot.value.settings.check_updates) void checkUpdate()
   if (boot.value.settings.anonymous_stats) void window.lumatile.sendStatsBeacon()
   void showAnnouncement()
+  void appStore.loadRemoteConfig()
 }
 onMounted(async () => {
   await appStore.initialize()
@@ -101,7 +108,13 @@ onMounted(async () => {
     <div v-else-if="appStore.state.error" class="fatal-screen"><AlertCircle :size="38" /><h2>无法启动本地服务</h2><p>{{ appStore.state.error }}</p><button class="primary-button" @click="reloadApp">重新尝试</button></div>
     <div v-else-if="boot" class="workspace">
       <Sidebar :current="appStore.state.page" :version="boot.version" :channel="boot.channel" @navigate="navigate" @feedback="feedbackOpen = true" />
-      <main class="content"><component :is="pageComponent" :key="appStore.state.page" :data="boot" @navigate="navigate" @check-update="openDownloadPage" @feedback="feedbackOpen = true" /></main>
+      <main class="content">
+        <SettingsPage
+          v-if="appStore.state.page === 'settings'" :data="boot" :checking-update="checkingUpdate"
+          :update-result="manualUpdateResult" @check-update="checkUpdate(true)" @open-download-page="openDownloadPage"
+        />
+        <component v-else-if="pageComponent" :is="pageComponent" :key="appStore.state.page" :data="boot" @navigate="navigate" @feedback="feedbackOpen = true" />
+      </main>
     </div>
 
     <Transition name="toast"><div v-if="appStore.state.toast" class="toast" :data-tone="appStore.state.toast.tone"><CheckCircle2 v-if="appStore.state.toast.tone === 'success'" :size="19" /><AlertCircle v-else-if="appStore.state.toast.tone === 'error'" :size="19" /><Info v-else :size="19" /><span>{{ appStore.state.toast.message }}</span></div></Transition>
@@ -112,7 +125,7 @@ onMounted(async () => {
       <label class="disclaimer-confirm"><input v-model="disclaimerConfirmed" type="checkbox" /><span>我已阅读并理解上述免责声明与使用须知</span></label>
       <button class="primary-button wide" :disabled="!disclaimerConfirmed" @click="acceptWelcome">确认并开始使用</button>
     </BaseModal>
-    <BaseModal v-if="update" title="发现新版本" dismissible @close="update = null"><span class="update-version">{{ update.version }}</span><p class="modal-lead">{{ update.name || '一格有光更新' }}</p><MarkdownNotes class="update-notes" :text="update.notes || '本次发布暂无详细说明。'" /><div class="modal-actions"><button class="secondary-button" @click="update = null">稍后再说</button><button class="primary-button" @click="api.openExternal(update!.url)">查看新版本</button></div></BaseModal>
+    <BaseModal v-if="update" title="发现新版本" dismissible @close="update = null"><span class="update-version">{{ update.version }}</span><p class="modal-lead">{{ update.name || '一格有光更新' }}</p><MarkdownNotes class="update-notes" :text="update.notes || '本次发布暂无详细说明。'" /><div class="modal-actions"><button class="secondary-button" @click="update = null">稍后再说</button><button class="primary-button" @click="openDownloadPage">前往下载</button></div></BaseModal>
     <BaseModal v-if="announcement" :title="announcement.level === 'warning' ? '重要通知' : '公告'" dismissible @close="dismissAnnouncement"><span class="update-version">{{ announcement.title }}</span><p class="modal-lead announcement-body">{{ announcement.body }}</p><div class="modal-actions"><button v-if="announcement.url" class="secondary-button" @click="api.openExternal(announcement.url!)">查看详情</button><button class="primary-button" @click="dismissAnnouncement">知道了</button></div></BaseModal>
     <FeedbackModal v-if="boot && feedbackOpen" :version="boot.version" @close="feedbackOpen = false" />
   </div>

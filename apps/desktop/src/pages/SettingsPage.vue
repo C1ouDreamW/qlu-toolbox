@@ -10,9 +10,13 @@ import PageHeader from '@/components/PageHeader.vue'
 import { appStore } from '@/store'
 import type { BootstrapData, Settings } from '@/types'
 
-const props = defineProps<{ data: BootstrapData }>()
+const props = defineProps<{
+  data: BootstrapData
+  checkingUpdate: boolean
+  updateResult: 'current' | 'failed' | null
+}>()
 const api = window.lumatile
-const emit = defineEmits<{ 'check-update': [] }>()
+const emit = defineEmits<{ 'check-update': []; 'open-download-page': [] }>()
 const form = reactive<Settings>({ ...props.data.settings })
 const pendingClear = ref<'clearProfiles' | 'clearLogs' | null>(null)
 const clearing = ref(false)
@@ -73,7 +77,25 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
       </div>
     </section>
 
-    <section class="settings-section"><div class="settings-title"><RefreshCw :size="20" /><div><h2>软件更新</h2><p>当前版本 v{{ data.version }}</p></div></div><button class="secondary-button" @click="emit('check-update')"><RefreshCw :size="16" /> 前往官网下载</button></section>
+    <section class="settings-section">
+      <div class="settings-title"><RefreshCw :size="20" /><div><h2>软件更新</h2><p>当前版本 v{{ data.version }}</p></div></div>
+      <div class="settings-card">
+        <div class="setting-row">
+          <div role="status">
+            <strong v-if="checkingUpdate">正在检查更新…</strong>
+            <strong v-else-if="updateResult === 'current'">已是最新版本</strong>
+            <strong v-else-if="updateResult === 'failed'">无法检查更新，请检查网络连接</strong>
+            <strong v-else>在线更新</strong>
+            <span v-if="updateResult === 'failed'">也可访问 https://lumatile.cn 下载</span>
+            <span v-else-if="data.channel === 'debug'">Debug 版本不提供在线更新</span>
+          </div>
+          <div class="path-picker">
+            <button class="secondary-button" :disabled="checkingUpdate || data.channel === 'debug'" @click="emit('check-update')"><RefreshCw :size="16" /> 检查更新</button>
+            <button class="secondary-button" @click="emit('open-download-page')"><ExternalLink :size="16" /> 前往官网下载</button>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <BaseModal
       v-if="pendingClear"

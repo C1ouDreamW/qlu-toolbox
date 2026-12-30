@@ -34,6 +34,13 @@ export interface Announcement {
   expiresAt?: string
 }
 
+export interface UpdateInfo {
+  version: string
+  name: string
+  notes: string
+  url: string
+}
+
 export interface TaskRecord {
   id: string; tool_id: string; tool_name: string; tool_version: string
   status: 'running' | 'success' | 'failed' | 'cancelled' | 'interrupted'

@@ -5,7 +5,7 @@ import { defaultAcademicYear } from '@lumatile/academic-core'
 import type { BootstrapData } from './types'
 
 const taskEvents = ['gradeExport', 'scheduleImport', 'creditReport'] as const
-const networkMethods = new Set(['checkUpdate', 'sendStatsBeacon', 'fetchAnnouncement', 'submitFeedback'])
+const networkMethods = new Set(['checkUpdate', 'sendStatsBeacon', 'fetchAnnouncement', 'fetchRemoteConfig', 'submitFeedback'])
 const presentationKey = (key: string) => key === 'lastPage' || key === 'lastAnnouncementId' ||
   key === 'lumatile:theme' || key.startsWith('lumatile.scheduleDisplayChoices.')
 
@@ -60,6 +60,7 @@ export async function installDesktopBridge() {
     openDownloadPage: () => invoke('openDownloadPage'),
     sendStatsBeacon: () => invoke('sendStatsBeacon'),
     fetchAnnouncement: () => invoke('fetchAnnouncement'),
+    fetchRemoteConfig: (force = false) => invoke('fetchRemoteConfig', { force }),
     submitFeedback: payload => invoke('submitFeedback', payload),
     windowAction: action => { void invoke('windowAction', { action }) },
     syncTheme: theme => {

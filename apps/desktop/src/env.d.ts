@@ -13,24 +13,14 @@ interface Window {
     showItem(target: string): Promise<void>
     copyText?(value: string): Promise<void>
     openExternal(url: string): Promise<void>
-    checkUpdate(currentVersion: string): Promise<UpdateInfo | null>
+    checkUpdate(): Promise<import('./types').UpdateInfo | null>
     openDownloadPage(): Promise<void>
     sendStatsBeacon(): Promise<void>
-    fetchAnnouncement(): Promise<Announcement | null>
+    fetchAnnouncement(): Promise<import('./types').Announcement | null>
+    fetchRemoteConfig(force?: boolean): Promise<unknown>
     submitFeedback(payload: { type: 'bug' | 'suggestion'; content: string; contact: string }): Promise<{ id: string }>
     windowAction(action: 'minimize' | 'maximize' | 'close' | 'drag'): void
     syncTheme?(theme: 'light' | 'dark' | 'system'): void
     saveUiState?(): void
   }
-}
-
-interface UpdateInfo { version: string; name: string; notes: string; url: string }
-
-interface Announcement {
-  id: string
-  title: string
-  body: string
-  level: 'info' | 'warning'
-  url?: string
-  expiresAt?: string
 }

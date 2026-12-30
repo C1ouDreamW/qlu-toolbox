@@ -1,6 +1,6 @@
 import { computed, reactive, watch } from 'vue'
-import { analyzeAcademicProgress } from '@lumatile/academic-core'
-import type { AcademicProgressCapture } from '@lumatile/contracts'
+import { analyzeAcademicProgress, parseRemoteConfigEnvelope } from '@lumatile/academic-core'
+import type { AcademicProgressCapture, ResolvedRemoteConfig } from '@lumatile/contracts'
 import type {
   ActiveFetchChannel, BootstrapData, CreditEvent, CreditReport, GradeEvent, PageName,
   ScheduleImportEvent, ScheduleImportSource, SchoolFetchChannel, Settings, StoredSchedule, TaskRecord,
@@ -8,6 +8,7 @@ import type {
 
 const state = reactive({
   boot: null as BootstrapData | null,
+  remoteConfig: null as ResolvedRemoteConfig | null,
   page: 'home' as PageName,
   loading: true,
   error: '',
@@ -83,6 +84,15 @@ async function saveSettings(patch: Partial<Settings>) {
   state.boot.settings = await window.lumatile.invoke<Settings>('saveSettings', patch as Record<string, unknown>)
   applyTheme(state.boot.settings.theme)
   notify('设置已保存', 'success')
+}
+
+async function loadRemoteConfig() {
+  const { channel, version } = state.boot ?? {}
+  if (!channel || channel === 'debug' || !version) return
+  try {
+    const raw = await window.lumatile.fetchRemoteConfig()
+    state.remoteConfig = parseRemoteConfigEnvelope(raw, { expectedChannel: channel, clientVersion: version })
+  } catch { /* 淡化为本地默认配置，不打断启动。 */ }
 }
 
 async function initialize() {
@@ -306,6 +316,7 @@ export const appStore = {
   refreshTasks,
   refreshSchedules,
   saveSettings,
+  loadRemoteConfig,
   loadCreditSnapshot,
   clearCreditSnapshot,
   startScheduleImport,
