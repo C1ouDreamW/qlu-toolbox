@@ -77,7 +77,7 @@ async function copyQQGroupNumber() {
       </div>
     </section>
     <div class="about-grid">
-      <article><ShieldCheck :size="22" /><h3>隐私承诺</h3><p>不采集账号、密码、验证码、Cookie 或成绩内容，不包含遥测和自动上传。</p></article>
+      <article><ShieldCheck :size="22" /><h3>隐私承诺</h3><p>不采集账号、密码、验证码、Cookie 或成绩内容。正式版的匿名使用统计可在设置中关闭。</p></article>
       <article><Code2 :size="22" /><h3>技术与许可</h3><p>桌面端使用 Vue 3、Tauri 2 和系统 WebView。各依赖适用其自身许可。</p></article>
       <article><Heart :size="22" /><h3>非商业使用</h3><p>项目仅供个人学习与交流。未经明确书面许可，不得用于收费服务或商业推广。</p></article>
     </div>

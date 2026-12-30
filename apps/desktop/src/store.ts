@@ -1,10 +1,18 @@
 import { computed, reactive, watch } from 'vue'
-import { analyzeAcademicProgress, parseRemoteConfigEnvelope } from '@lumatile/academic-core'
+import { analyzeAcademicProgress, createStartupRequests, parseRemoteConfigEnvelope } from '@lumatile/academic-core'
 import type { AcademicProgressCapture, ResolvedRemoteConfig } from '@lumatile/contracts'
 import type {
   ActiveFetchChannel, BootstrapData, CreditEvent, CreditReport, GradeEvent, PageName,
   ScheduleImportEvent, ScheduleImportSource, SchoolFetchChannel, Settings, StoredSchedule, TaskRecord,
 } from './types'
+
+export const startupRequests = createStartupRequests({
+  getItem: key => localStorage.getItem(key),
+  setItem(key, value) {
+    localStorage.setItem(key, value)
+    return window.lumatile.saveUiState?.()
+  },
+})
 
 const state = reactive({
   boot: null as BootstrapData | null,
@@ -90,7 +98,7 @@ async function loadRemoteConfig() {
   const { channel, version } = state.boot ?? {}
   if (!channel || channel === 'debug' || !version) return
   try {
-    const raw = await window.lumatile.fetchRemoteConfig()
+    const raw = await startupRequests.config(channel, cacheOnly => window.lumatile.fetchRemoteConfig(false, cacheOnly))
     state.remoteConfig = parseRemoteConfigEnvelope(raw, { expectedChannel: channel, clientVersion: version })
   } catch { /* 淡化为本地默认配置，不打断启动。 */ }
 }

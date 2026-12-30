@@ -15,12 +15,12 @@ interface Window {
     openExternal(url: string): Promise<void>
     checkUpdate(): Promise<import('./types').UpdateInfo | null>
     openDownloadPage(): Promise<void>
-    sendStatsBeacon(): Promise<void>
+    sendStatsBeacon(): Promise<boolean>
     fetchAnnouncement(): Promise<import('./types').Announcement | null>
-    fetchRemoteConfig(force?: boolean): Promise<unknown>
+    fetchRemoteConfig(force?: boolean, cacheOnly?: boolean): Promise<{ value: unknown; failed: boolean }>
     submitFeedback(payload: { type: 'bug' | 'suggestion'; content: string; contact: string }): Promise<{ id: string }>
     windowAction(action: 'minimize' | 'maximize' | 'close' | 'drag'): void
     syncTheme?(theme: 'light' | 'dark' | 'system'): void
-    saveUiState?(): void
+    saveUiState?(): void | Promise<void>
   }
 }

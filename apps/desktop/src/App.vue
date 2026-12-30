@@ -15,7 +15,7 @@ import GradeExportPage from '@/pages/GradeExportPage.vue'
 import GPACalculatorPage from '@/pages/GPACalculatorPage.vue'
 import SchedulePage from '@/pages/SchedulePage.vue'
 import CreditReportPage from '@/pages/CreditReportPage.vue'
-import { appStore } from '@/store'
+import { appStore, startupRequests } from '@/store'
 import { logoUrl } from '@/assets'
 import type { Announcement, PageName, UpdateInfo } from '@/types'
 
@@ -25,7 +25,7 @@ const disclaimerConfirmed = ref(false)
 const api = window.lumatile
 const reloadApp = () => window.location.reload()
 const checkingUpdate = ref(false)
-const manualUpdateResult = ref<'current' | 'failed' | null>(null)
+const manualUpdateResult = ref<'current' | 'failed' | 'cooldown' | null>(null)
 const feedbackOpen = ref(false)
 const boot = appStore.boot
 const pageComponent = computed(() => {
@@ -53,14 +53,18 @@ async function acceptWelcome() {
   runStartupTasks()
 }
 async function checkUpdate(manual = false) {
-  if (!boot.value || boot.value.channel === 'debug' || checkingUpdate.value) return
+  const channel = boot.value?.channel
+  if (!channel || channel === 'debug' || !boot.value?.settings.welcome_accepted || checkingUpdate.value) return
   checkingUpdate.value = true
   if (manual) manualUpdateResult.value = null
   try {
-    update.value = await api.checkUpdate()
+    const result = await startupRequests.update(channel, manual, api.checkUpdate)
+    if (result.status !== 'checked') {
+      if (manual) manualUpdateResult.value = result.status
+      return
+    }
+    update.value = result.item
     if (manual && !update.value) manualUpdateResult.value = 'current'
-  } catch {
-    if (manual) manualUpdateResult.value = 'failed'
   } finally { checkingUpdate.value = false }
 }
 
@@ -69,8 +73,8 @@ async function openDownloadPage() {
   catch { appStore.notify('无法打开浏览器，请访问 https://lumatile.cn', 'error') }
 }
 
-async function showAnnouncement() {
-  const item = await window.lumatile.fetchAnnouncement()
+async function showAnnouncement(channel: 'alpha' | 'stable') {
+  const item = await startupRequests.announcement(channel, api.fetchAnnouncement)
   if (!item) return
   try {
     if (localStorage.getItem('lastAnnouncementId') === item.id) return
@@ -90,9 +94,11 @@ function runStartupTasks() {
   if (startupDone || !boot.value?.settings.welcome_accepted) return
   startupDone = true
   applyStartPage()
+  const { channel } = boot.value
+  if (!channel || channel === 'debug') return
   if (boot.value.settings.check_updates) void checkUpdate()
-  if (boot.value.settings.anonymous_stats) void window.lumatile.sendStatsBeacon()
-  void showAnnouncement()
+  if (channel === 'stable' && boot.value.settings.anonymous_stats) void startupRequests.beacon(api.sendStatsBeacon)
+  void showAnnouncement(channel)
   void appStore.loadRemoteConfig()
 }
 onMounted(async () => {
@@ -121,7 +127,7 @@ onMounted(async () => {
 
     <BaseModal v-if="boot && !boot.settings.welcome_accepted" title="免责声明与使用须知">
       <div class="welcome-mark"><img :src="logoUrl" alt="一格有光 Logo" /></div><p class="modal-lead">一个更清爽、更安全的本地校园效率工作台。</p>
-      <div class="notice-list"><div><span><strong>隐私说明</strong>账号、验证码和成绩不会发送给开发者，登录在教务系统浏览器页面完成。</span></div><div><span><strong>非官方声明</strong>本软件与齐鲁工业大学及教务系统服务商不存在隶属、授权、合作或担保关系。</span></div><div><span><strong>使用责任</strong>本项目仅供个人学习、交流和非商业用途。禁止将本项目或其修改版本用于收费服务、商业产品、商业推广、代运营或其他营利活动。软件不保证功能持续可用或结果绝对准确。请仅处理本人有权访问的数据，并自行核对结果、承担使用风险。使用者应仅处理本人有权访问的数据，遵守学校规定、目标系统规则及适用法律法规。</span></div></div>
+      <div class="notice-list"><div><span><strong>隐私说明</strong>账号、验证码和成绩不会发送给开发者，登录在教务系统浏览器页面完成。<template v-if="boot.channel === 'stable'">匿名统计默认开启，每天仅发送随机安装编号、版本、渠道和系统信息，可在设置中关闭。</template></span></div><div><span><strong>非官方声明</strong>本软件与齐鲁工业大学及教务系统服务商不存在隶属、授权、合作或担保关系。</span></div><div><span><strong>使用责任</strong>本项目仅供个人学习、交流和非商业用途。禁止将本项目或其修改版本用于收费服务、商业产品、商业推广、代运营或其他营利活动。软件不保证功能持续可用或结果绝对准确。请仅处理本人有权访问的数据，并自行核对结果、承担使用风险。使用者应仅处理本人有权访问的数据，遵守学校规定、目标系统规则及适用法律法规。</span></div></div>
       <label class="disclaimer-confirm"><input v-model="disclaimerConfirmed" type="checkbox" /><span>我已阅读并理解上述免责声明与使用须知</span></label>
       <button class="primary-button wide" :disabled="!disclaimerConfirmed" @click="acceptWelcome">确认并开始使用</button>
     </BaseModal>

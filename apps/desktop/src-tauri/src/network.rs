@@ -411,7 +411,7 @@ async fn github_json(http: &Client, url: &str) -> Result<(Value, bool), UpdateEr
             "GitHub 更新检查不可用（{status}）"
         )));
     }
-    if !status.is_success() {
+    if status != StatusCode::OK {
         return Err(UpdateError::Invalid(format!("更新源返回 {status}")));
     }
     let next = response
@@ -461,7 +461,7 @@ async fn candidate(
 
 pub async fn check_update(info: &BuildInfo) -> Result<Option<UpdateInfo>, String> {
     if !info.updates_enabled || info.channel == Channel::Debug {
-        return Ok(None);
+        return Err("当前构建未启用在线更新".into());
     }
     let http = client("LumaTile-UpdateChecker", UPDATE_TIMEOUT_SECONDS)?;
     let target = if info.platform == "macos" {
@@ -489,7 +489,14 @@ pub async fn check_update(info: &BuildInfo) -> Result<Option<UpdateInfo>, String
         async {
             tokio::time::timeout(
                 Duration::from_secs(UPDATE_TIMEOUT_SECONDS),
-                github_update(&http, target, channel, bridge.as_deref(), &current),
+                github_update(
+                    &http,
+                    &format!("{GITHUB_API}/releases"),
+                    target,
+                    channel,
+                    bridge.as_deref(),
+                    &current,
+                ),
             )
             .await
             .map_err(|_| UPDATE_NETWORK_ERROR)?
@@ -504,8 +511,10 @@ async fn fetch_public_release(http: &Client, url: &str) -> Result<Value, String>
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .and_then(Response::error_for_status)
         .map_err(|_| "公开更新清单不可用")?;
+    if response.status() != StatusCode::OK {
+        return Err("公开更新清单不可用".into());
+    }
     body(response).await
 }
 
@@ -521,6 +530,7 @@ async fn update_with_fallback(
 
 async fn github_update(
     http: &Client,
+    releases_url: &str,
     target: Target,
     channel: Channel,
     bridge: Option<&str>,
@@ -528,18 +538,20 @@ async fn github_update(
 ) -> Result<Option<UpdateInfo>, String> {
     const MAX_PAGES: u8 = 5;
     let mut releases = Vec::new();
+    let mut first_error = None;
     for page in 1..=MAX_PAGES {
-        let (raw, next) = github_json(
-            http,
-            &format!("{GITHUB_API}/releases?per_page=100&page={page}"),
-        )
-        .await
-        .map_err(|error| match error {
-            UpdateError::Invalid(text) | UpdateError::Unavailable(text) => text,
-        })?;
+        let (raw, next) = github_json(http, &format!("{releases_url}?per_page=100&page={page}"))
+            .await
+            .map_err(|error| match error {
+                UpdateError::Invalid(text) | UpdateError::Unavailable(text) => text,
+            })?;
         let items = raw.as_array().ok_or("GitHub 发布列表无效")?;
         for raw in items {
-            let Ok(release) = serde_json::from_value::<Release>(raw.clone()) else {
+            let Some(release) = serde_json::from_value::<Release>(raw.clone())
+                .ok()
+                .filter(|release| !release.tag_name.trim().is_empty())
+            else {
+                first_error.get_or_insert_with(|| "GitHub 发布列表包含无效条目".to_owned());
                 continue;
             };
             if release.draft || release.prerelease != (channel == Channel::Alpha) {
@@ -584,7 +596,6 @@ async fn github_update(
         }
     }
     releases.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut first_error = None;
     for (_, release) in releases {
         match candidate(http, &release, target, channel, bridge).await {
             Ok(manifest) => {
@@ -607,12 +618,11 @@ async fn github_update(
     Ok(None)
 }
 
-pub async fn fetch_announcement(info: &BuildInfo) -> Option<Value> {
+pub async fn fetch_announcement(info: &BuildInfo) -> Result<Value, String> {
     if info.channel == Channel::Debug {
-        return None;
+        return Err("当前构建未启用公告".into());
     }
-    let response = client("LumaTile-Announcement", 5)
-        .ok()?
+    let response = client("LumaTile-Announcement", 5)?
         .get(format!(
             "{API_ORIGIN}/public/channels/{}/announcement.json",
             channel_name(info.channel)
@@ -620,17 +630,21 @@ pub async fn fetch_announcement(info: &BuildInfo) -> Option<Value> {
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    parse_announcement(body(response).await.ok()?, Utc::now())
+        .map_err(|_| "公告不可用")?;
+    if response.status() != StatusCode::OK {
+        return Err("公告不可用".into());
+    }
+    parse_announcement(body(response).await?, Utc::now()).ok_or_else(|| "公告格式无效".into())
 }
 
 fn parse_announcement(raw: Value, now: DateTime<Utc>) -> Option<Value> {
-    if raw["schemaVersion"].as_u64() != Some(1) || raw["active"].as_bool() != Some(true) {
+    if raw["schemaVersion"].as_u64() != Some(1) {
         return None;
     }
-    let item = &raw["announcement"];
+    let item = raw.get("announcement")?;
+    if !raw["active"].as_bool()? {
+        return item.is_null().then_some(Value::Null);
+    }
     let (id, title, text, level) = (
         item["id"].as_str()?,
         item["title"].as_str()?,
@@ -747,17 +761,37 @@ fn config_etag(value: &str) -> Option<header::HeaderValue> {
     header::HeaderValue::from_str(value).ok()
 }
 
-pub async fn fetch_remote_config(info: &BuildInfo, config_dir: &Path, force: bool) -> Value {
+#[derive(Serialize)]
+pub struct ConfigResult {
+    value: Value,
+    failed: bool,
+}
+
+pub async fn fetch_remote_config(
+    info: &BuildInfo,
+    config_dir: &Path,
+    force: bool,
+    cache_only: bool,
+) -> ConfigResult {
     if info.channel == Channel::Debug {
-        return Value::Null;
+        return ConfigResult {
+            value: Value::Null,
+            failed: false,
+        };
     }
     let channel = channel_name(info.channel);
     let url = format!("{API_ORIGIN}/public/channels/{channel}/config.json");
-    let http = client("LumaTile-RemoteConfig", 5).ok();
+    let path = config_dir.join("remote-config.json");
+    if cache_only {
+        return ConfigResult {
+            value: read_config_cache(&path, channel).map_or(Value::Null, |cache| cache.envelope),
+            failed: false,
+        };
+    }
     fetch_config(
-        http.as_ref(),
+        client("LumaTile-RemoteConfig", 5).ok().as_ref(),
         &url,
-        &config_dir.join("remote-config.json"),
+        &path,
         channel,
         force,
         Utc::now().timestamp().max(0) as u64,
@@ -772,13 +806,14 @@ async fn fetch_config(
     channel: &str,
     force: bool,
     now: u64,
-) -> Value {
+) -> ConfigResult {
     let mut cached = read_config_cache(path, channel);
     let fresh = cached.as_ref().is_some_and(|cached| {
         now.checked_sub(cached.fetched_at)
             .is_some_and(|age| age < cached.ttl_seconds)
     });
-    if let Some(http) = http.filter(|_| force || !fresh) {
+    let mut failed = force || !fresh;
+    if let Some(http) = http.filter(|_| failed) {
         let mut request = http.get(url).header(header::ACCEPT, "application/json");
         let etag = cached
             .as_ref()
@@ -794,6 +829,7 @@ async fn fetch_config(
                     if let Some(cached) = &mut cached {
                         cached.fetched_at = now;
                         let _ = storage::atomic_json(path, cached);
+                        failed = false;
                     }
                 }
                 StatusCode::OK => {
@@ -818,6 +854,7 @@ async fn fetch_config(
                             };
                             let _ = storage::atomic_json(path, &next);
                             cached = Some(next);
+                            failed = false;
                         }
                     }
                 }
@@ -825,7 +862,10 @@ async fn fetch_config(
             }
         }
     }
-    cached.map_or(Value::Null, |cached| cached.envelope)
+    ConfigResult {
+        value: cached.map_or(Value::Null, |cached| cached.envelope),
+        failed,
+    }
 }
 
 fn resolve_install_id(config: &Path) -> String {
@@ -848,19 +888,24 @@ fn resolve_install_id(config: &Path) -> String {
     })
 }
 
-pub async fn send_stats(info: &BuildInfo, config: &Path) {
+pub async fn send_stats(info: &BuildInfo, config: &Path) -> bool {
     if !info.telemetry_enabled || info.channel != Channel::Stable {
-        return;
+        return false;
     }
     let Ok(client) = client("LumaTile-Stats", 5) else {
-        return;
+        return false;
     };
     let install_id = resolve_install_id(config);
-    let _ = client
-        .get(BEACON_URL)
-        .query(&stats_query(info, &install_id))
+    request_beacon(&client, BEACON_URL, info, &install_id).await
+}
+
+async fn request_beacon(client: &Client, url: &str, info: &BuildInfo, install_id: &str) -> bool {
+    client
+        .get(url)
+        .query(&stats_query(info, install_id))
         .send()
-        .await;
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::NO_CONTENT)
 }
 
 fn stats_query<'a>(info: &'a BuildInfo, id: &'a str) -> [(&'static str, &'a str); 6] {
@@ -1062,11 +1107,21 @@ mod tests {
             parse_announcement(raw.clone(), now).unwrap()["url"],
             "https://lumatile.cn"
         );
-        assert!(parse_announcement(
-            json!({"schemaVersion": 1, "active": false, "announcement": null}),
-            now
-        )
-        .is_none());
+        assert_eq!(
+            parse_announcement(
+                json!({"schemaVersion": 1, "active": false, "announcement": null}),
+                now
+            ),
+            Some(Value::Null)
+        );
+        for invalid in [
+            json!({"schemaVersion": 1, "active": false}),
+            json!({"schemaVersion": 1, "active": false, "announcement": {}}),
+            json!({"schemaVersion": 1, "active": true, "announcement": null}),
+            json!({"schemaVersion": 2, "active": false, "announcement": null}),
+        ] {
+            assert!(parse_announcement(invalid, now).is_none());
+        }
         for (field, value) in [
             ("expiresAt", json!("2026-12-30T00:00:00Z")),
             ("expiresAt", json!("bad")),
@@ -1159,6 +1214,48 @@ mod tests {
         (url, task)
     }
 
+    #[test]
+    fn github_does_not_treat_malformed_entries_as_a_verified_empty_list() {
+        tauri::async_runtime::block_on(async {
+            let http = Client::builder().no_proxy().build().unwrap();
+            let current = Version::new(2, 1, 0);
+            for (body, valid) in [
+                (json!([{}]), false),
+                (json!([]), true),
+                (
+                    json!([
+                        {"tag_name": "v3.0.0", "draft": true, "prerelease": false},
+                        {"tag_name": "v3.0.0-alpha.1", "draft": false, "prerelease": true}
+                    ]),
+                    true,
+                ),
+            ] {
+                let (url, request) = http_once("200 OK", "", body.to_string());
+                let result = github_update(&http, &url, MAC, Channel::Stable, None, &current).await;
+                request.join().unwrap();
+                assert_eq!(matches!(result, Ok(None)), valid);
+            }
+        });
+    }
+
+    #[test]
+    fn only_an_acknowledged_beacon_counts_as_sent() {
+        tauri::async_runtime::block_on(async {
+            let http = Client::builder().no_proxy().build().unwrap();
+            let info = stable_build(MAC);
+            for (status, sent) in [
+                ("204 No Content", true),
+                ("200 OK", false),
+                ("503 Unavailable", false),
+            ] {
+                let (url, request) = http_once(status, "", String::new());
+                assert_eq!(request_beacon(&http, &url, &info, "local-id").await, sent);
+                request.join().unwrap();
+            }
+            assert!(!request_beacon(&http, "not a URL", &info, "local-id").await);
+        });
+    }
+
     fn config_envelope(revision: u8) -> Value {
         json!({
             "schemaVersion": 1, "channel": "stable", "revision": revision,
@@ -1185,12 +1282,12 @@ mod tests {
             };
 
             fs::write(&path, b"{broken").unwrap();
-            assert_eq!(
-                fetch_config(None, "", &path, "stable", false, 10).await,
-                Value::Null
-            );
+            let unavailable = fetch_config(None, "", &path, "stable", false, 10).await;
+            assert!(unavailable.failed && unavailable.value.is_null());
             let (url, request) = http_once("200 OK", "ETag: \"one\"\r\n", envelope.to_string());
-            assert_eq!(run(url, 10, false).await, envelope);
+            let first = run(url, 10, false).await;
+            assert!(!first.failed);
+            assert_eq!(first.value, envelope);
             assert!(!request
                 .join()
                 .unwrap()
@@ -1198,11 +1295,15 @@ mod tests {
                 .contains("if-none-match"));
             assert_eq!(read_config_cache(&path, "stable").unwrap().ttl_seconds, 300);
             assert!(read_config_cache(&path, "alpha").is_none());
-            assert_eq!(run("not a URL".into(), 309, false).await, envelope);
+            let fresh = run("not a URL".into(), 309, false).await;
+            assert!(!fresh.failed);
+            assert_eq!(fresh.value, envelope);
             assert_eq!(read_config_cache(&path, "stable").unwrap().fetched_at, 10);
 
             let (url, request) = http_once("304 Not Modified", "", String::new());
-            assert_eq!(run(url, 310, false).await, envelope);
+            let revalidated = run(url, 310, false).await;
+            assert!(!revalidated.failed);
+            assert_eq!(revalidated.value, envelope);
             assert!(request
                 .join()
                 .unwrap()
@@ -1211,13 +1312,20 @@ mod tests {
             assert_eq!(read_config_cache(&path, "stable").unwrap().fetched_at, 310);
 
             let (url, request) = http_once("200 OK", "", "x".repeat(MAX_CONFIG_BYTES + 1));
-            assert_eq!(run(url, 311, true).await, envelope);
+            let oversized = run(url, 311, true).await;
+            assert!(oversized.failed);
+            assert_eq!(oversized.value, envelope);
             request.join().unwrap();
             assert_eq!(read_config_cache(&path, "stable").unwrap().fetched_at, 310);
 
             let (url, request) = http_once("200 OK", "", json!({"schemaVersion": 2}).to_string());
-            assert_eq!(run(url, 312, true).await, envelope);
+            let invalid = run(url, 312, true).await;
+            assert!(invalid.failed);
+            assert_eq!(invalid.value, envelope);
             request.join().unwrap();
+            let offline = fetch_remote_config(&stable_build(MAC), dir.path(), false, true).await;
+            assert!(!offline.failed);
+            assert_eq!(offline.value, envelope);
             assert_eq!(
                 read_config_cache(&path, "stable").unwrap().envelope,
                 envelope
