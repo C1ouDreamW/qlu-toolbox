@@ -8,8 +8,53 @@ export { assertStableVersion, compareVersions } from './version-contract.mjs'
 
 export const API_ORIGIN = 'https://api.lumatile.cn'
 export const UPDATE_ORIGIN = 'https://lumatile.ishua.cloud'
+export const WEBSITE_ORIGIN = 'https://lumatile.cn'
 export const GITHUB_REPOSITORY = 'C1ouDreamW/qlu-toolbox'
 export const UPDATE_REPOSITORIES = [GITHUB_REPOSITORY, 'C1ouDreamW/lumatile']
+
+/** @param {string} channel */
+function publicChannelPath(channel) {
+  if (channel !== 'stable' && channel !== 'alpha') throw new Error('Debug 版本不访问公开渠道')
+  return `${API_ORIGIN}/public/channels/${channel}`
+}
+
+export function publicDistributionUrl() {
+  return `${API_ORIGIN}/public/distribution.json`
+}
+
+/** @param {string} channel */
+export function publicChannelAnnouncementUrl(channel) {
+  return `${publicChannelPath(channel)}/announcement.json`
+}
+
+/** @param {string} channel */
+export function publicChannelConfigUrl(channel) {
+  return `${publicChannelPath(channel)}/config.json`
+}
+
+/** @param {string} channel @param {string} platform */
+export function publicPlatformReleaseUrl(channel, platform) {
+  if (!['android', 'windows-x64', 'macos-arm64'].includes(platform)) throw new Error('不支持的更新平台')
+  return `${publicChannelPath(channel)}/releases/${platform}.json`
+}
+
+/** @typedef {{ mode: 'server' | 'website', websiteUrl: string }} DistributionGroup */
+/** @typedef {{ schemaVersion: 1, updatedAt: string, groups: { android: DistributionGroup, desktop: DistributionGroup } }} DistributionPolicy */
+
+/** @param {unknown} value @returns {DistributionPolicy} */
+export function validateDistributionPolicy(value) {
+  const policy = /** @type {DistributionPolicy | null} */ (value)
+  if (!policy || policy.schemaVersion !== 1 || !isPublicationDate(policy.updatedAt)) throw new Error('分发策略无效')
+  for (const group of [policy.groups?.android, policy.groups?.desktop]) {
+    if (!group || (group.mode !== 'server' && group.mode !== 'website') ||
+        !/^https:\/\/[^/@\\?#]+(?:[/?#]|$)/i.test(typeof group.websiteUrl === 'string' ? group.websiteUrl : '')) {
+      throw new Error('分发策略无效')
+    }
+    const url = new URL(group.websiteUrl)
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('分发策略无效')
+  }
+  return policy
+}
 
 /** @param {string} platform @param {string} arch @returns {DesktopTarget} */
 export function desktopTarget(platform, arch) {
@@ -60,7 +105,7 @@ export function isPublicationDate(value) {
 
 /** @param {unknown} value @param {string} tag @param {string} file @param {boolean} [githubOnly] */
 export function isArtifactUrl(value, tag, file, githubOnly = false) {
-  if (!githubOnly && value === `${UPDATE_ORIGIN}/releases/${tag}/${file}`) return true
+  if (!githubOnly && (value === `${API_ORIGIN}/releases/${tag}/${file}` || value === `${UPDATE_ORIGIN}/releases/${tag}/${file}`)) return true
   return UPDATE_REPOSITORIES.some(repository => value === `https://github.com/${repository}/releases/download/${tag}/${file}`)
 }
 
