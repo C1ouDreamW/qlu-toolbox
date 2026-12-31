@@ -1,3 +1,6 @@
+export * from './diagnostics'
+export * from './diagnosticDraft'
+
 export type Theme = 'light' | 'dark' | 'system'
 export type SemesterCode = '3' | '12'
 
@@ -383,6 +386,7 @@ export interface QluScheduleApiPayload {
 
 export interface ScheduleImportSource {
   kind: 'workbook' | 'backup' | 'qlu-dom' | 'qlu-api'
+  diagnosticTraceId?: string
   fileName: string
   rows?: string[][]
   payload?: string

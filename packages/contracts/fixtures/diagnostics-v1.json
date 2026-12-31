@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "rangeHours": 24,
+  "truncated": false,
+  "events": [
+    {
+      "timestamp": "2026-12-31T08:00:00.000Z",
+      "traceId": "00000000-0000-4000-8000-000000000001",
+      "level": "info",
+      "module": "schedule",
+      "event": "started",
+      "stage": "query",
+      "channel": "api"
+    },
+    {
+      "timestamp": "2026-12-31T08:00:00.125Z",
+      "traceId": "00000000-0000-4000-8000-000000000001",
+      "level": "warn",
+      "module": "schedule",
+      "event": "fallback",
+      "stage": "query",
+      "channel": "api",
+      "httpStatus": 904,
+      "retryCount": 1,
+      "errorCode": "rate_limited"
+    },
+    {
+      "timestamp": "2026-12-31T08:00:01.000Z",
+      "traceId": "00000000-0000-4000-8000-000000000001",
+      "level": "info",
+      "module": "schedule",
+      "event": "succeeded",
+      "stage": "collect",
+      "channel": "webview",
+      "durationMs": 875
+    },
+    {
+      "timestamp": "2026-12-31T08:00:02.000Z",
+      "traceId": "00000000-0000-4000-8000-000000000001",
+      "level": "error",
+      "module": "schedule",
+      "event": "failed",
+      "stage": "parse",
+      "errorCode": "parse_failed",
+      "environment": { "runtime": "vue" }
+    }
+  ]
+}
