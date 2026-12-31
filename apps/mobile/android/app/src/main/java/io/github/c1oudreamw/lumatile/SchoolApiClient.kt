@@ -87,6 +87,7 @@ internal class SchoolApiClient(
     private val cancelHandle: CancelHandle = CancelHandle(),
     private val nowProvider: () -> Long = { Instant.now().epochSecond },
     private val millisProvider: () -> Long = { System.currentTimeMillis() },
+    private val diagnostic: (String, String, String?, Int?) -> Unit = { _, _, _, _ -> },
 ) {
     private val jar: CookieJar = initialJar?.copy() ?: vault?.load(nowProvider()) ?: CookieJar()
     private var renewAttempted = false
@@ -440,21 +441,28 @@ internal class SchoolApiClient(
     }
 
     private fun <T> execute(block: () -> ApiOutcome<T>): ApiOutcome<T> {
+        diagnostic("query", "started", null, null)
         return try {
             val outcome = block()
             persistJar()
             outcome
         } catch (_: RequestError.Cancelled) {
+            diagnostic("query", "cancelled", null, null)
             ApiOutcome.Cancelled
         } catch (_: RequestError.SessionExpired) {
+            diagnostic("query", "fallback", "session_expired", null)
             ApiOutcome.NeedsLogin("本地登录态已失效，请在教务窗口登录后自动继续快速接口")
         } catch (_: RequestError.RateLimited) {
+            diagnostic("query", "fallback", "rate_limited", 904)
             ApiOutcome.FallbackToWebView("教务系统触发限流（HTTP 904），正在切换浏览器通道")
         } catch (_: RequestError.DisallowedRedirect) {
+            diagnostic("query", "failed", "permission_denied", null)
             ApiOutcome.Failed("检测到未授权的重定向，已拒绝发送登录凭据", "NAVIGATION_BLOCKED")
         } catch (error: RequestError.Transport) {
+            diagnostic("query", "failed", error.diagnosticCode, null)
             ApiOutcome.Failed(error.message ?: "访问教务接口失败或超时，请检查校园网或 VPN", "NETWORK_ERROR")
         } catch (error: RequestError.Protocol) {
+            diagnostic("query", "fallback", "invalid_response", null)
             ApiOutcome.FallbackToWebView("${error.message ?: "教务接口响应异常"}，正在切换浏览器通道")
         }
     }
@@ -487,7 +495,22 @@ internal class SchoolApiClient(
                     onProgress(
                         ProgressUpdate("login", "教务会话已过期，正在通过统一身份认证静默续签…", step, totalSteps),
                     )
-                    silentSsoRenew()
+                    diagnostic("renewal", "retry", "session_expired", resp.status)
+                    try {
+                        silentSsoRenew()
+                        diagnostic("renewal", "succeeded", null, null)
+                    } catch (failure: RequestError) {
+                        val code = when (failure) {
+                            RequestError.Cancelled -> null
+                            RequestError.SessionExpired -> "session_expired"
+                            RequestError.RateLimited -> "rate_limited"
+                            RequestError.DisallowedRedirect -> "permission_denied"
+                            is RequestError.Transport -> failure.diagnosticCode
+                            is RequestError.Protocol -> "invalid_response"
+                        }
+                        diagnostic("renewal", if (failure == RequestError.Cancelled) "cancelled" else "failed", code, null)
+                        throw failure
+                    }
                 } else {
                     throw error
                 }
@@ -628,9 +651,10 @@ internal class SchoolApiClient(
             return ApiResponse(status, targetUrl, headers, body)
         } catch (error: RequestError) {
             throw error
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             if (cancelHandle.isCancelled()) throw RequestError.Cancelled
-            throw RequestError.Transport("访问教务接口失败或超时，请检查校园网或 VPN")
+            val code = if (error is java.net.SocketTimeoutException) "timeout" else "network_unavailable"
+            throw RequestError.Transport("访问教务接口失败或超时，请检查校园网或 VPN", code)
         } finally {
             cancelHandle.detachConnection(connection)
             runCatching { connection.disconnect() }
@@ -681,7 +705,7 @@ internal class SchoolApiClient(
         data object RateLimited : RequestError()
         data object DisallowedRedirect : RequestError()
         data object Cancelled : RequestError()
-        class Transport(message: String) : RequestError(message)
+        class Transport(message: String, val diagnosticCode: String = "network_unavailable") : RequestError(message)
         class Protocol(message: String) : RequestError(message)
     }
 

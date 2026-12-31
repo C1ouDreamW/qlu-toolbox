@@ -101,6 +101,7 @@ android {
     sourceSets {
         main.assets.srcDirs += generatedWebViewAssetsDir
         androidTest.assets.srcDirs += files("$projectDir/schemas")
+        test.resources.srcDir(rootProject.file('../../../packages/contracts/fixtures'))
         if (buildChannel == 'alpha') {
             release.res.srcDir 'src/alpha/res'
         }

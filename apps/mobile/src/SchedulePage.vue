@@ -17,6 +17,8 @@ import type {
   AcademicCalendarModuleData, ActiveSchoolChannel, ResolvedScheduleDay, ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
   ScheduleMeeting, SchoolFetchChannel, SemesterCode, StoredSchedule,
 } from '@lumatile/contracts'
+import { tryDiagnosticTrace } from '@lumatile/contracts'
+import { logDiagnostic } from './diagnostics'
 import { scheduleStorage } from './schedule'
 import { nearbyWeeks, weekDeltaForSwipe } from './scheduleSwipe'
 import { channelLabel, keepLoginState, schoolFetchChannel, stepProgress } from './schoolPreferences'
@@ -319,7 +321,21 @@ function importShowcase() {
   })
 }
 
+let previewTrace: string | undefined
 function previewImport(source: ScheduleImportSource) {
+  const traceId = source.diagnosticTraceId ?? tryDiagnosticTrace()
+  try {
+    buildImportPreview(source)
+    previewTrace = traceId
+    logDiagnostic('schedule', 'parse', 'succeeded', { traceId })
+    logDiagnostic('schedule', 'preview', 'succeeded', { traceId })
+  } catch (error) {
+    logDiagnostic('schedule', 'parse', 'failed', { traceId, errorCode: 'parse_failed', environment: { runtime: 'vue' } })
+    throw error
+  }
+}
+
+function buildImportPreview(source: ScheduleImportSource) {
   const now = new Date()
   let parse: (() => ScheduleImportPreview) | undefined
   if (source.kind === 'qlu-api') {
@@ -350,7 +366,9 @@ function previewImport(source: ScheduleImportSource) {
   overwriteId.value = stored.value.find(item => item.isActive)?.id || stored.value[0]?.id || ''
 }
 
-function closeImportPreview() {
+function closeImportPreview(saved = false) {
+  if (!saved && previewTrace) logDiagnostic('schedule', 'preview', 'cancelled', { traceId: previewTrace })
+  previewTrace = undefined
   importPreview.value = null
   rebuildImportPreview = undefined
 }
@@ -368,9 +386,14 @@ async function confirmImport() {
       name: target?.name || original.name,
       updatedAt: new Date().toISOString(),
     }
-    validateSchedule(saved)
-    await scheduleStorage.save(saved, true)
-    closeImportPreview()
+    const traceId = previewTrace ?? tryDiagnosticTrace()
+    try { validateSchedule(saved) }
+    catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'invalid_data' }); throw error }
+    try {
+      await scheduleStorage.save(saved, true)
+      logDiagnostic('schedule', 'save', 'succeeded', { traceId })
+    } catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'write_failed' }); throw error }
+    closeImportPreview(true)
     await loadSchedules(saved.id)
     if (target) {
       displayChoices.value = {}
@@ -664,7 +687,7 @@ onBeforeUnmount(() => {
     </BottomSheet>
 
     <Transition name="fade"><div v-if="importPreview" class="dialog-scrim"><section class="import-dialog">
-      <header><span><Download /></span><div><small>已识别课表</small><h2>{{ importPreview.schedule.name }}</h2></div><button @click="closeImportPreview"><X /></button></header>
+      <header><span><Download /></span><div><small>已识别课表</small><h2>{{ importPreview.schedule.name }}</h2></div><button @click="closeImportPreview()"><X /></button></header>
       <div class="import-stats"><span><strong>{{ importPreview.schedule.courses.length }}</strong>门课程</span><span><strong>{{ importPreview.scheduledMeetings }}</strong>个时段</span><span><strong>{{ importPreview.pendingMeetings }}</strong>待安排</span></div>
       <p v-for="warning in importPreview.warnings" :key="warning" role="alert">{{ warning }}</p>
       <p v-if="error" role="alert">{{ error }}</p>

@@ -262,17 +262,22 @@ class SchoolApiClientTest {
                     )
                 }.use { sso ->
                     ssoOrigin = sso.origin
+                    val renewal = mutableListOf<Triple<String, String?, Int?>>()
                     val client = SchoolApiClient(
                         origins = ApiOrigins(academic.origin, sso.origin, allowHttpLoopback = true),
                         vault = vault,
                         vaultEpoch = epoch,
                         initialJar = seedJar(),
                         keepLogin = true,
+                        diagnostic = { stage, outcome, error, status ->
+                            if (stage == "renewal") renewal += Triple(outcome, error, status)
+                        },
                     )
                     val outcome = client.fetchSchedule("2026-2027", "3")
                     assertTrue(outcome is ApiOutcome.Success)
                     assertEquals(2, hits.get())
                     assertTrue(vault.load().cookies().any { it.value == "renewed-app" })
+                    assertEquals(listOf(Triple("retry", "session_expired", 901), Triple("succeeded", null, null)), renewal)
                 }
             }
         } finally {
@@ -284,11 +289,14 @@ class SchoolApiClientTest {
     fun handlesRateLimitDisallowedRedirectLoginHtmlAndCancel() {
         // HTTP 904 -> FallbackToWebView
         MockServer { MockResponse(904) }.use { server ->
+            val traced = mutableListOf<List<Any?>>()
             val client = SchoolApiClient(
                 origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
                 initialJar = seedJar(),
+                diagnostic = { stage, outcome, error, status -> traced += listOf(stage, outcome, error, status) },
             )
             assertTrue(client.fetchSchedule("2026-2027", "3") is ApiOutcome.FallbackToWebView)
+            assertEquals(listOf(listOf("query", "started", null, null), listOf("query", "fallback", "rate_limited", 904)), traced)
         }
 
         // 外域 302 -> Failed (绝不发送凭据到外域)

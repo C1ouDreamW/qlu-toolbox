@@ -1958,6 +1958,15 @@ nav.primary-nav svg {
   box-shadow: var(--shadow-sheet);
 }
 
+.feedback-diagnostics { min-inline-size: 0; margin: 12px 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 12px; font-size: 13px }
+.feedback-diagnostics legend { font-weight: 650 }
+.feedback-diagnostics p { margin: 6px 0; line-height: 1.5 }
+.diagnostic-actions { display: flex; flex-wrap: wrap; gap: 5px }
+.diagnostic-actions button, .diagnostic-actions select { min-height: 36px; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; color: var(--text); background: var(--surface-3); font: inherit }
+.diagnostic-actions :disabled { opacity: .55 }
+.feedback-diagnostics pre { max-height: 125px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: inherit }
+.feedback-diagnostics label { display: flex; align-items: center; gap: 5px; margin-top: 6px }
+
 .feedback-close {
   position: absolute;
   top: 14px;

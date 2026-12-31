@@ -17,6 +17,7 @@ import AcademicTreeNode from './AcademicTreeNode.vue'
 import BottomSheet from './BottomSheet.vue'
 import MobileTopBar from './MobileTopBar.vue'
 import { creditReport } from './creditReport'
+import { logDiagnostic } from './diagnostics'
 import { channelLabel, keepLoginState, schoolFetchChannel, stepProgress } from './schoolPreferences'
 
 defineProps<{ nativeAndroid: boolean; gradeBusy: boolean }>()
@@ -148,12 +149,19 @@ async function start() {
   totalSteps.value = channel.value === 'webview' ? 0 : 4
   status.value = channel.value === 'webview' ? '正在打开教务浏览器…' : '正在准备快速接口采集…'
   try {
-    const { capture } = await creditReport.start({ keepLoginState: keepLoginState.value, channel: channel.value })
+    const { capture, diagnosticTraceId: traceId } = await creditReport.start({ keepLoginState: keepLoginState.value, channel: channel.value })
     if (!capture) {
       status.value = '已取消，可重新更新'
       return
     }
-    const parsed = analyzeAcademicProgress(capture)
+    let parsed
+    try {
+      parsed = analyzeAcademicProgress(capture)
+      logDiagnostic('credits', 'calculate', 'succeeded', { traceId })
+    } catch (reason) {
+      logDiagnostic('credits', 'calculate', 'failed', { traceId, errorCode: 'parse_failed' })
+      throw reason
+    }
     applyReport(parsed)
     status.value = '统计完成并已加密保存'
   } catch (reason) {

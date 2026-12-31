@@ -211,6 +211,7 @@ class SchedulePlugin : Plugin() {
             initialJar = jar,
             keepLogin = keepLogin,
             cancelHandle = cancelHandle,
+            diagnostic = AppDiagnostics.schoolApi(context, taskId, "schedule"),
         )
         val outcome = client.fetchSchedule(academicYear, semester) { progress ->
             emitImportEvent(taskId, "api", progress.stage, progress.message, progress.step, progress.totalSteps)
@@ -218,9 +219,11 @@ class SchedulePlugin : Plugin() {
         when (outcome) {
             is ApiOutcome.Success -> {
                 try {
-                    val sourceJson = JSObject(JsonCodec.stringify(outcome.data))
+                    val sourceJson = JSObject(JsonCodec.stringify(outcome.data)).put("diagnosticTraceId", taskId)
+                    AppDiagnostics.record(context, taskId, "schedule", "collect", "succeeded", channel = "api")
                     activity.runOnUiThread { call.resolve(JSObject().apply { put("source", sourceJson) }) }
                 } catch (_: Exception) {
+                    AppDiagnostics.record(context, taskId, "schedule", "collect", "failed", "invalid_response", "api")
                     activity.runOnUiThread { call.reject("无法解析教务接口返回的课表数据") }
                 } finally {
                     if (!keepLogin) clearAllSessionData(vault)
@@ -324,6 +327,7 @@ class SchedulePlugin : Plugin() {
     ) {
         pendingSchoolTaskId = taskId
         pendingSchoolKeepLogin = keepLogin
+        AppDiagnostics.record(context, taskId, "schedule", "navigate", "started", channel = "webview")
         emitImportEvent(taskId, "webview", "browser", message, 0, 0)
         activity.runOnUiThread {
             try {
@@ -337,6 +341,7 @@ class SchedulePlugin : Plugin() {
                     "schoolImportResult",
                 )
             } catch (error: Exception) {
+                AppDiagnostics.record(context, taskId, "schedule", "navigate", "failed", "unexpected", "webview")
                 pendingSchoolTaskId = null
                 if (!keepLogin) clearAllSessionData(SchoolSessionVault.get(context))
                 SchoolTaskCoordinator.release(taskId)
@@ -346,6 +351,7 @@ class SchedulePlugin : Plugin() {
     }
 
     private fun finishScheduleCancelled(call: PluginCall, taskId: String, keepLogin: Boolean, vault: SchoolSessionVault) {
+        AppDiagnostics.record(context, taskId, "schedule", "collect", "cancelled")
         if (!keepLogin) clearAllSessionData(vault)
         SchoolTaskCoordinator.release(taskId)
         activity.runOnUiThread { call.resolve(JSObject().apply { put("source", JSONObject.NULL) }) }
@@ -420,8 +426,13 @@ class SchedulePlugin : Plugin() {
                         put("rows", JSArray(rows.map(::JSArray)))
                     }
                 }
+                if (taskId != null) {
+                    source.put("diagnosticTraceId", taskId)
+                    AppDiagnostics.record(context, taskId, "schedule", "collect", "succeeded", channel = "webview")
+                }
                 activity.runOnUiThread { call.resolve(JSObject().apply { put("source", source) }) }
             } catch (error: Exception) {
+                taskId?.let { AppDiagnostics.record(context, it, "schedule", "collect", "failed", "invalid_response", "webview") }
                 activity.runOnUiThread { call.reject(error.message ?: "无法读取教务课表") }
             } finally { file.delete() }
         }

@@ -12,7 +12,8 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 internal class GradeTaskRepository private constructor(context: Context) {
-    private val dao = GradeTaskDatabase.get(context.applicationContext).tasks()
+    private val appContext = context.applicationContext
+    private val dao = GradeTaskDatabase.get(appContext).tasks()
     private val executor = Executors.newSingleThreadExecutor()
     val artifactDirectory = File(context.cacheDir, "grade-artifacts").apply { mkdirs() }
     val shareDirectory = File(context.cacheDir, "grade-shares").apply { mkdirs() }
@@ -110,7 +111,11 @@ internal class GradeTaskRepository private constructor(context: Context) {
     fun reconcileInterruptedTasks(): GradeTaskEntity? {
         val active = getActive() ?: return null
         if (!GradeExportCoordinator.hasAttachedActivity() && !SchoolTaskCoordinator.isBusyWith(SchoolTaskType.GRADE)) {
-            return interrupt(active.taskId, "TASK_INTERRUPTED", "上次查分任务因 App 中断，需要重新开始")
+            val recovered = interrupt(active.taskId, "TASK_INTERRUPTED", "上次查分任务因 App 中断，需要重新开始")
+            if (recovered?.outcome == "interrupted") {
+                AppDiagnostics.record(appContext, active.taskId, "grades", "export", "interrupted")
+            }
+            return recovered
         }
         return active
     }

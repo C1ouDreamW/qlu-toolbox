@@ -120,6 +120,7 @@ class GradeExportPlugin : Plugin() {
             initialJar = jar,
             keepLogin = keepLogin,
             cancelHandle = cancelHandle,
+            diagnostic = AppDiagnostics.schoolApi(context, taskId, "grades"),
         )
         val outcome = client.fetchGradeExport(academicYear, semester, context.cacheDir) { progress ->
             val updated = repository.stage(taskId, progress.stage, progress.message)
@@ -372,6 +373,7 @@ class GradeExportPlugin : Plugin() {
                     call.resolve(JSObject().apply { put("savedArtifact", saved.toJsObject().getJSONObject("savedArtifact")) })
                 }
             } catch (_: IOException) {
+                AppDiagnostics.record(context, taskId, "grades", "save", "failed", "write_failed")
                 activity.runOnUiThread { call.reject("保存文件失败，请检查目标位置后重试") }
             }
         }
@@ -389,6 +391,7 @@ class GradeExportPlugin : Plugin() {
             }
             activity.runOnUiThread {
                 if (uri == null) {
+                    AppDiagnostics.record(context, task.taskId, "grades", "share", "failed", "read_failed")
                     repository.markUnavailable(task.taskId)
                     call.reject("ARTIFACT_UNAVAILABLE")
                     return@runOnUiThread
@@ -399,8 +402,12 @@ class GradeExportPlugin : Plugin() {
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }, "分享成绩文件"))
+                    AppDiagnostics.record(context, task.taskId, "grades", "share", "started")
                     call.resolve()
-                } catch (_: ActivityNotFoundException) { call.reject("未找到可接收 XLSX 的应用") }
+                } catch (_: ActivityNotFoundException) {
+                    AppDiagnostics.record(context, task.taskId, "grades", "share", "failed", "unexpected")
+                    call.reject("未找到可接收 XLSX 的应用")
+                }
             }
         }
     }
@@ -546,6 +553,7 @@ class GradeExportPlugin : Plugin() {
         step: Int? = null,
         totalSteps: Int? = null,
     ) {
+        AppDiagnostics.gradeEvent(context, task.taskId, type, code, channel)
         GradeExportCoordinator.emit(JSObject().apply {
             put("type", type); put("seq", task.seq); put("taskId", task.taskId); put("stage", task.stage); put("message", message)
             if (code != null) put("code", code)

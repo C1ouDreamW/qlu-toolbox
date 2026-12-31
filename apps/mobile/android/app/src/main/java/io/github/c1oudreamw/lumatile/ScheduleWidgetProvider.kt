@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import java.time.LocalDate
@@ -23,7 +22,6 @@ import kotlin.random.Random
  */
 class ScheduleWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) {
-        Log.e(TAG, "onUpdate ids=${appWidgetIds.contentToString()}")
         updateFromBroadcast(context, appWidgetIds)
     }
 
@@ -48,7 +46,6 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        private const val TAG = "ScheduleWidget"
         private const val ALARM_REQUEST_CODE = 0x5C4ED
         /**
          * 不使用 ACTION_APPWIDGET_UPDATE：系统默认实现要求广播携带 appWidgetIds，
@@ -74,7 +71,10 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
         private fun enqueueUpdate(context: Context, appWidgetIds: IntArray? = null, finish: () -> Unit = {}) {
             val appContext = context.applicationContext
-            executeWidgetRefresh(executor, finish, { Log.e(TAG, "widget refresh failed", it) }) {
+            val trace = DiagnosticEvent.trace()
+            executeWidgetRefresh(executor, finish, {
+                AppDiagnostics.record(appContext, trace, "widget", "refresh", "exception", "unexpected", runtime = "native")
+            }) {
                 val manager = AppWidgetManager.getInstance(appContext) ?: return@executeWidgetRefresh
                 val installedIds = manager.getAppWidgetIds(ComponentName(appContext, ScheduleWidgetProvider::class.java))
                 if (installedIds.isEmpty()) {
@@ -82,34 +82,34 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     return@executeWidgetRefresh
                 }
                 val ids = appWidgetIds?.filter { it in installedIds }?.toIntArray() ?: installedIds
-                Log.e(TAG, "refresh ids=${ids.contentToString()}")
-                if (ids.isNotEmpty()) renderAll(appContext, manager, ids)
-                scheduleNextRefresh(appContext)
+                if (ids.isNotEmpty()) renderAll(appContext, manager, ids, trace)
+                scheduleNextRefresh(appContext, trace)
             }
         }
 
-        private fun renderAll(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray) {
+        private fun renderAll(context: Context, manager: AppWidgetManager, appWidgetIds: IntArray, trace: String) {
+            var partial = false
             val header = try {
                 ScheduleWidgetData.loadHeader(context, LocalDate.now())
-            } catch (error: Exception) {
-                Log.e(TAG, "loadHeader failed", error)
+            } catch (_: Exception) {
+                partial = true
+                AppDiagnostics.record(context, trace, "widget", "render", "failed", "read_failed")
                 null
             }
-            Log.e(TAG, "renderAll header=${header?.scheduleName ?: "null"}")
             // 每次刷新随机选一个颜文字；两列共用它，天然满足"相邻两天都没课时表情一致"
             val emoji = EMOJIS[Random.nextInt(EMOJIS.size)]
             for (appWidgetId in appWidgetIds) {
                 try {
                     manager.updateAppWidget(appWidgetId, viewsFor(context, appWidgetId, header, emoji))
-                    Log.e(TAG, "updated id=$appWidgetId")
-                } catch (error: Exception) {
-                    Log.e(TAG, "updateAppWidget failed id=$appWidgetId", error)
+                } catch (_: Exception) {
+                    partial = true
                 }
             }
             // updateAppWidget 只更新外层 RemoteViews；集合视图的数据工厂可能仍复用旧快照。
             // 显式通知两个 ListView，确保下课后的过滤结果立即重新加载。
             manager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.schedule_widget_list_today)
             manager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.schedule_widget_list_tomorrow)
+            AppDiagnostics.record(context, trace, "widget", "render", if (partial) "partial" else "succeeded")
         }
 
         private fun viewsFor(
@@ -174,7 +174,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         }
 
         /** 在"今天下一节课结束"时安排一次精确刷新，使已上完的课及时隐藏。 */
-        private fun scheduleNextRefresh(context: Context) {
+        private fun scheduleNextRefresh(context: Context, trace: String) {
             try {
                 val alarm = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
                 val now = java.time.ZonedDateTime.now()
@@ -210,14 +210,12 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
                 if (!exactAllowed) {
-                    Log.e(TAG, "exact alarm permission unavailable; falling back to inexact refresh")
                     alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
                 } else {
                     alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
                 }
-                Log.e(TAG, "scheduled next refresh at $triggerAt exact=$exactAllowed nextCourseEnd=$nextCourseEnd")
-            } catch (error: Exception) {
-                Log.e(TAG, "scheduleNextRefresh failed", error)
+            } catch (_: Exception) {
+                AppDiagnostics.record(context, trace, "widget", "refresh", "failed", "unexpected")
             }
         }
 

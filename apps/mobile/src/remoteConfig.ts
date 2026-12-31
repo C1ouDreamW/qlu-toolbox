@@ -2,6 +2,7 @@ import { MAX_REMOTE_CONFIG_BYTES, parseRemoteConfigEnvelope } from '@lumatile/ac
 import type { ResolvedRemoteConfig } from '@lumatile/contracts'
 import { publicChannelConfigUrl } from '../../../packages/release-contract/update-contract.mjs'
 import { buildInformation } from './build-info'
+import { logDiagnostic } from './diagnostics'
 import { startupRequests } from './startupRequests'
 
 const REQUEST_TIMEOUT_MS = 5_000
@@ -57,15 +58,25 @@ async function readRemoteConfig(channel: 'stable' | 'alpha', cacheOnly: boolean)
     const response = await fetch(publicChannelConfigUrl(channel), {
       cache: 'no-cache', redirect: 'error', signal: controller.signal,
     })
-    if (response.status !== 200) return failed
+    if (response.status !== 200) {
+      logDiagnostic('config', 'refresh', 'failed', { errorCode: 'http_error' })
+      return failed
+    }
     const next = parseRemoteConfigEnvelope(await readConfigBody(response), options)
-    if (!next) return failed
+    if (!next) {
+      logDiagnostic('config', 'refresh', 'failed', { errorCode: 'invalid_response' })
+      return failed
+    }
     try {
       localStorage.setItem(key, JSON.stringify({
         fetchedAt: Date.now(), ttlSeconds: next.envelope.ttlSeconds, envelope: next.envelope,
       }))
     } catch { /* 缓存不可写时仍可使用这次已校验的配置。 */ }
+    logDiagnostic('config', 'refresh', 'succeeded')
     return { value: next, failed: false }
-  } catch { return failed }
+  } catch {
+    logDiagnostic('config', 'refresh', 'failed', { errorCode: controller.signal.aborted ? 'timeout' : 'network_unavailable' })
+    return failed
+  }
   finally { clearTimeout(timer) }
 }

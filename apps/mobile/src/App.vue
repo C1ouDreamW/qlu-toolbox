@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Copy, Download, Eraser, ExternalLink, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, Mail, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
 import { calculateGpa, MANUAL_CHECK_HINT, resolveDefaultTerm, semesterName } from '@lumatile/academic-core'
-import type { ActiveSchoolChannel, GPACourse, GPAWorkbook, GradeEvent, GradeTaskSnapshot, ResolvedRemoteConfig, SchoolFetchChannel, SemesterCode } from '@lumatile/contracts'
+import { formatDiagnosticBytes, type ActiveSchoolChannel, type DiagnosticSettings, type GPACourse, type GPAWorkbook, type GradeEvent, type GradeTaskSnapshot, type ResolvedRemoteConfig, type SchoolFetchChannel, type SemesterCode } from '@lumatile/contracts'
 import { gradeExport } from './gradeExport'
 import { parseGradeWorkbook } from './gpaWorker'
 import { channelLabel, keepLoginState, schoolFetchChannel, setKeepLoginState, setSchoolFetchChannel, stepProgress } from './schoolPreferences'
@@ -16,9 +16,11 @@ import type { Announcement, AvailableUpdate, UpdateDownloadProgress } from './up
 import brandIconUrl from '@branding/logo.svg'
 import mobilePackage from '../package.json'
 import { buildInformation } from './build-info'
+import { logDiagnostic, mobileDiagnostics } from './diagnostics'
 import SchedulePage from './SchedulePage.vue'
 import CreditReportPage from './CreditReportPage.vue'
 import FeedbackSheet from './FeedbackSheet.vue'
+import BottomSheet from './BottomSheet.vue'
 import MarkdownNotes from './MarkdownNotes.vue'
 import MobileTopBar from './MobileTopBar.vue'
 import { BACK_EXIT_WINDOW_MS, isSecondBackPress } from './backNavigation'
@@ -32,6 +34,7 @@ const savedStartPage = localStorage.getItem('scheduleStartPage')
 const startPage = ref<StartPage>(savedStartPage === 'toolbox' || savedStartPage === 'last' ? savedStartPage : 'schedule')
 const startPageDialogOpen = ref(false)
 const feedbackOpen = ref(false)
+const feedbackSheet = ref<InstanceType<typeof FeedbackSheet> | null>(null)
 const exitHintVisible = ref(false)
 const startPageOptions = [
   { value: 'schedule' as const, label: '课表', description: '打开后直接查看本周课程', icon: CalendarDays },
@@ -52,6 +55,30 @@ const schedulePage = ref<InstanceType<typeof SchedulePage> | null>(null)
 const legalNoticeAccepted = ref(localStorage.getItem('legalNoticeAcceptedVersion') === legalNoticeVersion)
 const legalNoticeConfirmed = ref(false)
 const nativeAndroid = gradeExport.isNativeAndroid()
+const diagnosticSettings = ref<DiagnosticSettings | null>(null)
+const diagnosticBusy = ref(false)
+const clearDiagnosticsOpen = ref(false)
+const diagnosticSettingsMessage = ref('')
+watch(page, async current => {
+  if (current !== 'settings' || !nativeAndroid) return
+  diagnosticSettingsMessage.value = ''
+  try { diagnosticSettings.value = await mobileDiagnostics.settings() }
+  catch { diagnosticSettingsMessage.value = '无法读取本机诊断设置。' }
+}, { immediate: true })
+
+async function changeDiagnosticSettings(clear = false) {
+  if (diagnosticBusy.value || (!clear && !diagnosticSettings.value)) return
+  diagnosticBusy.value = true
+  diagnosticSettingsMessage.value = ''
+  try {
+    diagnosticSettings.value = clear ? await mobileDiagnostics.clear() : await mobileDiagnostics.setEnabled(!diagnosticSettings.value!.enabled)
+    if (clear) {
+      clearDiagnosticsOpen.value = false
+      diagnosticSettingsMessage.value = '本机诊断日志已清除。'
+    }
+  } catch { diagnosticSettingsMessage.value = clear ? '清除诊断日志失败。' : '更新诊断设置失败。' }
+  finally { diagnosticBusy.value = false }
+}
 const remoteConfig = ref<ResolvedRemoteConfig | null>(null)
 const defaultTerm = computed(() => resolveDefaultTerm(remoteConfig.value?.academicCalendar))
 const currentYear = resolveDefaultTerm().startYear
@@ -280,6 +307,8 @@ async function checkForUpdate(manual = true) {
   if (manual) updateMessage.value = ''
   try {
     const result = await checkAndroidUpdate(manual)
+    if (result.status === 'checked') logDiagnostic('update', 'check', 'succeeded')
+    if (result.status === 'failed') logDiagnostic('update', 'check', 'failed', { errorCode: 'network_unavailable' })
     if (result.status !== 'checked') {
       if (manual && result.status === 'cooldown') updateMessage.value = MANUAL_CHECK_HINT
       if (manual && result.status === 'failed') {
@@ -314,10 +343,14 @@ async function installAvailableUpdate() {
     const mode = await fetchAndroidDistributionMode()
     updateProgress.value = { state: 'downloading', received: 0, total: update.size, percent: 0 }
     await appUpdate.downloadAndInstall(update, mode)
+    logDiagnostic('update', 'download', 'succeeded')
     updateMessage.value = '系统安装界面已打开，请确认覆盖更新。'
   } catch (error) {
     updateProgress.value = null
     updateDownloadFailed.value = isUpdateDownloadNetworkError(error)
+    logDiagnostic('update', 'download', 'failed', {
+      errorCode: updateDownloadFailed.value ? 'network_unavailable' : 'unexpected',
+    })
     updateMessage.value = updateDownloadFailed.value
       ? '无法下载更新，请检查网络连接，或访问 https://lumatile.cn 下载。'
       : (error as { message?: string } | null)?.message || '暂时无法安装更新'
@@ -400,8 +433,13 @@ function promptExit() {
 }
 
 async function handleAndroidBack() {
+  if (clearDiagnosticsOpen.value) { if (!diagnosticBusy.value) clearDiagnosticsOpen.value = false; return }
   if (!legalNoticeAccepted.value) return
-  if (feedbackOpen.value) { feedbackOpen.value = false; clearExitHint(); return }
+  if (feedbackOpen.value) {
+    if (!feedbackSheet.value?.submitting) feedbackOpen.value = false
+    clearExitHint()
+    return
+  }
   if (availableUpdate.value) {
     if (!availableUpdate.value.mandatory && !updateInstalling.value) availableUpdate.value = null
     clearExitHint()
@@ -611,6 +649,10 @@ onBeforeUnmount(() => {
           <a v-if="updateViaWebsite" class="setting-row" :href="WEBSITE_URL" rel="noreferrer"><Download /><span class="setting-row-copy"><strong>前往官网下载</strong><small>{{ WEBSITE_URL }}</small></span><ChevronRight /></a>
           <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>启动时检查，成功后 6 小时内仍可手动检查</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>
           <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.telemetryEnabled" :aria-checked="anonymousStats" @click="toggleAnonymousStats"><ShieldCheck /><span class="setting-row-copy"><strong>匿名使用统计</strong><small>正式版每天成功上报一次，仅含随机安装编号、版本、渠道和系统信息</small></span><span class="switch-track" :class="{ on: anonymousStats }"><i class="switch-thumb"></i></span></button>
+          <template v-if="nativeAndroid">
+            <button class="setting-row switch-card" type="button" role="switch" :disabled="diagnosticBusy || !diagnosticSettings" :aria-checked="diagnosticSettings?.enabled ?? false" @click="changeDiagnosticSettings()"><SquareActivity /><span class="setting-row-copy"><strong>本机诊断日志</strong><small>仅保存在本机 · 最近 7 天且最多 10 MiB · {{ diagnosticSettings?.bytes == null ? '占用不可用' : `已占 ${formatDiagnosticBytes(diagnosticSettings.bytes)}` }}</small></span><span class="switch-track" :class="{ on: diagnosticSettings?.enabled }"><i class="switch-thumb"></i></span></button>
+            <button class="setting-row" type="button" :disabled="diagnosticBusy" @click="clearDiagnosticsOpen = true"><Eraser /><span class="setting-row-copy"><strong>清除本机诊断日志</strong><small>{{ diagnosticSettingsMessage || '关闭记录后仍可清除历史，不影响课表和已导出文件' }}</small></span></button>
+          </template>
         </div>
       </div>
 
@@ -673,7 +715,12 @@ onBeforeUnmount(() => {
     <Transition name="fade"><div v-if="exitHintVisible" class="exit-hint" role="status">再按一次返回键退出应用</div></Transition>
     <Transition name="fade"><div v-if="loginHint" class="soft-toast" :class="{ error: loginHint.error }" :role="loginHint.error ? 'alert' : 'status'">{{ loginHint.message }}</div></Transition>
 
-    <FeedbackSheet v-if="feedbackOpen" :version="mobilePackage.version" @close="feedbackOpen = false" />
+    <FeedbackSheet v-if="feedbackOpen" ref="feedbackSheet" :version="mobilePackage.version" :native-android="nativeAndroid" @close="feedbackOpen = false" />
+    <BottomSheet title="清除本机诊断日志" :open="clearDiagnosticsOpen" @close="!diagnosticBusy && (clearDiagnosticsOpen = false)">
+      <p>将同时作废待发快照，不影响已导出的文件、学业数据或诊断发送的等待时间。</p>
+      <p v-if="diagnosticSettingsMessage" role="status">{{ diagnosticSettingsMessage }}</p>
+      <template #footer><button class="primary" :disabled="diagnosticBusy" @click="changeDiagnosticSettings(true)">{{ diagnosticBusy ? '正在清除…' : '确认清除' }}</button></template>
+    </BottomSheet>
 
     <div v-if="startPageDialogOpen" class="start-page-backdrop" @click.self="startPageDialogOpen = false">
       <section class="start-page-dialog" role="dialog" aria-modal="true" aria-labelledby="start-page-dialog-title">

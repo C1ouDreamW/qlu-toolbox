@@ -83,11 +83,12 @@ class SchoolLoginActivity : AppCompatActivity() {
         keepLoginState = intent.getBooleanExtra(EXTRA_KEEP_LOGIN, true)
         vaultEpoch = intent.getLongExtra(EXTRA_VAULT_EPOCH, -1L)
         if (savedInstanceState != null || requestId.isNullOrBlank()) {
-            completeOnce(LoginOutcome(succeeded = false))
+            completeOnce(LoginOutcome(succeeded = false), interrupted = savedInstanceState != null)
             setResult(Activity.RESULT_CANCELED)
             finish()
             return
         }
+        taskId?.let { AppDiagnostics.record(this, it, "session", "authentication", "started", channel = "webview") }
 
         buildUi(intent.getStringExtra(EXTRA_TITLE) ?: "学校教务系统 · 安全登录")
         SchoolTaskCoordinator.current()?.takeIf { taskId != null && it.taskId == taskId }?.cancelHandle?.onCancel {
@@ -332,8 +333,16 @@ class SchoolLoginActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun completeOnce(outcome: LoginOutcome) {
+    private fun completeOnce(outcome: LoginOutcome, interrupted: Boolean = false) {
         if (completed.compareAndSet(false, true)) {
+            val stage = when {
+                interrupted -> "interrupted"
+                outcome.succeeded -> "succeeded"
+                outcome.errorMessage != null -> "failed"
+                else -> "cancelled"
+            }
+            taskId?.let { AppDiagnostics.record(this, it, "session", "authentication", stage,
+                if (stage == "failed") "invalid_response" else null, "webview") }
             requestId?.let { SchoolTaskCoordinator.completeLogin(it, outcome) }
         }
     }
@@ -341,7 +350,7 @@ class SchoolLoginActivity : AppCompatActivity() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         if (!completed.get()) {
-            completeOnce(LoginOutcome(succeeded = false))
+            completeOnce(LoginOutcome(succeeded = false), interrupted = true)
         }
         if (::webView.isInitialized) {
             webView.stopLoading()

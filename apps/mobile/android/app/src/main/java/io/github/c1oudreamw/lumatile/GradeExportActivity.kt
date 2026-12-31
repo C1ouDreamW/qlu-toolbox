@@ -477,6 +477,7 @@ class GradeExportActivity : AppCompatActivity() {
     }
 
     private fun emit(type: String, stage: String, message: String, task: GradeTaskEntity? = repository.get(taskId), code: String? = null, loaded: Long? = null, total: Long? = null) {
+        AppDiagnostics.gradeEvent(this, taskId, type, code, "webview")
         val event = JSObject().apply {
             put("type", type); put("taskId", taskId); put("stage", stage); put("message", message); put("seq", task?.seq ?: 0)
             put("channel", "webview")

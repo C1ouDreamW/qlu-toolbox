@@ -4,7 +4,7 @@ import type { AcademicProgressCapture, CreditReportEvent, CreditReportOptions } 
 interface NativeCreditReportPlugin {
   getSnapshot(): Promise<{ capture: AcademicProgressCapture | null }>
   clearSnapshot(): Promise<void>
-  start(options?: CreditReportOptions): Promise<{ capture: AcademicProgressCapture | null }>
+  start(options?: CreditReportOptions): Promise<{ capture: AcademicProgressCapture | null; diagnosticTraceId?: string }>
   cancel(): Promise<void>
   addListener(eventName: 'creditReportEvent', listener: (event: CreditReportEvent) => void): Promise<PluginListenerHandle>
 }

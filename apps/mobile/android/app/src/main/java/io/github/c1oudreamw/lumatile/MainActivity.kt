@@ -29,11 +29,18 @@ class MainActivity : BridgeActivity() {
         registerPlugin(SchedulePlugin::class.java)
         registerPlugin(CreditReportPlugin::class.java)
         registerPlugin(SystemUiPlugin::class.java)
+        registerPlugin(DiagnosticsPlugin::class.java)
+        val trace = DiagnosticEvent.trace()
+        AppDiagnostics.record(this, trace, "app", "startup", "started", runtime = "native")
         super.onCreate(savedInstanceState)
-        if (!ensureSupportedWebView()) return
+        if (!ensureSupportedWebView()) {
+            AppDiagnostics.record(this, trace, "app", "startup", "failed", "unsupported_version", runtime = "native")
+            return
+        }
         enableEdgeToEdge()
         installSystemBarInsets()
         lockWebViewTextZoom()
+        AppDiagnostics.record(this, trace, "app", "startup", "succeeded", runtime = "native")
     }
 
     override fun onResume() {

@@ -114,17 +114,21 @@ class CreditReportPlugin : Plugin() {
             initialJar = jar,
             keepLogin = keepLogin,
             cancelHandle = cancelHandle,
+            diagnostic = AppDiagnostics.schoolApi(context, taskId, "credits"),
         )
         val outcome = client.fetchCreditReport { progress ->
             emitEvent(taskId, "api", progress.stage, progress.message, progress.step, progress.totalSteps)
         }
         when (outcome) {
             is ApiOutcome.Success -> {
+                AppDiagnostics.record(context, taskId, "credits", "collect", "succeeded", channel = "api")
                 try {
                     val saved = snapshotStore.save(outcome.data)
                     val captureJson = JSObject(JsonCodec.stringify(saved))
-                    activity.runOnUiThread { call.resolve(JSObject().put("capture", captureJson)) }
+                    AppDiagnostics.record(context, taskId, "credits", "save", "succeeded", channel = "api")
+                    activity.runOnUiThread { call.resolve(JSObject().put("capture", captureJson).put("diagnosticTraceId", taskId)) }
                 } catch (_: Exception) {
+                    AppDiagnostics.record(context, taskId, "credits", "save", "failed", "write_failed", "api")
                     activity.runOnUiThread { call.reject("无法保存或解析学业进度数据，请重试") }
                 } finally {
                     if (!keepLogin) clearAllSessionData(vault)
@@ -224,6 +228,7 @@ class CreditReportPlugin : Plugin() {
     ) {
         pendingTaskId = taskId
         pendingKeepLogin = keepLogin
+        AppDiagnostics.record(context, taskId, "credits", "navigate", "started", channel = "webview")
         emitEvent(taskId, "webview", "browser", message, 0, 0)
         activity.runOnUiThread {
             try {
@@ -246,6 +251,7 @@ class CreditReportPlugin : Plugin() {
     }
 
     private fun finishCreditCancelled(call: PluginCall, taskId: String, keepLogin: Boolean, vault: SchoolSessionVault) {
+        AppDiagnostics.record(context, taskId, "credits", "collect", "cancelled")
         if (!keepLogin) clearAllSessionData(vault)
         SchoolTaskCoordinator.release(taskId)
         activity.runOnUiThread { call.resolve(JSObject().put("capture", JSONObject.NULL)) }
@@ -299,8 +305,10 @@ class CreditReportPlugin : Plugin() {
                 // 双通道一致：WebView 采集回传同样经 CreditSnapshotStore 二次校验、脱敏并加密落盘。
                 val saved = snapshotStore.save(parsed)
                 val data = JSObject(JsonCodec.stringify(saved))
-                activity.runOnUiThread { call?.resolve(JSObject().put("capture", data)) }
+                taskId?.let { AppDiagnostics.record(context, it, "credits", "save", "succeeded", channel = "webview") }
+                activity.runOnUiThread { call?.resolve(JSObject().put("capture", data).put("diagnosticTraceId", taskId)) }
             } catch (error: Exception) {
+                taskId?.let { AppDiagnostics.record(context, it, "credits", "save", "failed", "write_failed", "webview") }
                 activity.runOnUiThread { call?.reject(error.message ?: "读取学业进度数据失败") }
             } finally {
                 file.delete()
