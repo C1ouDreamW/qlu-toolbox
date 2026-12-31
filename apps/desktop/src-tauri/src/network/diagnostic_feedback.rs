@@ -12,6 +12,7 @@ const PREPARE_PATH: &str = "/api/v1/feedback/diagnostics/prepare";
 const UPLOAD_PATH: &str = "/api/v1/feedback/with-diagnostics";
 const REQUEST_BYTES: usize = 512 * 1024;
 const RESPONSE_BYTES: usize = 1024;
+const TICKET_SECONDS: u32 = 120;
 
 fn failure(code: &str) -> Value {
     json!({ "ok": false, "code": code })
@@ -69,30 +70,44 @@ fn receipt(result: &Value) -> Option<Value> {
 fn ticket(result: &Value) -> Option<&str> {
     let fields = result.as_object()?;
     let ticket = fields.get("ticket")?.as_str()?;
-    (fields.len() == 2 && result["expiresIn"] == 120 && is_lower_hex(ticket, 64)).then_some(ticket)
+    (fields.len() == 2 && result["expiresIn"] == TICKET_SECONDS && is_lower_hex(ticket, 64))
+        .then_some(ticket)
 }
 
-fn request_failure(response: &Response, upload: bool, diagnostics: &Diagnostics) -> Value {
-    match response.status().as_u16() {
+fn request_failure(
+    status: StatusCode,
+    after: Option<&str>,
+    upload: bool,
+    diagnostics: &Diagnostics,
+) -> Value {
+    let delay = after
+        .filter(|text| (1..=10).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|seconds| *seconds != 0);
+    match status.as_u16() {
         413 => failure("tooLarge"),
         429 => {
-            let seconds = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|header| header.to_str().ok())
-                .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|text| text.parse::<u32>().ok())
-                .filter(|seconds| *seconds != 0)
-                .unwrap_or(60);
+            // 入口可能在认领前拦截上传，旧票据在服务端仍然有效。
+            let seconds = delay
+                .unwrap_or(60)
+                .max(if upload { TICKET_SECONDS } else { 0 });
             let _ = diagnostics.set_cooldown(seconds);
             json!({ "ok": false, "code": "rateLimited", "retryAfter": seconds })
         }
+        409 if !upload => match delay {
+            Some(seconds) => json!({ "ok": false, "code": "conflict", "retryAfter": seconds }),
+            None => failure("conflict"),
+        },
         409 => failure("conflict"),
         404 | 405 | 501 => failure("unavailable"),
         408 | 500..=599 if upload => failure("unknownReceipt"),
         300..=399 | 503 => failure("unavailable"),
         _ => failure("invalid"),
     }
+}
+
+fn retry_after(response: &Response) -> Option<&str> {
+    response.headers().get(header::RETRY_AFTER)?.to_str().ok()
 }
 
 pub async fn submit_feedback_with_diagnostics(
@@ -160,7 +175,12 @@ pub async fn submit_feedback_with_diagnostics(
         return failure("network");
     };
     if response.status() != StatusCode::OK {
-        return request_failure(&response, false, diagnostics);
+        return request_failure(
+            response.status(),
+            retry_after(&response),
+            false,
+            diagnostics,
+        );
     }
     let Ok(result) = body_limited(response, RESPONSE_BYTES).await else {
         return failure("unknownReceipt");
@@ -186,7 +206,7 @@ pub async fn submit_feedback_with_diagnostics(
         return failure("unknownReceipt");
     };
     if response.status() != StatusCode::CREATED {
-        return request_failure(&response, true, diagnostics);
+        return request_failure(response.status(), retry_after(&response), true, diagnostics);
     }
     body_limited(response, RESPONSE_BYTES)
         .await
@@ -199,6 +219,29 @@ pub async fn submit_feedback_with_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_wait_is_request_scoped_but_upload_throttling_covers_the_ticket() {
+        let root = tempfile::tempdir().unwrap();
+        let log = Diagnostics::open(root.path(), root.path());
+        let conflict = |after| request_failure(StatusCode::CONFLICT, after, false, &log);
+        assert_eq!(conflict(Some("37"))["retryAfter"], 37);
+        assert_eq!(
+            request_failure(StatusCode::CONFLICT, Some("37"), true, &log),
+            failure("conflict")
+        );
+        for value in [None, Some("0"), Some("1.5"), Some("invalid")] {
+            assert_eq!(conflict(value), failure("conflict"));
+        }
+        assert_eq!(log.cooldown().unwrap(), 0);
+        let limited =
+            |after, upload| request_failure(StatusCode::TOO_MANY_REQUESTS, after, upload, &log);
+        assert_eq!(limited(Some("60"), false)["retryAfter"], 60);
+        let before = chrono::Utc::now().timestamp_millis();
+        assert_eq!(limited(Some("60"), true)["retryAfter"], 120);
+        assert!(log.cooldown().unwrap() >= before + 120_000);
+        assert_eq!(limited(Some("250"), true)["retryAfter"], 250);
+    }
 
     #[test]
     fn preserves_snapshot_bytes_and_counts_utf8() {

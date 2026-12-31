@@ -61,6 +61,46 @@ it('invalidates confirmation on range changes, refresh and clear, but retries an
   expect(draft.error).toContain('重新预览')
 })
 
+it('只对当前提交应用票据等待，发送内容不变时仍复用原请求编号', async () => {
+  const { draft, api } = setup()
+  const send = vi.mocked(api.send).mockResolvedValue({ ok: false, code: 'conflict', retryAfter: 37 })
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000)
+  try {
+    await draft.preview()
+    draft.attached = true
+    await draft.send(input)
+    expect(draft.remaining).toBe(37)
+    clock.mockReturnValue(136_999)
+    await draft.send(input)
+    expect(send).toHaveBeenCalledTimes(1)
+    clock.mockReturnValue(137_000)
+    await draft.send(input)
+    expect(send.mock.calls[1][2]).toBe(send.mock.calls[0][2])
+    draft.edited()
+    expect(draft.remaining).toBe(0)
+    expect(draft.error).toBe('')
+    await draft.send({ ...input, content: '修改后的反馈' })
+    expect(send.mock.calls[2][2]).not.toBe(send.mock.calls[0][2])
+    draft.changeRange(1)
+    expect(draft.remaining).toBe(0)
+    expect(draft.attached).toBe(false)
+  } finally { clock.mockRestore() }
+})
+
+it('修改内容和刷新预览不解除 429 冷却', async () => {
+  const { draft, api } = setup()
+  vi.mocked(api.send).mockResolvedValue({ ok: false, code: 'rateLimited', retryAfter: 120 })
+  await draft.preview()
+  draft.attached = true
+  await draft.send(input)
+  draft.edited()
+  await draft.preview()
+  draft.attached = true
+  await draft.send(input)
+  expect(draft.remaining).toBeGreaterThan(0)
+  expect(api.send).toHaveBeenCalledTimes(1)
+})
+
 it('distinguishes empty, picker cancellation and saving failure without sending', async () => {
   const { api, draft } = setup()
   vi.mocked(api.freeze).mockResolvedValueOnce({ ...snapshot, contents: JSON.stringify({ ...fixture, events: [] }) })

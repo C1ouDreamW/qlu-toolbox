@@ -205,9 +205,9 @@ export function diagnosticTicket(value: unknown): string | null {
   return typeof value.ticket === 'string' && value.ticket.length === 64 && TICKET.test(value.ticket) ? value.ticket : null
 }
 
-export function diagnosticRetrySeconds(value: string | null): number {
+export function diagnosticRetrySeconds(value: string | null, fallback = 60): number {
   const seconds = value && /^[0-9]{1,10}$/.test(value) ? Number(value) : 0
-  return seconds > 0 ? seconds : 60
+  return seconds > 0 && seconds <= 0xffff_ffff ? seconds : fallback
 }
 
 export function diagnosticSendMessage(result: Extract<DiagnosticSendResult, { ok: false }>): string {

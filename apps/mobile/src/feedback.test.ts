@@ -95,6 +95,48 @@ it.each([[404, 'unavailable'], [413, 'tooLarge'], [409, 'conflict']])('does not 
   expect(fetcher).toHaveBeenCalledTimes(1)
 })
 
+it.each(['0', 'invalid', '31'])('仅使用申请冲突中有效的等待时间 %s，不写入安装级冷却', async after => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 409, headers: { 'Retry-After': after } }))
+  vi.stubGlobal('fetch', fetcher)
+  const send = createDiagnosticSender('2.1.0', async () => true)
+  const result = await send(input, snapshot, newDiagnosticTrace(), signal())
+  expect(result).toEqual({ ok: false, code: 'conflict', ...(after === '31' ? { retryAfter: 31 } : {}) })
+  await expect(diagnosticCooldown()).resolves.toBe(0)
+  expect(fetcher).toHaveBeenCalledTimes(1)
+})
+
+it('不把上传阶段的票据失效当成申请阶段的等待', async () => {
+  const fetcher = vi.fn().mockResolvedValueOnce(granted())
+    .mockResolvedValueOnce(new Response(null, { status: 409, headers: { 'Retry-After': '37' } }))
+  vi.stubGlobal('fetch', fetcher)
+  const send = createDiagnosticSender('2.1.0', async () => true)
+  await expect(send(input, snapshot, newDiagnosticTrace(), signal())).resolves.toEqual({ ok: false, code: 'conflict' })
+  await expect(diagnosticCooldown()).resolves.toBe(0)
+  expect(fetcher).toHaveBeenCalledTimes(2)
+})
+
+it.each([[60, 120], [240, 240]])('上传阶段 429 等待覆盖未消费的票据，保留更长的服务端等待 %i', async (after, expected) => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const now = Date.now()
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(granted())
+    .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': String(after) } }))
+    .mockResolvedValueOnce(granted())
+    .mockResolvedValueOnce(accepted())
+  vi.stubGlobal('fetch', fetcher)
+  const send = createDiagnosticSender('2.1.0', async () => true)
+  const id = newDiagnosticTrace()
+  await expect(send(input, snapshot, id, signal())).resolves.toEqual({ ok: false, code: 'rateLimited', retryAfter: expected })
+  await expect(diagnosticCooldown()).resolves.toBe(now + expected * 1000)
+  vi.setSystemTime(now + expected * 1000 - 1)
+  await expect(send(input, snapshot, id, signal())).resolves.toMatchObject({ code: 'rateLimited' })
+  vi.setSystemTime(now + expected * 1000)
+  expect(fetcher).toHaveBeenCalledTimes(2)
+  await expect(send(input, snapshot, id, signal())).resolves.toEqual({ ok: true, id: 'f1' })
+  expect(bodyText(fetcher.mock.calls[0][1].body)).toBe(bodyText(fetcher.mock.calls[2][1].body))
+  expect(bodyText(fetcher.mock.calls[1][1].body)).toBe(bodyText(fetcher.mock.calls[3][1].body))
+})
+
 it('rejects feedback with fewer than two Unicode characters before admission', async () => {
   const fetcher = vi.fn()
   vi.stubGlobal('fetch', fetcher)

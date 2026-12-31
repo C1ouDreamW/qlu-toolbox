@@ -34,6 +34,7 @@ export class DiagnosticDraft {
   sending = false
   now = Date.now()
   retryUntil = 0
+  private requestRetryUntil = 0
   private generation = 0
   private requestId = ''
   private controller: AbortController | null = null
@@ -42,7 +43,8 @@ export class DiagnosticDraft {
   constructor(private readonly api: DiagnosticDraftApi) {}
 
   get remaining(): number {
-    return Math.max(0, Math.ceil((this.retryUntil - this.now) / 1000))
+    const until = Math.max(this.retryUntil, this.requestRetryUntil)
+    return until ? Math.max(0, Math.ceil((until - this.now) / 1000)) : 0
   }
 
   get info() {
@@ -60,11 +62,20 @@ export class DiagnosticDraft {
   get previewText(): string { return this.parsed?.events.map(event => JSON.stringify(event)).join('\n') ?? '' }
 
   async loadCooldown() {
-    try { this.retryUntil = Math.max(this.retryUntil, await this.api.cooldown()) } catch { /* 发送前仍由传输层拦截。 */ }
+    try {
+      const stored = await this.api.cooldown()
+      this.retryUntil = Math.max(this.retryUntil, stored)
+    } catch { /* 发送前仍由传输层拦截。 */ }
     this.now = Date.now()
   }
 
-  edited() { this.requestId = '' }
+  edited() {
+    this.requestId = ''
+    if (this.requestRetryUntil) {
+      this.requestRetryUntil = 0
+      this.error = ''
+    }
+  }
 
   invalidate() {
     this.generation++
@@ -72,7 +83,7 @@ export class DiagnosticDraft {
     this.attached = false
     this.snapshot = null
     this.parsed = null
-    this.requestId = ''
+    this.edited()
     this.loading = false
     this.message = ''
     this.error = ''
@@ -136,6 +147,7 @@ export class DiagnosticDraft {
     if (this.sending || !this.attached || !this.snapshot || !this.info?.count || this.closed) return null
     this.now = Date.now()
     if (this.remaining) return null
+    this.requestRetryUntil = 0
     this.sending = true
     this.error = ''
     try {
@@ -151,7 +163,10 @@ export class DiagnosticDraft {
       if (result.code === 'expiredSnapshot') this.invalidate()
       if (result.retryAfter) {
         this.now = Date.now()
-        this.retryUntil = Math.max(this.retryUntil, this.now + result.retryAfter * 1000)
+        const until = this.now + result.retryAfter * 1000
+        // 409 的等待只属于这次冻结提交；429 继续使用安装级冷却。
+        if (result.code === 'conflict') this.requestRetryUntil = until
+        else this.retryUntil = Math.max(this.retryUntil, until)
       }
       this.error = diagnosticSendMessage(result)
     } catch {

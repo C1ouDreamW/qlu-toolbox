@@ -2,7 +2,7 @@ import { API_ORIGIN } from '../../../packages/release-contract/update-contract.m
 import { buildInformation } from './build-info'
 import {
   diagnosticReceipt, diagnosticRetrySeconds, diagnosticTicket, DIAGNOSTICS_PREPARE_BYTES,
-  DIAGNOSTICS_PREPARE_PATH, DIAGNOSTICS_QUOTA_MS, DIAGNOSTICS_TICKET_HEADER, DIAGNOSTICS_UPLOAD_PATH,
+  DIAGNOSTICS_PREPARE_PATH, DIAGNOSTICS_QUOTA_MS, DIAGNOSTICS_TICKET_HEADER, DIAGNOSTICS_TICKET_SECONDS, DIAGNOSTICS_UPLOAD_PATH,
   freezeDiagnosticFeedback, isDiagnosticUuid, newDiagnosticTrace,
   type DiagnosticFeedbackFields, type DiagnosticFeedbackInput, type DiagnosticSendResult, type FrozenDiagnostics,
 } from '@lumatile/contracts'
@@ -139,7 +139,8 @@ async function diagnosticPost(
 function responseFailure(status: number, after: string | null, upload: boolean): DiagnosticFailure {
   if (status === 413) return failure('tooLarge')
   if (status === 429) {
-    const seconds = diagnosticRetrySeconds(after)
+    // 旧入口可能在服务端认领票据前就返回 429，等待需覆盖未消费票据。
+    const seconds = Math.max(diagnosticRetrySeconds(after), upload ? DIAGNOSTICS_TICKET_SECONDS : 0)
     try {
       const now = Date.now()
       const admission = readAdmission(now)
@@ -148,7 +149,10 @@ function responseFailure(status: number, after: string | null, upload: boolean):
     } catch { /* 本次弹窗仍应用服务端等待时间。 */ }
     return { ok: false, code: 'rateLimited', retryAfter: seconds }
   }
-  if (status === 409) return failure('conflict')
+  if (status === 409) {
+    const retryAfter = upload ? 0 : diagnosticRetrySeconds(after, 0)
+    return retryAfter ? { ...failure('conflict'), retryAfter } : failure('conflict')
+  }
   if (status === 404 || status === 405 || status === 501) return failure('unavailable')
   if (upload && (status === 408 || status >= 500)) return failure('unknownReceipt')
   if (status === 503 || (status >= 300 && status < 400)) return failure('unavailable')
