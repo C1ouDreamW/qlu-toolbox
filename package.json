@@ -16,7 +16,7 @@
     "dev": "node scripts/desktop-tauri.mjs dev",
     "typecheck": "vue-tsc -p apps/desktop/tsconfig.json --noEmit",
     "test:mobile": "vitest run --config apps/mobile/vitest.config.ts",
-    "test:desktop": "cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml && node --test tests/desktop.test.mjs",
+    "test:desktop": "cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml && node --test tests/desktop.test.mjs && vitest run --config apps/desktop/vite.config.ts",
     "build:renderer": "vite build --config apps/desktop/vite.config.ts",
     "build": "npm run typecheck && npm run build:renderer",
     "dist": "node scripts/desktop-tauri.mjs build",

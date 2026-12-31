@@ -1,5 +1,5 @@
 import {
-  diagnosticRecord, type DiagnosticDraftApi, type DiagnosticRecord, type DiagnosticRange,
+  diagnosticDuration, diagnosticRecord, type DiagnosticDraftApi, type DiagnosticError, type DiagnosticRecord, type DiagnosticRange,
   type DiagnosticSendResult, type DiagnosticSettings, type FrozenDiagnostics,
 } from '@lumatile/contracts'
 
@@ -8,6 +8,15 @@ export function logDiagnostic(...args: Parameters<typeof diagnosticRecord>) {
     const record = diagnosticRecord(...args)
     void window.lumatile.invoke('recordDiagnostic', { ...record }).catch(() => {})
   } catch { /* 诊断不可影响主流程。 */ }
+}
+
+export function timeDiagnostic(module: 'schedule' | 'gpa', stage: 'parse' | 'save', traceId?: string, start = performance.now()) {
+  return (errorCode?: DiagnosticError) => {
+    logDiagnostic(module, stage, errorCode ? 'failed' : 'succeeded', {
+      traceId, errorCode, durationMs: diagnosticDuration(start),
+      environment: errorCode === 'parse_failed' ? { runtime: 'vue' } : undefined,
+    })
+  }
 }
 
 export const desktopDiagnostics = {

@@ -17,7 +17,7 @@ import {
 } from '@lumatile/academic-core'
 import type { ScheduleSegment, SchedulePlacement } from '@lumatile/academic-core'
 import { tryDiagnosticTrace, type ResolvedScheduleDay } from '@lumatile/contracts'
-import { logDiagnostic } from '@/diagnostics'
+import { logDiagnostic, timeDiagnostic } from '@/diagnostics'
 import { readScheduleDisplayChoices, saveScheduleDisplayChoices } from '@lumatile/schedule-ui'
 import type {
   ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
@@ -262,14 +262,15 @@ let saveQueue = Promise.resolve(true)
 function saveBook(book: ScheduleBook, makeActive = false, traceId = tryDiagnosticTrace()) {
   const snapshot = JSON.parse(JSON.stringify(book)) as ScheduleBook
   saveQueue = saveQueue.then(() => run(async () => {
+    const finish = timeDiagnostic('schedule', 'save', traceId)
     try { validateSchedule(snapshot) }
-    catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'invalid_data' }); throw error }
+    catch (error) { finish('invalid_data'); throw error }
     try {
       await window.lumatile.invoke('saveSchedule', {
         id: snapshot.id, name: snapshot.name, payload: JSON.stringify(snapshot), makeActive,
       })
-      logDiagnostic('schedule', 'save', 'succeeded', { traceId })
-    } catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'write_failed' }); throw error }
+      finish()
+    } catch (error) { finish('write_failed'); throw error }
     await load(snapshot.id)
   }))
   return saveQueue
@@ -349,15 +350,16 @@ function toggleMenu(target: 'import' | 'more') {
 }
 
 let previewTrace: string | undefined
-function openImportPreview(source: ScheduleImportSource) {
+function openImportPreview(source: ScheduleImportSource, started = performance.now()) {
   const traceId = source.diagnosticTraceId ?? tryDiagnosticTrace()
+  const finish = timeDiagnostic('schedule', 'parse', traceId, started)
   try {
     buildImportPreview(source)
     previewTrace = traceId
-    logDiagnostic('schedule', 'parse', 'succeeded', { traceId })
-    logDiagnostic('schedule', 'preview', 'succeeded', { traceId })
+    finish()
+    logDiagnostic('schedule', 'preview', 'started', { traceId })
   } catch (error) {
-    logDiagnostic('schedule', 'parse', 'failed', { traceId, errorCode: 'parse_failed', environment: { runtime: 'vue' } })
+    finish('parse_failed')
     throw error
   }
 }
@@ -393,7 +395,7 @@ function buildImportPreview(source: ScheduleImportSource) {
 }
 
 function closeImportPreview(saved = false) {
-  if (!saved && previewTrace) logDiagnostic('schedule', 'preview', 'cancelled', { traceId: previewTrace })
+  if (previewTrace) logDiagnostic('schedule', 'preview', saved ? 'succeeded' : 'cancelled', { traceId: previewTrace })
   previewTrace = undefined
   importPreview.value = null
   rebuildImportPreview = undefined
@@ -408,8 +410,10 @@ function importFromFile() {
       extensions: ['xls', 'xlsx', 'json'],
     })
     if (!filePath) return
-    const source = await window.lumatile.invoke<ScheduleImportSource>('parseScheduleSource', { filePath })
-    openImportPreview(source)
+    const traceId = tryDiagnosticTrace()
+    const started = performance.now()
+    const source = await window.lumatile.invoke<ScheduleImportSource>('parseScheduleSource', { filePath, diagnosticTraceId: traceId })
+    openImportPreview({ ...source, diagnosticTraceId: traceId }, started)
   })
 }
 

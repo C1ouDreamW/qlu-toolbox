@@ -17,7 +17,7 @@ import type {
   AcademicCalendarModuleData, ActiveSchoolChannel, ResolvedScheduleDay, ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
   ScheduleMeeting, SchoolFetchChannel, SemesterCode, StoredSchedule,
 } from '@lumatile/contracts'
-import { tryDiagnosticTrace } from '@lumatile/contracts'
+import { diagnosticDuration, tryDiagnosticTrace } from '@lumatile/contracts'
 import { logDiagnostic } from './diagnostics'
 import { scheduleStorage } from './schedule'
 import { nearbyWeeks, weekDeltaForSwipe } from './scheduleSwipe'
@@ -324,13 +324,16 @@ function importShowcase() {
 let previewTrace: string | undefined
 function previewImport(source: ScheduleImportSource) {
   const traceId = source.diagnosticTraceId ?? tryDiagnosticTrace()
+  const started = performance.now()
   try {
     buildImportPreview(source)
     previewTrace = traceId
-    logDiagnostic('schedule', 'parse', 'succeeded', { traceId })
-    logDiagnostic('schedule', 'preview', 'succeeded', { traceId })
+    logDiagnostic('schedule', 'parse', 'succeeded', { traceId, durationMs: diagnosticDuration(started) })
+    logDiagnostic('schedule', 'preview', 'started', { traceId })
   } catch (error) {
-    logDiagnostic('schedule', 'parse', 'failed', { traceId, errorCode: 'parse_failed', environment: { runtime: 'vue' } })
+    logDiagnostic('schedule', 'parse', 'failed', {
+      traceId, durationMs: diagnosticDuration(started), errorCode: 'parse_failed', environment: { runtime: 'vue' },
+    })
     throw error
   }
 }
@@ -367,7 +370,7 @@ function buildImportPreview(source: ScheduleImportSource) {
 }
 
 function closeImportPreview(saved = false) {
-  if (!saved && previewTrace) logDiagnostic('schedule', 'preview', 'cancelled', { traceId: previewTrace })
+  if (previewTrace) logDiagnostic('schedule', 'preview', saved ? 'succeeded' : 'cancelled', { traceId: previewTrace })
   previewTrace = undefined
   importPreview.value = null
   rebuildImportPreview = undefined
@@ -387,12 +390,17 @@ async function confirmImport() {
       updatedAt: new Date().toISOString(),
     }
     const traceId = previewTrace ?? tryDiagnosticTrace()
-    try { validateSchedule(saved) }
-    catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'invalid_data' }); throw error }
+    const started = performance.now()
+    let errorCode: 'invalid_data' | 'write_failed' = 'invalid_data'
     try {
+      validateSchedule(saved)
+      errorCode = 'write_failed'
       await scheduleStorage.save(saved, true)
-      logDiagnostic('schedule', 'save', 'succeeded', { traceId })
-    } catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'write_failed' }); throw error }
+      logDiagnostic('schedule', 'save', 'succeeded', { traceId, durationMs: diagnosticDuration(started) })
+    } catch (error) {
+      logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode, durationMs: diagnosticDuration(started) })
+      throw error
+    }
     closeImportPreview(true)
     await loadSchedules(saved.id)
     if (target) {
