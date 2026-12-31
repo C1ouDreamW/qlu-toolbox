@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import fixture from '../fixtures/diagnostics-v1.json'
 import {
-  diagnosticReceipt, diagnosticTicket, DIAGNOSTICS_BODY_BYTES, DIAGNOSTICS_SNAPSHOT_BYTES,
+  diagnosticDuration, diagnosticRecord, diagnosticReceipt, diagnosticTicket, DIAGNOSTICS_BODY_BYTES, DIAGNOSTICS_SNAPSHOT_BYTES,
   freezeDiagnosticFeedback, isDiagnosticEvent, readFrozenDiagnostics, utf8Bytes,
   type DiagnosticFeedbackFields,
 } from './diagnostics'
@@ -13,6 +13,19 @@ const feedback: DiagnosticFeedbackFields = {
 }
 
 describe('diagnostics wire v1', () => {
+  it('使用单调时钟记录阶段耗时，保留零值并限制在协议范围内', () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(128.9)
+    try {
+      const record = diagnosticRecord('schedule', 'parse', 'succeeded', { durationMs: diagnosticDuration(100.1) })
+      expect(record.durationMs).toBe(29)
+      expect(isDiagnosticEvent({ ...record, timestamp: fixture.events[0].timestamp })).toBe(true)
+      expect(diagnosticDuration(130)).toBe(0)
+      expect(diagnosticDuration(Number.NaN)).toBe(0)
+      clock.mockReturnValue(100_000_000)
+      expect(diagnosticDuration(1)).toBe(86_400_000)
+    } finally { clock.mockRestore() }
+  })
+
   it('保留从查询到解析失败的同一条链路以及原始快照字节', () => {
     const snapshot = readFrozenDiagnostics(contents)
     expect(snapshot?.events.map(({ stage }) => stage)).toEqual(['query', 'query', 'collect', 'parse'])

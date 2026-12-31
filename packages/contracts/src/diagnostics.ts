@@ -129,17 +129,24 @@ export function tryDiagnosticTrace(): string | undefined {
   try { return newDiagnosticTrace() } catch { return undefined }
 }
 
+/** start 和结束时间都来自当前页面的单调时钟。 */
+export function diagnosticDuration(start: number): number {
+  const elapsed = performance.now() - start
+  return Number.isFinite(elapsed) ? Math.min(86_400_000, Math.max(0, Math.round(elapsed))) : 0
+}
+
 export function diagnosticRecord(
   module: DiagnosticRecord['module'],
   stage: NonNullable<DiagnosticRecord['stage']>,
   event: DiagnosticRecord['event'],
-  options: Partial<Pick<DiagnosticRecord, 'traceId' | 'channel' | 'errorCode' | 'environment'>> = {},
+  options: Partial<Pick<DiagnosticRecord, 'traceId' | 'channel' | 'errorCode' | 'environment' | 'durationMs'>> = {},
 ): DiagnosticRecord {
   const level = event === 'failed' || event === 'exception' ? 'error'
     : event === 'interrupted' || event === 'fallback' || event === 'partial' || event === 'retry' ? 'warn' : 'info'
   return {
     module, stage, event, level, traceId: options.traceId ?? newDiagnosticTrace(),
     channel: options.channel, errorCode: options.errorCode, environment: options.environment,
+    durationMs: options.durationMs,
   }
 }
 

@@ -5,7 +5,7 @@ import {
 } from './diagnostics'
 
 export const DIAGNOSTIC_RANGE_LABELS = { 1: '最近 1 小时', 24: '最近 24 小时', 72: '最近 3 天', 168: '最近 7 天' } as const
-export const DIAGNOSTIC_CONSENT = '仅包含脱敏的操作阶段、结果和错误码，用于定位本次反馈问题。发送时使用与统计无关的随机限流编号（24 小时），诊断日志在服务端在线保留 30 天。'
+export const DIAGNOSTIC_CONSENT = '包含脱敏的操作阶段、耗时、结果和错误码，用于定位本次反馈问题。发送时使用与统计无关的随机限流编号（24 小时），诊断日志在服务端在线保留 30 天。'
 
 export function formatDiagnosticBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
