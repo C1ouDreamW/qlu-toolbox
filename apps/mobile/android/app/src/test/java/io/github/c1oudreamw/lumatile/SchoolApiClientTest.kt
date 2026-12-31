@@ -269,8 +269,9 @@ class SchoolApiClientTest {
                         vaultEpoch = epoch,
                         initialJar = seedJar(),
                         keepLogin = true,
-                        diagnostic = { stage, outcome, error, status ->
+                        diagnostic = { stage, outcome, error, status, duration ->
                             if (stage == "renewal") renewal += Triple(outcome, error, status)
+                            if (outcome == "succeeded") assertTrue(duration != null && duration in 0L..86_400_000L)
                         },
                     )
                     val outcome = client.fetchSchedule("2026-2027", "3")
@@ -286,6 +287,39 @@ class SchoolApiClientTest {
     }
 
     @Test
+    fun renewalHttpFailuresKeepLoginFallbackAndOriginalStatus() {
+        for ((entry, finalCheck, code) in listOf(
+            Triple(503, null, "http_error"),
+            Triple(429, null, "rate_limited"),
+            Triple(200, 503, "http_error"),
+            Triple(200, 429, "rate_limited"),
+        )) {
+            MockServer { req ->
+                when {
+                    req.target == "/" -> MockResponse(entry)
+                    req.target.contains("index_initMenu.html") -> MockResponse(checkNotNull(finalCheck))
+                    else -> MockResponse(901)
+                }
+            }.use { server ->
+                val traced = mutableListOf<List<Any?>>()
+                val client = SchoolApiClient(
+                    origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
+                    initialJar = seedJar(),
+                    diagnostic = { stage, outcome, error, status, _ -> traced += listOf(stage, outcome, error, status) },
+                )
+                assertTrue(client.fetchSchedule("2026-2027", "3") is ApiOutcome.NeedsLogin)
+                val status = finalCheck ?: entry
+                assertEquals(listOf(
+                    listOf("query", "started", null, null),
+                    listOf("renewal", "retry", "session_expired", 901),
+                    listOf("renewal", "failed", code, status),
+                    listOf("query", "fallback", code, status),
+                ), traced)
+            }
+        }
+    }
+
+    @Test
     fun handlesRateLimitDisallowedRedirectLoginHtmlAndCancel() {
         // HTTP 904 -> FallbackToWebView
         MockServer { MockResponse(904) }.use { server ->
@@ -293,7 +327,7 @@ class SchoolApiClientTest {
             val client = SchoolApiClient(
                 origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
                 initialJar = seedJar(),
-                diagnostic = { stage, outcome, error, status -> traced += listOf(stage, outcome, error, status) },
+                diagnostic = { stage, outcome, error, status, _ -> traced += listOf(stage, outcome, error, status) },
             )
             assertTrue(client.fetchSchedule("2026-2027", "3") is ApiOutcome.FallbackToWebView)
             assertEquals(listOf(listOf("query", "started", null, null), listOf("query", "fallback", "rate_limited", 904)), traced)
@@ -355,6 +389,54 @@ class SchoolApiClientTest {
     }
 
     @Test
+    fun queryTerminalsDistinguishEmptyScheduleMalformedResponseAndHttpFailure() {
+        for ((response, expected, code) in listOf(
+            Triple(MockResponse.json("""{"kbList":[],"sjkList":[]}"""), "failed", "empty_result"),
+            Triple(MockResponse.json("not-json"), "fallback", "parse_failed"),
+            Triple(MockResponse(502), "fallback", "http_error"),
+        )) {
+            MockServer { response }.use { server ->
+                val records = mutableListOf<Map<String, Any?>>()
+                val trace = DiagnosticEvent.trace()
+                val client = SchoolApiClient(
+                    origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
+                    initialJar = seedJar(),
+                    diagnostic = { stage, outcome, error, status, duration ->
+                        records += DiagnosticEvent.record(trace, "schedule", stage, outcome, error, "api", status, durationMs = duration)
+                    },
+                )
+                val result = client.fetchSchedule("2026-2027", "3")
+                if (code == "empty_result") assertEquals("EMPTY_SCHEDULE", (result as ApiOutcome.Failed).code)
+                else assertTrue(result is ApiOutcome.FallbackToWebView)
+                assertEquals(listOf("started", expected), records.map { it["event"] })
+                assertEquals(code, records.last()["errorCode"])
+                assertEquals(if (code == "http_error") 502 else null, records.last()["httpStatus"])
+                assertTrue(records.last()["durationMs"] as Long in 0L..86_400_000L)
+            }
+        }
+    }
+
+    @Test
+    fun unavailableWorkbookDirectoryRecordsOneStorageFailure() {
+        val notDirectory = Files.createTempFile("lumatile-grade-", ".tmp").toFile()
+        try {
+            MockServer { MockResponse(200, emptyList(), syntheticXlsx("1")) }.use { server ->
+                val failures = mutableListOf<String?>()
+                val client = SchoolApiClient(
+                    origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
+                    initialJar = seedJar(),
+                    diagnostic = { _, outcome, error, _, _ -> if (outcome == "failed") failures.add(error) },
+                )
+                val result = client.fetchGradeExport("2025", "3", notDirectory)
+                assertEquals("SAVE_FAILED", (result as ApiOutcome.Failed).code)
+                assertEquals(listOf("write_failed"), failures)
+            }
+        } finally {
+            notDirectory.delete()
+        }
+    }
+
+    @Test
     fun gradeExportRetriesCompatibleSemesterCodeAndValidatesXlsx() {
         val dir = Files.createTempDirectory("lumatile-api-grade-").toFile()
         try {
@@ -365,11 +447,19 @@ class SchoolApiClientTest {
                 val body = if (req.body.contains("xqm=12")) syntheticXlsx("1") else syntheticXlsx("2")
                 MockResponse(200, listOf("Content-Type" to GradeTaskRepository.XLSX_MIME), body)
             }.use { server ->
+                val parsed = mutableListOf<String>()
                 val client = SchoolApiClient(
                     origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
                     initialJar = seedJar(),
+                    diagnostic = { stage, outcome, _, _, duration ->
+                        if (stage == "parse") {
+                            assertTrue(duration != null && duration in 0L..86_400_000L)
+                            parsed += outcome
+                        }
+                    },
                 )
                 val outcome = client.fetchGradeExport("2025", "12", dir)
+                assertEquals(listOf("retry", "succeeded"), parsed)
                 assertTrue(outcome is ApiOutcome.Success)
                 val exported = (outcome as ApiOutcome.Success).data
                 assertTrue(exported.tempFile.isFile)
@@ -584,12 +674,15 @@ class SchoolApiClientTest {
                 else -> MockResponse(500)
             }
         }.use { server ->
+            val traced = mutableListOf<List<Any?>>()
             val client = SchoolApiClient(
                 origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
                 initialJar = seedJar(),
+                diagnostic = { stage, outcome, error, _, _ -> traced += listOf(stage, outcome, error) },
             )
             val outcome = client.fetchCreditReport()
             assertTrue(outcome is ApiOutcome.Success)
+            assertEquals(listOf(listOf("query", "started", null), listOf("query", "partial", "invalid_response")), traced)
             val warnings = JsonCodec.asList((outcome as ApiOutcome.Success).data["warnings"])!!.joinToString("")
             assertTrue(warnings.contains("部分培养方案节点的课程明细读取失败"))
             assertTrue(warnings.contains("其他课程"))
@@ -603,14 +696,18 @@ class SchoolApiClientTest {
                     listOf("Content-Type" to "text/html;charset=UTF-8"),
                     twoLeafHtml.toByteArray(Charsets.UTF_8),
                 )
-                else -> MockResponse(500)
+                req.body.contains("xfyqjd_id=A") -> MockResponse(503)
+                else -> MockResponse(429)
             }
         }.use { server ->
+            val traced = mutableListOf<List<Any?>>()
             val client = SchoolApiClient(
                 origins = ApiOrigins(server.origin, "http://127.0.0.1:9", allowHttpLoopback = true),
                 initialJar = seedJar(),
+                diagnostic = { stage, outcome, error, status, _ -> traced += listOf(stage, outcome, error, status) },
             )
             assertTrue(client.fetchCreditReport() is ApiOutcome.FallbackToWebView)
+            assertEquals(listOf(listOf("query", "started", null, null), listOf("query", "fallback", "http_error", 503)), traced)
         }
 
         // 学分统计叶子节点遇 HTTP 904 必须触发 FallbackToWebView

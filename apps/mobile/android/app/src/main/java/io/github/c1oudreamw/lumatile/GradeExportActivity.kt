@@ -65,11 +65,12 @@ class GradeExportActivity : AppCompatActivity() {
     private var firstPageLoaded = false
     private var scoreWorkflowStarted = false
     private var workflowTerminal = false
+    private val diagnosticState = GradeExportDiagnosticState()
     private var temporaryFile: File? = null
     private val gradeExportScript by lazy { assets.open("grade-export.js").bufferedReader().use { it.readText() } }
 
     private val accessTimeout = Runnable {
-        if (!firstPageLoaded) fail("SCHOOL_UNREACHABLE", "无法访问教务系统。请检查 aTrust、校园网或服务器状态。")
+        if (!firstPageLoaded) fail("SCHOOL_UNREACHABLE", "无法访问教务系统。请检查 aTrust、校园网或服务器状态。", failure = "timeout")
     }
 
     private val saveDocument = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -82,16 +83,19 @@ class GradeExportActivity : AppCompatActivity() {
         }
         val task = repository.get(taskId)
         if (task == null || !repository.hasArtifact(task)) {
+            AppDiagnostics.record(this, taskId, "grades", "save", "failed", "read_failed", "webview")
             repository.markUnavailable(taskId)
             showTerminalMessage("临时导出文件已不存在，请重新导出。")
             return@registerForActivityResult
         }
         Thread {
+            val started = System.nanoTime()
             try {
                 val copied = contentResolver.openOutputStream(destination, "w")?.use { output ->
                     repository.copyDecryptedArtifactTo(task, output)
                 } ?: throw IOException("系统未提供可写输出流")
                 if (!copied) {
+                    AppDiagnostics.record(this, taskId, "grades", "save", "failed", "read_failed", "webview", durationMs = diagnosticDuration(started))
                     runOnUiThread {
                         repository.markUnavailable(taskId)
                         showTerminalMessage("临时导出文件已不存在，请重新导出。")
@@ -104,8 +108,9 @@ class GradeExportActivity : AppCompatActivity() {
                     // 部分文档提供器不支持持久化授权，当前会话保存仍然有效。
                 }
                 val saved = repository.markSaved(taskId, destination.toString()) ?: task
+                val durationMs = diagnosticDuration(started)
                 runOnUiThread {
-                    emit("artifact_saved", "success", "成绩文件已保存", saved)
+                    emit("artifact_saved", "success", "成绩文件已保存", saved, durationMs = durationMs)
                     cleanupLoginIfNeeded()
                     progressBar.isIndeterminate = false
                     progressBar.progress = 100
@@ -115,9 +120,10 @@ class GradeExportActivity : AppCompatActivity() {
                     actionButton.setOnClickListener { openSavedFile(destination) }
                 }
             } catch (_: IOException) {
+                val durationMs = diagnosticDuration(started)
                 runOnUiThread {
                     statusView.text = "保存文件失败，请检查目标位置后重试。"
-                    emit("error", "artifact_ready", "保存文件失败，请检查目标位置后重试。", code = "SAVE_FAILED")
+                    emit("error", "artifact_ready", "保存文件失败，请检查目标位置后重试。", code = "SAVE_FAILED", durationMs = durationMs)
                     showSaveButton()
                 }
             }
@@ -287,11 +293,15 @@ class GradeExportActivity : AppCompatActivity() {
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (!request.isForMainFrame) return
             if (error.errorCode == ERROR_FAILED_SSL_HANDSHAKE) fail("TLS_ERROR", "安全连接失败，已拒绝绕过证书校验。")
-            else fail("SCHOOL_UNREACHABLE", "无法访问教务系统。请检查 aTrust、校园网或服务器状态。")
+            else fail("SCHOOL_UNREACHABLE", "无法访问教务系统。请检查 aTrust、校园网或服务器状态。",
+                failure = if (error.errorCode == ERROR_TIMEOUT) "timeout" else "network_unavailable")
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-            if (request.isForMainFrame && response.statusCode >= 400) fail("SCHOOL_UNREACHABLE", "教务系统返回 HTTP ${response.statusCode}，请稍后重试。")
+            if (request.isForMainFrame && response.statusCode >= 400) {
+                fail("SCHOOL_UNREACHABLE", "教务系统返回 HTTP ${response.statusCode}，请稍后重试。",
+                    failure = schoolHttpError(response.statusCode), status = response.statusCode)
+            }
         }
 
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
@@ -341,7 +351,7 @@ class GradeExportActivity : AppCompatActivity() {
 
     private fun pollExportResult(deadline: Long) {
         if (workflowTerminal) return
-        if (SystemClock.elapsedRealtime() >= deadline) { fail("QUERY_FAILED", "等待成绩查询或导出响应超时，请检查网络后重试。"); return }
+        if (SystemClock.elapsedRealtime() >= deadline) { fail("QUERY_FAILED", "等待成绩查询或导出响应超时，请检查网络后重试。", failure = "timeout"); return }
         webView.evaluateJavascript("window.__LUMATILE_GRADE_EXPORT__ && window.__LUMATILE_GRADE_EXPORT__[${JSONObject.quote(taskId)}] && window.__LUMATILE_GRADE_EXPORT__[${JSONObject.quote(taskId)}].result") { raw ->
             if (workflowTerminal) return@evaluateJavascript
             if (raw == null || raw == "null" || raw == "undefined") { handler.postDelayed({ pollExportResult(deadline) }, POLL_MS); return@evaluateJavascript }
@@ -368,12 +378,14 @@ class GradeExportActivity : AppCompatActivity() {
         val expression = "window.__LUMATILE_GRADE_EXPORT__[${JSONObject.quote(taskId)}].base64.slice($offset,$end)"
         webView.evaluateJavascript(expression) { raw ->
             try {
-                val base64 = JSONTokener(raw).nextValue() as? String ?: throw IOException("无效分块")
+                val base64 = JSONTokener(raw).nextValue() as? String ?: throw IllegalArgumentException("无效分块")
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
                 FileOutputStream(temporaryFile, true).use { it.write(bytes) }
                 val nextWritten = writtenBytes + bytes.size
                 progress(nextWritten, expectedBytes)
                 readBase64Chunk(end, base64Length, expectedBytes, nextWritten, expectedSha256)
+            } catch (_: IOException) {
+                fail("TRANSFER_FAILED", "Excel 文件分块传输失败，请重新尝试。", failure = "write_failed")
             } catch (_: Exception) {
                 fail("TRANSFER_FAILED", "Excel 文件分块传输失败，请重新尝试。")
             }
@@ -382,33 +394,43 @@ class GradeExportActivity : AppCompatActivity() {
 
     private fun finishTransfer(expectedBytes: Long, writtenBytes: Long, expectedSha256: String) {
         clearJavascriptTask()
-        val file = temporaryFile ?: return fail("TRANSFER_FAILED", "临时文件不存在，请重新尝试。")
+        val file = temporaryFile ?: return fail("TRANSFER_FAILED", "临时文件不存在，请重新尝试。", failure = "read_failed")
         status("validating", "正在校验 XLSX 文件…")
         Thread {
+            var started = System.nanoTime()
+            var failure = "integrity_failed"
             try {
                 if (writtenBytes != expectedBytes || file.length() != expectedBytes) throw IOException("文件长度不一致")
+                failure = "parse_failed"
                 val validation = WorkbookValidator.validate(file)
                 if (!validation.sha256.equals(expectedSha256, ignoreCase = true)) throw IntegrityException()
                 val desiredSemester = if (semester == "3") "1" else "2"
                 if (desiredSemester !in validation.semesters) throw SemesterException(validation.semesters)
+                AppDiagnostics.record(this, taskId, "grades", "parse", "succeeded", channel = "webview", durationMs = diagnosticDuration(started))
                 val displayName = "齐鲁工业大学分项成绩_${academicYear}-${academicYear.toInt() + 1}_第${desiredSemester}学期.xlsx"
+                started = System.nanoTime()
+                failure = "write_failed"
                 val ready = repository.artifactReady(taskId, file, displayName, validation.sha256) ?: throw IOException("任务记录不存在")
+                val durationMs = diagnosticDuration(started)
                 temporaryFile = null
                 runOnUiThread {
                     workflowTerminal = true
                     syncCookiesToVault()
                     SchoolTaskCoordinator.release(taskId)
                     cleanupLoginIfNeeded()
-                    emit("artifact_ready", "artifact_ready", ready.message, ready)
+                    emit("artifact_ready", "artifact_ready", ready.message, ready, durationMs = durationMs)
                     launchSaveDocument(ready)
                 }
             } catch (_: IntegrityException) {
-                runOnUiThread { fail("TRANSFER_INTEGRITY_FAILED", "文件摘要校验失败，已拒绝保存。") }
+                val durationMs = diagnosticDuration(started)
+                runOnUiThread { fail("TRANSFER_INTEGRITY_FAILED", "文件摘要校验失败，已拒绝保存。", durationMs = durationMs) }
             } catch (error: SemesterException) {
                 val actual = error.values.ifEmpty { setOf("未知") }.joinToString("、")
-                runOnUiThread { fail("SEMESTER_MISMATCH", "服务器返回的是第 $actual 学期，与所选学期不一致，已拒绝保存。") }
+                val durationMs = diagnosticDuration(started)
+                runOnUiThread { fail("SEMESTER_MISMATCH", "服务器返回的是第 $actual 学期，与所选学期不一致，已拒绝保存。", durationMs = durationMs) }
             } catch (error: IOException) {
-                runOnUiThread { fail("WORKBOOK_PARSE_FAILED", "Excel 文件校验失败：${error.message}") }
+                val durationMs = diagnosticDuration(started)
+                runOnUiThread { fail("WORKBOOK_PARSE_FAILED", "Excel 文件校验失败：${error.message}", failure = failure, durationMs = durationMs) }
             }
         }.start()
     }
@@ -426,7 +448,12 @@ class GradeExportActivity : AppCompatActivity() {
 
     private fun launchSaveDocument(task: GradeTaskEntity? = null) {
         val current = task ?: repository.get(taskId) ?: return
-        if (!repository.hasArtifact(current)) { repository.markUnavailable(taskId); showTerminalMessage("临时导出文件已不存在，请重新导出。"); return }
+        if (!repository.hasArtifact(current)) {
+            AppDiagnostics.record(this, taskId, "grades", "save", "failed", "read_failed", "webview")
+            repository.markUnavailable(taskId)
+            showTerminalMessage("临时导出文件已不存在，请重新导出。")
+            return
+        }
         statusView.text = "请选择 Excel 文件的保存位置"
         actionButton.visibility = View.GONE
         saveDocument.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -459,7 +486,10 @@ class GradeExportActivity : AppCompatActivity() {
         emit("transfer_progress", "downloading", "正在传输 Excel 文件…", loaded = loaded, total = total)
     }
 
-    private fun fail(code: String, message: String, interrupted: Boolean = false) {
+    private fun fail(
+        code: String, message: String, interrupted: Boolean = false, failure: String? = null,
+        status: Int? = null, durationMs: Long? = null,
+    ) {
         if (workflowTerminal) return
         workflowTerminal = true
         handler.removeCallbacks(accessTimeout)
@@ -469,15 +499,22 @@ class GradeExportActivity : AppCompatActivity() {
         actionButton.text = "关闭并返回"
         actionButton.visibility = View.VISIBLE
         actionButton.setOnClickListener { finish() }
-        emit(if (interrupted) "interrupted" else "error", if (interrupted) "interrupted" else "failed", message, updated, code)
+        emit(if (interrupted) "interrupted" else "error", if (interrupted) "interrupted" else "failed", message, updated, code,
+            failure = failure, status = status, durationMs = durationMs)
         SchoolTaskCoordinator.release(taskId)
         cleanupLoginIfNeeded()
         clearJavascriptTask()
         deleteTemporaryFile()
     }
 
-    private fun emit(type: String, stage: String, message: String, task: GradeTaskEntity? = repository.get(taskId), code: String? = null, loaded: Long? = null, total: Long? = null) {
-        AppDiagnostics.gradeEvent(this, taskId, type, code, "webview")
+    private fun emit(
+        type: String, stage: String, message: String, task: GradeTaskEntity? = repository.get(taskId),
+        code: String? = null, loaded: Long? = null, total: Long? = null,
+        durationMs: Long? = null, failure: String? = null, status: Int? = null,
+    ) {
+        if (diagnosticState.shouldRecord(type, stage)) {
+            AppDiagnostics.gradeEvent(this, taskId, type, code, "webview", durationMs, failure, status)
+        }
         val event = JSObject().apply {
             put("type", type); put("taskId", taskId); put("stage", stage); put("message", message); put("seq", task?.seq ?: 0)
             put("channel", "webview")

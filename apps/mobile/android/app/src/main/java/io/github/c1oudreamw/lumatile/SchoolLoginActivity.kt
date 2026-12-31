@@ -58,7 +58,7 @@ class SchoolLoginActivity : AppCompatActivity() {
 
     private val accessTimeout = Runnable {
         if (!firstPageLoaded) {
-            failAndFinish("无法访问教务系统，请检查 aTrust、校园网或服务器状态。")
+            failAndFinish("无法访问教务系统，请检查 aTrust、校园网或服务器状态。", "timeout")
         }
     }
 
@@ -247,32 +247,33 @@ class SchoolLoginActivity : AppCompatActivity() {
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (!request.isForMainFrame) return
             if (error.errorCode == ERROR_FAILED_SSL_HANDSHAKE) {
-                failAndFinish("安全连接失败，已拒绝绕过证书校验。")
+                failAndFinish("安全连接失败，已拒绝绕过证书校验。", "permission_denied")
             } else {
-                failAndFinish("无法访问教务系统，请检查 aTrust、校园网或服务器状态。")
+                failAndFinish("无法访问教务系统，请检查 aTrust、校园网或服务器状态。",
+                    if (error.errorCode == ERROR_TIMEOUT) "timeout" else "network_unavailable")
             }
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
             if (request.isForMainFrame && response.statusCode >= 400) {
-                failAndFinish("教务系统返回 HTTP ${response.statusCode}，请稍后重试。")
+                failAndFinish("教务系统返回 HTTP ${response.statusCode}，请稍后重试。", schoolHttpError(response.statusCode), response.statusCode)
             }
         }
 
         override fun onReceivedSslError(view: WebView, sslHandler: SslErrorHandler, error: SslError) {
             sslHandler.cancel()
-            failAndFinish("安全连接失败，已拒绝绕过证书校验。")
+            failAndFinish("安全连接失败，已拒绝绕过证书校验。", "permission_denied")
         }
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            failAndFinish("教务登录页面进程已终止，请重试。")
+            failAndFinish("教务登录页面进程已终止，请重试。", "unexpected", interrupted = true)
             return true
         }
     }
 
     private fun handleNavigation(url: String, mainFrame: Boolean): Boolean {
         if (!mainFrame || GradeExportSecurity.isAllowedUrl(url)) return false
-        failAndFinish("页面尝试跳转到未确认的域名（${GradeExportSecurity.blockedHost(url)}），已阻止以保护登录状态。")
+        failAndFinish("页面尝试跳转到未确认的域名（${GradeExportSecurity.blockedHost(url)}），已阻止以保护登录状态。", "permission_denied")
         return true
     }
 
@@ -317,10 +318,10 @@ class SchoolLoginActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun failAndFinish(message: String) {
+    private fun failAndFinish(message: String, code: String, status: Int? = null, interrupted: Boolean = false) {
         if (!completed.get()) {
             handler.removeCallbacks(accessTimeout)
-            completeOnce(LoginOutcome(succeeded = false, errorMessage = message))
+            completeOnce(LoginOutcome(succeeded = false, errorMessage = message), interrupted, code, status)
             setResult(Activity.RESULT_CANCELED)
             finish()
         }
@@ -333,7 +334,7 @@ class SchoolLoginActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun completeOnce(outcome: LoginOutcome, interrupted: Boolean = false) {
+    private fun completeOnce(outcome: LoginOutcome, interrupted: Boolean = false, code: String? = null, status: Int? = null) {
         if (completed.compareAndSet(false, true)) {
             val stage = when {
                 interrupted -> "interrupted"
@@ -341,8 +342,7 @@ class SchoolLoginActivity : AppCompatActivity() {
                 outcome.errorMessage != null -> "failed"
                 else -> "cancelled"
             }
-            taskId?.let { AppDiagnostics.record(this, it, "session", "authentication", stage,
-                if (stage == "failed") "invalid_response" else null, "webview") }
+            taskId?.let { AppDiagnostics.record(this, it, "session", "authentication", stage, code, "webview", status) }
             requestId?.let { SchoolTaskCoordinator.completeLogin(it, outcome) }
         }
     }

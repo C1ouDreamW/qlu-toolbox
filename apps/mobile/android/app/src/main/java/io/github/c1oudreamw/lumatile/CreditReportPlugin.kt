@@ -121,14 +121,10 @@ class CreditReportPlugin : Plugin() {
         }
         when (outcome) {
             is ApiOutcome.Success -> {
-                AppDiagnostics.record(context, taskId, "credits", "collect", "succeeded", channel = "api")
                 try {
-                    val saved = snapshotStore.save(outcome.data)
-                    val captureJson = JSObject(JsonCodec.stringify(saved))
-                    AppDiagnostics.record(context, taskId, "credits", "save", "succeeded", channel = "api")
+                    val captureJson = saveCapture(taskId, "api", outcome.data)
                     activity.runOnUiThread { call.resolve(JSObject().put("capture", captureJson).put("diagnosticTraceId", taskId)) }
                 } catch (_: Exception) {
-                    AppDiagnostics.record(context, taskId, "credits", "save", "failed", "write_failed", "api")
                     activity.runOnUiThread { call.reject("无法保存或解析学业进度数据，请重试") }
                 } finally {
                     if (!keepLogin) clearAllSessionData(vault)
@@ -214,6 +210,7 @@ class CreditReportPlugin : Plugin() {
                     putExtra(SchoolLoginActivity.EXTRA_TITLE, "学校教务系统 · 学分统计登录")
                 })
             } catch (_: Exception) {
+                AppDiagnostics.record(context, taskId, "session", "authentication", "failed", "unexpected", "webview")
                 SchoolTaskCoordinator.completeLogin(requestId, LoginOutcome(false, errorMessage = "无法打开教务登录页面"))
             }
         }
@@ -242,6 +239,7 @@ class CreditReportPlugin : Plugin() {
                     "creditResult",
                 )
             } catch (error: Exception) {
+                AppDiagnostics.record(context, taskId, "credits", "navigate", "failed", "unexpected", "webview")
                 pendingTaskId = null
                 if (!keepLogin) clearAllSessionData(SchoolSessionVault.get(context))
                 SchoolTaskCoordinator.release(taskId)
@@ -290,29 +288,59 @@ class CreditReportPlugin : Plugin() {
         taskId?.let(SchoolTaskCoordinator::release)
         val path = result.data?.getStringExtra(ScheduleImportActivity.EXTRA_FILE_PATH)
         if (result.resultCode != Activity.RESULT_OK || path.isNullOrBlank()) {
+            if (result.resultCode == Activity.RESULT_OK && taskId != null) {
+                AppDiagnostics.record(context, taskId, "credits", "collect", "failed", "invalid_response", "webview")
+            }
             call?.resolve(JSObject().put("capture", JSONObject.NULL))
             return
         }
         val file = File(path)
         if (file.canonicalFile.parentFile != context.cacheDir.canonicalFile || !file.name.startsWith("school-schedule-")) {
+            taskId?.let { AppDiagnostics.record(context, it, "credits", "collect", "failed", "permission_denied", "webview") }
             call?.reject("学分数据路径无效")
             return
         }
         apiExecutor.execute {
+            var failure: String? = "invalid_data"
             try {
                 if (file.length() !in 1..20L * 1024 * 1024) throw IllegalArgumentException("学业进度数据大小无效")
-                val parsed = JsonCodec.parseObject(file.readBytes())
-                // 双通道一致：WebView 采集回传同样经 CreditSnapshotStore 二次校验、脱敏并加密落盘。
-                val saved = snapshotStore.save(parsed)
-                val data = JSObject(JsonCodec.stringify(saved))
-                taskId?.let { AppDiagnostics.record(context, it, "credits", "save", "succeeded", channel = "webview") }
+                failure = "read_failed"
+                val bytes = file.readBytes()
+                failure = "parse_failed"
+                val parsed = JsonCodec.parseObject(bytes)
+                failure = null
+                val data = saveCapture(taskId, "webview", parsed)
                 activity.runOnUiThread { call?.resolve(JSObject().put("capture", data).put("diagnosticTraceId", taskId)) }
             } catch (error: Exception) {
-                taskId?.let { AppDiagnostics.record(context, it, "credits", "save", "failed", "write_failed", "webview") }
+                if (taskId != null && failure != null) {
+                    AppDiagnostics.record(context, taskId, "credits", "collect", "failed", failure, "webview")
+                }
                 activity.runOnUiThread { call?.reject(error.message ?: "读取学业进度数据失败") }
             } finally {
                 file.delete()
             }
         }
+    }
+
+    private fun saveCapture(taskId: String?, channel: String, capture: Map<String, Any?>): JSObject {
+        var saveStarted: Long? = null
+        val saved = try {
+            snapshotStore.save(capture) { clean ->
+                val outcome = creditCollectionOutcome(clean["warnings"])
+                taskId?.let { AppDiagnostics.record(context, it, "credits", "collect", outcome,
+                    if (outcome == "partial") "invalid_response" else null, channel) }
+                saveStarted = System.nanoTime()
+            }
+        } catch (error: Exception) {
+            if (taskId != null) {
+                val started = saveStarted
+                if (started == null) AppDiagnostics.record(context, taskId, "credits", "collect", "failed", "invalid_data", channel)
+                else AppDiagnostics.record(context, taskId, "credits", "save", "failed", "write_failed", channel, durationMs = diagnosticDuration(started))
+            }
+            throw error
+        }
+        taskId?.let { AppDiagnostics.record(context, it, "credits", "save", "succeeded", channel = channel,
+            durationMs = saveStarted?.let { start -> diagnosticDuration(start) }) }
+        return JSObject(JsonCodec.stringify(saved))
     }
 }

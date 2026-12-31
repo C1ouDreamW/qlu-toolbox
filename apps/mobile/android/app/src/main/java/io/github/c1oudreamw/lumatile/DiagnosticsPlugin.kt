@@ -31,36 +31,48 @@ internal object AppDiagnostics {
     fun record(
         context: Context, trace: String, module: String, stage: String, outcome: String,
         code: String? = null, channel: String? = null, status: Int? = null, retry: Int? = null,
-        runtime: String? = null,
+        runtime: String? = null, durationMs: Long? = null,
     ) {
         try {
-            store(context).record(DiagnosticEvent.record(trace, module, stage, outcome, code, channel, status, retry, runtime))
+            store(context).record(DiagnosticEvent.record(trace, module, stage, outcome, code, channel, status, retry, runtime, durationMs))
         } catch (_: IOException) { } catch (_: SecurityException) { }
     }
 
-    fun schoolApi(context: Context, trace: String, module: String): (String, String, String?, Int?) -> Unit =
-        { stage, outcome, code, status ->
+    fun schoolApi(context: Context, trace: String, module: String): SchoolDiagnostic =
+        { stage, outcome, code, status, durationMs ->
             record(context, trace, if (stage == "renewal") "session" else module, stage, outcome, code, "api", status,
-                retry = if (outcome == "retry") 1 else null)
+                retry = if (outcome == "retry") 1 else null, durationMs = durationMs)
         }
 
-    fun gradeEvent(context: Context, trace: String, type: String, code: String?, channel: String?) {
+    fun gradeEvent(
+        context: Context, trace: String, type: String, code: String?, channel: String?,
+        durationMs: Long? = null, failure: String? = null, status: Int? = null,
+    ) {
         when (type) {
-            "artifact_ready" -> record(context, trace, "grades", "export", "succeeded", channel = channel)
-            "artifact_saved" -> record(context, trace, "grades", "save", "succeeded", channel = channel)
+            "artifact_ready" -> record(context, trace, "grades", "export", "succeeded", channel = channel, durationMs = durationMs)
+            "artifact_saved" -> record(context, trace, "grades", "save", "succeeded", channel = channel, durationMs = durationMs)
             "save_cancelled" -> record(context, trace, "grades", "save", "cancelled", channel = channel)
             "cancelled" -> record(context, trace, "grades", "export", "cancelled", channel = channel)
             "interrupted" -> record(context, trace, "grades", "export", "interrupted", channel = channel)
             "error" -> {
-                val diagnosticCode = when (code) {
+                val diagnosticCode = failure ?: when (code) {
                     "SAVE_FAILED" -> "write_failed"
                     "SESSION_EXPIRED" -> "session_expired"
                     "NETWORK_ERROR", "SCHOOL_UNREACHABLE" -> "network_unavailable"
+                    "EXPORT_HTTP_ERROR" -> "http_error"
+                    "TRANSFER_INTEGRITY_FAILED" -> "integrity_failed"
+                    "WORKBOOK_PARSE_FAILED" -> "parse_failed"
+                    "SEMESTER_MISMATCH", "INVALID_ARGS" -> "invalid_data"
+                    "LAUNCH_FAILED" -> "unexpected"
                     "NAVIGATION_BLOCKED", "TLS_ERROR" -> "permission_denied"
                     else -> "invalid_response"
                 }
-                record(context, trace, "grades", if (code == "SAVE_FAILED") "save" else "export",
-                    "failed", diagnosticCode, channel)
+                val stage = when {
+                    code == "SAVE_FAILED" || diagnosticCode == "write_failed" -> "save"
+                    code in listOf("TRANSFER_INTEGRITY_FAILED", "WORKBOOK_PARSE_FAILED", "SEMESTER_MISMATCH") -> "parse"
+                    else -> "export"
+                }
+                record(context, trace, "grades", stage, "failed", diagnosticCode, channel, status, durationMs = durationMs)
             }
         }
     }

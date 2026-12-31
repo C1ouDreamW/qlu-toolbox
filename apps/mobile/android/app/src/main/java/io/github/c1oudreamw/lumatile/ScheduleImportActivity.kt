@@ -58,8 +58,8 @@ class ScheduleImportActivity : AppCompatActivity() {
     private var pageLoaded = false
     private var transferStarted = false
     private var polling = false
-    private val captureTimeout = Runnable { fail("$toolName 超时，请关闭后重新尝试。") }
-    private val transferTimeout = Runnable { fail("接收数据超时，请检查网络后重新尝试。") }
+    private val captureTimeout = Runnable { fail("$toolName 超时，请关闭后重新尝试。", "timeout") }
+    private val transferTimeout = Runnable { fail("接收数据超时，请检查网络后重新尝试。", "timeout") }
     private var completed = false
     private var diagnosticClosed = false
     private var resultDelivered = false
@@ -221,12 +221,16 @@ class ScheduleImportActivity : AppCompatActivity() {
             if (request.isForMainFrame) {
                 val tlsFailed = error.errorCode == ERROR_FAILED_SSL_HANDSHAKE
                 fail(if (tlsFailed) "安全连接失败，已拒绝绕过证书校验。" else SCHOOL_NETWORK_MESSAGE,
-                    if (tlsFailed) "permission_denied" else "network_unavailable")
+                    when {
+                        tlsFailed -> "permission_denied"
+                        error.errorCode == ERROR_TIMEOUT -> "timeout"
+                        else -> "network_unavailable"
+                    })
             }
         }
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
             if (request.isForMainFrame && response.statusCode >= 400) {
-                fail("教务系统返回 HTTP ${response.statusCode}，请稍后重试。", "http_error", response.statusCode)
+                fail("教务系统返回 HTTP ${response.statusCode}，请稍后重试。", schoolHttpError(response.statusCode), response.statusCode)
             }
         }
         override fun onReceivedSslError(view: WebView, sslHandler: SslErrorHandler, error: SslError) {
@@ -234,7 +238,7 @@ class ScheduleImportActivity : AppCompatActivity() {
         }
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
             taskId?.let { AppDiagnostics.record(this@ScheduleImportActivity, it, "runtime", "render", "exception", "unexpected", "webview", runtime = "native") }
-            fail("教务页面进程已终止，请重新导入。"); return true
+            fail("教务页面进程已终止，请重新导入。", interrupted = true); return true
         }
     }
 
@@ -243,7 +247,7 @@ class ScheduleImportActivity : AppCompatActivity() {
             fail("统计过程中页面发生跳转，请关闭后重新登录统计。"); return true
         }
         if (!mainFrame || GradeExportSecurity.isAllowedUrl(url)) return false
-        fail("页面尝试跳转到未确认的域名（${GradeExportSecurity.blockedHost(url)}），已阻止。")
+        fail("页面尝试跳转到未确认的域名（${GradeExportSecurity.blockedHost(url)}），已阻止。", "permission_denied")
         return true
     }
 
@@ -273,7 +277,7 @@ class ScheduleImportActivity : AppCompatActivity() {
         webView.evaluateJavascript("Boolean(document.querySelectorAll('li[fxfyqjd_id], li[xfyqjd_id], div.title[xfyqjd_id]').length > 0)") { ready ->
             if (completed) return@evaluateJavascript
             if (ready == "true") installExportInterceptor()
-            else if (attempt >= 60) fail("学业情况页面培养方案树未加载，请检查网络后重试。")
+            else if (attempt >= 60) fail("学业情况页面培养方案树未加载，请检查网络后重试。", "timeout")
             else handler.postDelayed({ waitForAcademicProgressTree(attempt + 1) }, 500L)
         }
     }
@@ -366,19 +370,27 @@ class ScheduleImportActivity : AppCompatActivity() {
                 val bytes = Base64.decode(JSONTokener(raw).nextValue() as String, Base64.DEFAULT)
                 FileOutputStream(temporaryFile, true).use { it.write(bytes) }
                 readChunk(end, base64Length, expectedBytes, writtenBytes + bytes.size, expectedSha256)
-            } catch (_: Exception) { fail("数据传输失败，请重新尝试。") }
+            } catch (_: IOException) { fail("数据传输失败，请重新尝试。", "write_failed") }
+            catch (_: Exception) { fail("数据传输失败，请重新尝试。", "invalid_response") }
         }
     }
 
     private fun finishTransfer(expectedBytes: Long, writtenBytes: Long, expectedSha256: String) {
-        val file = temporaryFile ?: return fail("临时文件不存在，请重新尝试。")
+        val file = temporaryFile ?: return fail("临时文件不存在，请重新尝试。", "read_failed")
         Thread {
+            var failure = "integrity_failed"
             try {
                 if (writtenBytes != expectedBytes || file.length() != expectedBytes) throw IOException("文件长度不一致")
+                failure = "read_failed"
                 val digest = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+                failure = "integrity_failed"
                 if (!digest.equals(expectedSha256, true)) throw IOException("文件摘要不一致")
+                failure = "read_failed"
                 if (creditMode) {
-                    val data = JsonCodec.parseObject(file.readBytes())
+                    val bytes = file.readBytes()
+                    failure = "parse_failed"
+                    val data = JsonCodec.parseObject(bytes)
+                    failure = "invalid_data"
                     if (JsonCodec.asLongOrNull(data["schemaVersion"]) != 2L ||
                         JsonCodec.asList(data["nodes"]).isNullOrEmpty()
                     ) {
@@ -387,6 +399,7 @@ class ScheduleImportActivity : AppCompatActivity() {
                 } else {
                     val header = ByteArray(4)
                     file.inputStream().use { java.io.DataInputStream(it).readFully(header) }
+                    failure = "invalid_response"
                     if (!header.contentEquals(XLS_MAGIC) && !header.contentEquals(XLSX_MAGIC)) {
                         throw IOException("响应不是 Excel 文件")
                     }
@@ -400,7 +413,7 @@ class ScheduleImportActivity : AppCompatActivity() {
                     setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_FILE_PATH, file.absolutePath).putExtra(EXTRA_FILE_NAME, if (creditMode) "学分修读情况.json" else "教务课表.xls"))
                     finish()
                 }
-            } catch (error: Exception) { runOnUiThread { fail("数据校验失败：${error.message}") } }
+            } catch (error: Exception) { runOnUiThread { fail("数据校验失败：${error.message}", failure) } }
         }.start()
     }
 
@@ -439,7 +452,7 @@ class ScheduleImportActivity : AppCompatActivity() {
         if (interrupted) {
             diagnostic("interrupted")
         } else {
-            diagnostic("failed", code, status?.takeIf { it in 100..599 || it == 901 || it == 904 })
+            diagnostic("failed", code, status)
         }
         handler.removeCallbacksAndMessages(null)
         cleanupLoginIfNeeded()
@@ -452,7 +465,6 @@ class ScheduleImportActivity : AppCompatActivity() {
     private fun cancelAndFinish() {
         if (!completed) {
             diagnostic("cancelled")
-            diagnosticClosed = true
         }
         cleanupLoginIfNeeded()
         setResult(Activity.RESULT_CANCELED)
@@ -461,7 +473,7 @@ class ScheduleImportActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        if (!completed && !diagnosticClosed) diagnostic("interrupted")
+        if (!completed) diagnostic("interrupted")
         if (!resultDelivered) {
             temporaryFile?.delete()
             cleanupLoginIfNeeded()
@@ -472,6 +484,8 @@ class ScheduleImportActivity : AppCompatActivity() {
     }
 
     private fun diagnostic(outcome: String, code: String? = null, status: Int? = null) {
+        if (diagnosticClosed) return
+        diagnosticClosed = true
         val module = if (creditMode) "credits" else "schedule"
         taskId?.let { AppDiagnostics.record(this, it, module, "collect", outcome, code, "webview", status) }
     }

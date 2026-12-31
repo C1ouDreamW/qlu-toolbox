@@ -313,6 +313,7 @@ class SchedulePlugin : Plugin() {
                     putExtra(SchoolLoginActivity.EXTRA_TITLE, "学校教务系统 · 课表登录")
                 })
             } catch (_: Exception) {
+                AppDiagnostics.record(context, taskId, "session", "authentication", "failed", "unexpected", "webview")
                 SchoolTaskCoordinator.completeLogin(requestId, LoginOutcome(false, errorMessage = "无法打开教务登录页面"))
             }
         }
@@ -388,24 +389,39 @@ class SchedulePlugin : Plugin() {
         pendingSchoolTaskId = null
         if (!keepLogin) clearAllSessionData(SchoolSessionVault.get(context))
         taskId?.let(SchoolTaskCoordinator::release)
-        if (call == null) return
+        if (call == null) {
+            if (result.resultCode == Activity.RESULT_OK && taskId != null) {
+                AppDiagnostics.record(context, taskId, "schedule", "collect", "interrupted", channel = "webview")
+            }
+            return
+        }
         val path = result.data?.getStringExtra(ScheduleImportActivity.EXTRA_FILE_PATH)
         if (result.resultCode != Activity.RESULT_OK || path.isNullOrBlank()) {
+            if (result.resultCode == Activity.RESULT_OK && taskId != null) {
+                AppDiagnostics.record(context, taskId, "schedule", "collect", "failed", "invalid_response", "webview")
+            }
             call.resolve(JSObject().apply { put("source", JSONObject.NULL) })
             return
         }
         val file = File(path)
         if (file.canonicalFile.parentFile != context.cacheDir.canonicalFile || !file.name.startsWith("school-schedule-")) {
+            taskId?.let { AppDiagnostics.record(context, it, "schedule", "collect", "failed", "permission_denied", "webview") }
             call.reject("课表数据路径无效")
             return
         }
         executor.execute {
+            var failure = "invalid_data"
             try {
                 val source = if (result.data?.getStringExtra(ScheduleImportActivity.EXTRA_SOURCE_KIND) == ScheduleImportActivity.SOURCE_QLU_DOM) {
                     if (file.length() <= 0 || file.length() > MAX_BACKUP_BYTES) throw IOException("网页课表数据为空或超过安全限制")
-                    val dom = JSONObject(file.readText(Charsets.UTF_8))
+                    failure = "read_failed"
+                    val text = file.readText(Charsets.UTF_8)
+                    failure = "parse_failed"
+                    val dom = JSONObject(text)
+                    failure = "invalid_data"
                     val records = dom.optJSONArray("records") ?: throw IOException("网页课表缺少课程记录")
                     if (records.length() < 1 || records.length() > MAX_ROWS || dom.optInt("candidateCount") != records.length()) {
+                        if (records.length() == 0) failure = "empty_result"
                         throw IOException("网页课表课程记录数量无效")
                     }
                     JSObject().apply {
@@ -414,7 +430,9 @@ class SchedulePlugin : Plugin() {
                         put("dom", dom)
                     }
                 } else {
+                    failure = "read_failed"
                     val bytes = file.readBytes()
+                    failure = "parse_failed"
                     val rows = when {
                         bytes.startsWith(XLS_MAGIC) -> readXlsRows(bytes)
                         bytes.startsWith(XLSX_MAGIC) -> WorkbookValidator.readRows(file)
@@ -432,7 +450,7 @@ class SchedulePlugin : Plugin() {
                 }
                 activity.runOnUiThread { call.resolve(JSObject().apply { put("source", source) }) }
             } catch (error: Exception) {
-                taskId?.let { AppDiagnostics.record(context, it, "schedule", "collect", "failed", "invalid_response", "webview") }
+                taskId?.let { AppDiagnostics.record(context, it, "schedule", "collect", "failed", failure, "webview") }
                 activity.runOnUiThread { call.reject(error.message ?: "无法读取教务课表") }
             } finally { file.delete() }
         }

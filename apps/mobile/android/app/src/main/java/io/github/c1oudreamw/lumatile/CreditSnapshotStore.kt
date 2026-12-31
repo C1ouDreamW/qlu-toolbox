@@ -14,8 +14,9 @@ internal class CreditSnapshotStore(
     private val file: File,
     private val crypto: LocalCrypto,
 ) {
-    fun save(raw: Map<String, Any?>): Map<String, Any?> {
+    fun save(raw: Map<String, Any?>, onValidated: (Map<String, Any?>) -> Unit = {}): Map<String, Any?> {
         val clean = sanitizeCapture(raw)
+        onValidated(clean)
         val plaintext = JsonCodec.stringify(clean).toByteArray(Charsets.UTF_8)
         val encrypted = crypto.encrypt(PURPOSE, plaintext)
         LocalCrypto.atomicWrite(file, encrypted)

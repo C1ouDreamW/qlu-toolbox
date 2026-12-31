@@ -7,6 +7,36 @@ import java.time.format.DateTimeParseException
 import java.util.UUID
 
 internal data class DiagnosticLine(val time: Instant, val trace: String, val important: Boolean, val json: String)
+internal typealias SchoolDiagnostic = (String, String, String?, Int?, Long?) -> Unit
+
+internal fun diagnosticDuration(startNanos: Long, nowNanos: Long = System.nanoTime()): Long =
+    ((nowNanos - startNanos) / 1_000_000).coerceIn(0L, 86_400_000L)
+
+internal fun schoolHttpError(status: Int): String = when (status) {
+    901 -> "session_expired"
+    429, 904 -> "rate_limited"
+    else -> "http_error"
+}
+
+internal fun creditCollectionOutcome(warnings: Any?): String =
+    if (JsonCodec.asList(warnings).isNullOrEmpty()) "succeeded" else "partial"
+
+/** 导出结果只记一次。页面销毁不一定产生中断事件，后续另存操作仍可重试。 */
+internal class GradeExportDiagnosticState {
+    private var exportReported = false
+
+    fun shouldRecord(type: String, stage: String): Boolean {
+        val terminal = when (type) {
+            "artifact_ready", "interrupted", "cancelled" -> true
+            "error" -> stage == "failed"
+            else -> false
+        }
+        if (!terminal) return true
+        if (exportReported) return false
+        exportReported = true
+        return true
+    }
+}
 
 internal object DiagnosticEvent {
     val ranges = setOf(1, 24, 72, 168)
@@ -40,6 +70,7 @@ internal object DiagnosticEvent {
     fun record(
         trace: String, module: String, stage: String, outcome: String, code: String? = null,
         channel: String? = null, status: Int? = null, retry: Int? = null, runtime: String? = null,
+        durationMs: Long? = null,
     ): Map<String, Any?> = buildMap {
         put("traceId", trace)
         put("module", module)
@@ -52,7 +83,8 @@ internal object DiagnosticEvent {
         })
         if (code != null) put("errorCode", code)
         if (channel != null) put("channel", channel)
-        if (status != null) put("httpStatus", status)
+        if (status != null && (status in 100..599 || status == 901 || status == 904)) put("httpStatus", status)
+        if (durationMs != null) put("durationMs", durationMs)
         if (retry != null) put("retryCount", retry)
         if (runtime != null) put("environment", mapOf("runtime" to runtime))
     }

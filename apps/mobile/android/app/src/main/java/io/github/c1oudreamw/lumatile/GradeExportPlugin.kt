@@ -131,17 +131,18 @@ class GradeExportPlugin : Plugin() {
         when (outcome) {
             is ApiOutcome.Success -> {
                 val exported = outcome.data
+                val started = System.nanoTime()
                 try {
                     val ready = repository.artifactReady(taskId, exported.tempFile, exported.displayName, exported.sha256)
                     if (ready != null) {
-                        emit("artifact_ready", ready, ready.message, channel = "api", step = 3, totalSteps = 3)
+                        emit("artifact_ready", ready, ready.message, channel = "api", step = 3, totalSteps = 3, durationMs = diagnosticDuration(started))
                     } else {
                         val failed = repository.fail(taskId, "SAVE_FAILED", "保存临时成绩文件失败")
-                        failed?.let { emit("error", it, it.message, code = "SAVE_FAILED", channel = "api") }
+                        failed?.let { emit("error", it, it.message, code = "SAVE_FAILED", channel = "api", durationMs = diagnosticDuration(started)) }
                     }
                 } catch (_: Exception) {
                     val failed = repository.fail(taskId, "SAVE_FAILED", "加密保存临时成绩文件失败，请重试")
-                    failed?.let { emit("error", it, it.message, code = "SAVE_FAILED", channel = "api") }
+                    failed?.let { emit("error", it, it.message, code = "SAVE_FAILED", channel = "api", durationMs = diagnosticDuration(started)) }
                 } finally {
                     exported.tempFile.delete()
                     if (!keepLogin) clearAllSessionData(vault)
@@ -177,7 +178,7 @@ class GradeExportPlugin : Plugin() {
             is ApiOutcome.Cancelled -> finishGradeCancelled(taskId, keepLogin, "api")
             is ApiOutcome.Failed -> {
                 val failed = repository.fail(taskId, outcome.code, outcome.message)
-                failed?.let { emit("error", it, it.message, code = outcome.code, channel = "api") }
+                failed?.let { emit("error", it, it.message, code = outcome.code, channel = "api", diagnosed = true) }
                 if (!keepLogin) clearAllSessionData(vault)
                 SchoolTaskCoordinator.release(taskId)
             }
@@ -205,7 +206,7 @@ class GradeExportPlugin : Plugin() {
             if (!loginOutcome.succeeded) {
                 val message = loginOutcome.errorMessage ?: "教务登录失败"
                 val failed = repository.fail(taskId, "LOGIN_FAILED", message)
-                failed?.let { emit("error", it, it.message, code = "LOGIN_FAILED", channel = "api") }
+                failed?.let { emit("error", it, it.message, code = "LOGIN_FAILED", channel = "api", diagnosed = true) }
                 if (!keepLogin) clearAllSessionData(vault)
                 SchoolTaskCoordinator.release(taskId)
                 return@registerLoginCallback
@@ -238,6 +239,7 @@ class GradeExportPlugin : Plugin() {
                     putExtra(SchoolLoginActivity.EXTRA_VAULT_EPOCH, vaultEpoch)
                 })
             } catch (_: Exception) {
+                AppDiagnostics.record(context, taskId, "session", "authentication", "failed", "unexpected", "webview")
                 SchoolTaskCoordinator.completeLogin(requestId, LoginOutcome(false, errorMessage = "无法打开教务登录页面"))
             }
         }
@@ -330,6 +332,7 @@ class GradeExportPlugin : Plugin() {
 
     private fun startSave(call: PluginCall, task: GradeTaskEntity) {
         if (!repository.hasArtifact(task)) {
+            AppDiagnostics.record(context, task.taskId, "grades", "save", "failed", "read_failed")
             repository.markUnavailable(task.taskId)
             call.reject("ARTIFACT_UNAVAILABLE")
             return
@@ -353,13 +356,19 @@ class GradeExportPlugin : Plugin() {
             call.resolve(JSObject().apply { put("savedArtifact", JSONObject.NULL) })
             return
         }
-        if (task == null || !repository.hasArtifact(task)) { call.reject("ARTIFACT_UNAVAILABLE"); return }
+        if (task == null || !repository.hasArtifact(task)) {
+            AppDiagnostics.record(context, taskId, "grades", "save", "failed", "read_failed")
+            call.reject("ARTIFACT_UNAVAILABLE")
+            return
+        }
         workbookExecutor.execute {
+            val started = System.nanoTime()
             try {
                 val copied = context.contentResolver.openOutputStream(destination, "w")?.use { output ->
                     repository.copyDecryptedArtifactTo(task, output)
                 } ?: throw IOException("系统未提供可写输出流")
                 if (!copied) {
+                    AppDiagnostics.record(context, taskId, "grades", "save", "failed", "read_failed", durationMs = diagnosticDuration(started))
                     repository.markUnavailable(taskId)
                     activity.runOnUiThread { call.reject("ARTIFACT_UNAVAILABLE") }
                     return@execute
@@ -368,12 +377,12 @@ class GradeExportPlugin : Plugin() {
                     context.contentResolver.takePersistableUriPermission(destination, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 } catch (_: SecurityException) { }
                 val saved = repository.markSaved(taskId, destination.toString()) ?: task
-                emit("artifact_saved", saved, "成绩文件已保存")
+                emit("artifact_saved", saved, "成绩文件已保存", durationMs = diagnosticDuration(started))
                 activity.runOnUiThread {
                     call.resolve(JSObject().apply { put("savedArtifact", saved.toJsObject().getJSONObject("savedArtifact")) })
                 }
             } catch (_: IOException) {
-                AppDiagnostics.record(context, taskId, "grades", "save", "failed", "write_failed")
+                AppDiagnostics.record(context, taskId, "grades", "save", "failed", "write_failed", durationMs = diagnosticDuration(started))
                 activity.runOnUiThread { call.reject("保存文件失败，请检查目标位置后重试") }
             }
         }
@@ -552,8 +561,10 @@ class GradeExportPlugin : Plugin() {
         channel: String? = null,
         step: Int? = null,
         totalSteps: Int? = null,
+        durationMs: Long? = null,
+        diagnosed: Boolean = false,
     ) {
-        AppDiagnostics.gradeEvent(context, task.taskId, type, code, channel)
+        if (!diagnosed) AppDiagnostics.gradeEvent(context, task.taskId, type, code, channel, durationMs)
         GradeExportCoordinator.emit(JSObject().apply {
             put("type", type); put("seq", task.seq); put("taskId", task.taskId); put("stage", task.stage); put("message", message)
             if (code != null) put("code", code)

@@ -13,6 +13,38 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class DiagnosticsStoreTest {
+    @Test fun recordsTheFirstExportOutcomeEvenIfTheActivityHasClosedAndKeepsSaveRetries() {
+        for (terminal in listOf("cancelled", "interrupted", "error")) {
+            val state = GradeExportDiagnosticState()
+            assertTrue(state.shouldRecord(terminal, if (terminal == "error") "failed" else terminal))
+            assertFalse(state.shouldRecord("artifact_ready", "artifact_ready"))
+        }
+        val completed = GradeExportDiagnosticState()
+        assertTrue(completed.shouldRecord("status", "validating"))
+        // 任务先完成，页面销毁时没有发出中断；迟到的成功回调仍是首次终态。
+        assertTrue(completed.shouldRecord("artifact_ready", "artifact_ready"))
+        assertFalse(completed.shouldRecord("artifact_ready", "artifact_ready"))
+        assertTrue(completed.shouldRecord("error", "artifact_ready"))
+        assertTrue(completed.shouldRecord("save_cancelled", "artifact_ready"))
+        assertTrue(completed.shouldRecord("artifact_saved", "success"))
+    }
+
+    @Test fun limitsMonotonicDurationsAndRecordsOnlyCreditWarningPresence() {
+        assertEquals(0L, diagnosticDuration(10L, 0L))
+        assertEquals(12L, diagnosticDuration(5_000L, 12_345_678L))
+        assertEquals(86_400_000L, diagnosticDuration(0L, Long.MAX_VALUE))
+        assertEquals("succeeded", creditCollectionOutcome(emptyList<String>()))
+        for (channel in listOf("api", "webview")) {
+            val outcome = creditCollectionOutcome(listOf("SyntheticSensitiveWarning"))
+            val fields = DiagnosticEvent.record(DiagnosticEvent.trace(), "credits", "collect", outcome, "invalid_response", channel, durationMs = 12L)
+            assertEquals("partial", fields["event"])
+            assertEquals("warn", fields["level"])
+            val json = checkNotNull(DiagnosticEvent.encode(fields, Instant.EPOCH)).json
+            assertFalse(json.contains("SyntheticSensitiveWarning"))
+            assertTrue(json.contains("\"durationMs\":12"))
+        }
+    }
+
     @get:Rule val temporary = TemporaryFolder()
     private val time = Instant.parse("2026-12-31T08:00:02Z")
 

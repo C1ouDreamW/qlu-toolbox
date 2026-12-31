@@ -87,7 +87,7 @@ internal class SchoolApiClient(
     private val cancelHandle: CancelHandle = CancelHandle(),
     private val nowProvider: () -> Long = { Instant.now().epochSecond },
     private val millisProvider: () -> Long = { System.currentTimeMillis() },
-    private val diagnostic: (String, String, String?, Int?) -> Unit = { _, _, _, _ -> },
+    private val diagnostic: SchoolDiagnostic = { _, _, _, _, _ -> },
 ) {
     private val jar: CookieJar = initialJar?.copy() ?: vault?.load(nowProvider()) ?: CookieJar()
     private var renewAttempted = false
@@ -147,7 +147,7 @@ internal class SchoolApiClient(
         val raw = try {
             JsonCodec.parseObject(resp.body)
         } catch (_: IOException) {
-            throw RequestError.Protocol("课表接口返回非 JSON 数据")
+            throw RequestError.Protocol("课表接口返回非 JSON 数据", "parse_failed")
         }
         val kbList = JsonCodec.asList(raw["kbList"])
             ?: throw RequestError.Protocol("课表接口响应缺少 kbList")
@@ -222,22 +222,34 @@ internal class SchoolApiClient(
                 throw RequestError.Protocol("导出接口未返回受支持的 XLSX 文件")
             }
             if (!tempDir.exists() && !tempDir.mkdirs()) {
-                throw RequestError.Transport("无法创建临时缓存目录")
+                throw RequestError.Transport("无法创建临时缓存目录", "write_failed")
             }
-            val tempFile = File.createTempFile("grade-api-", ".xlsx", tempDir)
+            val tempFile = try {
+                File.createTempFile("grade-api-", ".xlsx", tempDir)
+            } catch (_: IOException) {
+                return@execute ApiOutcome.Failed("保存临时成绩文件失败", "SAVE_FAILED")
+            }
             var keepTemp = false
             try {
-                tempFile.writeBytes(resp.body)
+                try {
+                    tempFile.writeBytes(resp.body)
+                } catch (_: IOException) {
+                    return@execute ApiOutcome.Failed("保存临时成绩文件失败", "SAVE_FAILED")
+                }
+                val started = System.nanoTime()
                 val validation = try {
                     WorkbookValidator.validate(tempFile)
                 } catch (error: IOException) {
-                    throw RequestError.Protocol(error.message ?: "Excel 文件校验失败")
+                    diagnostic("parse", "failed", "parse_failed", null, diagnosticDuration(started))
+                    throw RequestError.Protocol(error.message ?: "Excel 文件校验失败", "parse_failed")
                 }
                 val desiredSemester = termNum.toString()
                 if (desiredSemester !in validation.semesters) {
+                    diagnostic("parse", if (idx == 0) "retry" else "failed", "invalid_data", null, diagnosticDuration(started))
                     if (idx == 0) continue
-                    throw RequestError.Protocol("导出的成绩文件学期与所选学期不一致")
+                    throw RequestError.Protocol("导出的成绩文件学期与所选学期不一致", "invalid_data")
                 }
+                diagnostic("parse", "succeeded", null, null, diagnosticDuration(started))
                 val displayName = "齐鲁工业大学分项成绩_$xnm-${xnm.toInt() + 1}_第${desiredSemester}学期.xlsx"
                 keepTemp = true
                 onProgress(ProgressUpdate("artifact_ready", "成绩文件已导出，正在准备保存…", 3, totalSteps))
@@ -287,6 +299,7 @@ internal class SchoolApiClient(
         val nodeCourses = LinkedHashMap<String, List<Map<String, Any?>>>()
         var leafSucceeded = 0
         var leafFailed = 0
+        var firstLeafFailure: RequestError? = null
         val kcxxUrl = url(ACADEMIC_PROGRESS_KCXX_PATH)
         val fkcxxUrl = url(ACADEMIC_PROGRESS_FKCXX_PATH)
 
@@ -319,13 +332,15 @@ internal class SchoolApiClient(
                 throw error
             } catch (error: RequestError.DisallowedRedirect) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                if (leafFailed == 0) firstLeafFailure = error as? RequestError
                 leafFailed++
             }
         }
 
         if (leafNodes.isNotEmpty() && leafSucceeded == 0) {
-            throw RequestError.Protocol("所有培养方案课程节点均读取失败")
+            throw RequestError.Protocol("所有培养方案课程节点均读取失败",
+                firstLeafFailure?.diagnosticCode ?: "invalid_response", firstLeafFailure?.status)
         }
         if (leafFailed > 0) {
             warnings.add("部分培养方案节点的课程明细读取失败（共 $leafFailed 个），结果可能不完整。")
@@ -420,7 +435,7 @@ internal class SchoolApiClient(
         val sanitized = try {
             CreditSnapshotStore.sanitizeCapture(rawCapture)
         } catch (error: IOException) {
-            throw RequestError.Protocol(error.message ?: "学业进度数据校验失败")
+            throw RequestError.Protocol(error.message ?: "学业进度数据校验失败", "invalid_data")
         }
         ApiOutcome.Success(sanitized)
     }
@@ -436,33 +451,52 @@ internal class SchoolApiClient(
         return try {
             JsonCodec.parseArray(resp.body)
         } catch (_: IOException) {
-            throw RequestError.Protocol("教务课程列表响应格式异常")
+            throw RequestError.Protocol("教务课程列表响应格式异常", "parse_failed")
         }
     }
 
     private fun <T> execute(block: () -> ApiOutcome<T>): ApiOutcome<T> {
-        diagnostic("query", "started", null, null)
+        diagnostic("query", "started", null, null, null)
+        val started = System.nanoTime()
+        fun finish(outcome: String, code: String? = null, status: Int? = null) =
+            diagnostic("query", outcome, code, status, diagnosticDuration(started))
         return try {
             val outcome = block()
             persistJar()
+            when (outcome) {
+                is ApiOutcome.Success -> {
+                    val warnings = (outcome.data as? Map<*, *>)?.get("warnings")
+                    if (creditCollectionOutcome(warnings) == "partial") finish("partial", "invalid_response")
+                    else finish("succeeded")
+                }
+                is ApiOutcome.Failed -> finish("failed", when (outcome.code) {
+                    "EMPTY_SCHEDULE" -> "empty_result"
+                    "INVALID_ARGS" -> "invalid_data"
+                    "SAVE_FAILED" -> "write_failed"
+                    else -> "unexpected"
+                })
+                is ApiOutcome.Cancelled -> finish("cancelled")
+                is ApiOutcome.NeedsLogin -> finish("fallback", "session_expired")
+                is ApiOutcome.FallbackToWebView -> finish("fallback", "invalid_response")
+            }
             outcome
         } catch (_: RequestError.Cancelled) {
-            diagnostic("query", "cancelled", null, null)
+            finish("cancelled")
             ApiOutcome.Cancelled
-        } catch (_: RequestError.SessionExpired) {
-            diagnostic("query", "fallback", "session_expired", null)
+        } catch (error: RequestError.SessionExpired) {
+            finish("fallback", error.diagnosticCode, error.status)
             ApiOutcome.NeedsLogin("本地登录态已失效，请在教务窗口登录后自动继续快速接口")
         } catch (_: RequestError.RateLimited) {
-            diagnostic("query", "fallback", "rate_limited", 904)
+            finish("fallback", "rate_limited", 904)
             ApiOutcome.FallbackToWebView("教务系统触发限流（HTTP 904），正在切换浏览器通道")
         } catch (_: RequestError.DisallowedRedirect) {
-            diagnostic("query", "failed", "permission_denied", null)
+            finish("failed", "permission_denied")
             ApiOutcome.Failed("检测到未授权的重定向，已拒绝发送登录凭据", "NAVIGATION_BLOCKED")
         } catch (error: RequestError.Transport) {
-            diagnostic("query", "failed", error.diagnosticCode, null)
+            finish("failed", error.diagnosticCode)
             ApiOutcome.Failed(error.message ?: "访问教务接口失败或超时，请检查校园网或 VPN", "NETWORK_ERROR")
         } catch (error: RequestError.Protocol) {
-            diagnostic("query", "fallback", "invalid_response", null)
+            finish("fallback", error.diagnosticCode, error.status)
             ApiOutcome.FallbackToWebView("${error.message ?: "教务接口响应异常"}，正在切换浏览器通道")
         }
     }
@@ -495,20 +529,14 @@ internal class SchoolApiClient(
                     onProgress(
                         ProgressUpdate("login", "教务会话已过期，正在通过统一身份认证静默续签…", step, totalSteps),
                     )
-                    diagnostic("renewal", "retry", "session_expired", resp.status)
+                    diagnostic("renewal", "retry", "session_expired", resp.status, null)
+                    val started = System.nanoTime()
                     try {
                         silentSsoRenew()
-                        diagnostic("renewal", "succeeded", null, null)
+                        diagnostic("renewal", "succeeded", null, null, diagnosticDuration(started))
                     } catch (failure: RequestError) {
-                        val code = when (failure) {
-                            RequestError.Cancelled -> null
-                            RequestError.SessionExpired -> "session_expired"
-                            RequestError.RateLimited -> "rate_limited"
-                            RequestError.DisallowedRedirect -> "permission_denied"
-                            is RequestError.Transport -> failure.diagnosticCode
-                            is RequestError.Protocol -> "invalid_response"
-                        }
-                        diagnostic("renewal", if (failure == RequestError.Cancelled) "cancelled" else "failed", code, null)
+                        diagnostic("renewal", if (failure == RequestError.Cancelled) "cancelled" else "failed",
+                            failure.diagnosticCode, failure.status, diagnosticDuration(started))
                         throw failure
                     }
                 } else {
@@ -519,7 +547,7 @@ internal class SchoolApiClient(
     }
 
     private fun classifyResponse(resp: ApiResponse) {
-        if (resp.status == 901) throw RequestError.SessionExpired
+        if (resp.status == 901) throw RequestError.SessionExpired(resp.status)
         if (resp.status == 904) throw RequestError.RateLimited
         if (resp.status in REDIRECT_STATUSES) {
             val location = resp.firstHeader("location")
@@ -528,16 +556,16 @@ internal class SchoolApiClient(
                 if (!origins.isAllowedUrl(target)) throw RequestError.DisallowedRedirect
                 val path = target.rawPath.orEmpty()
                 if (origins.isSsoUrl(target) || path.contains("login_slogin.html") || path.contains("/login")) {
-                    throw RequestError.SessionExpired
+                    throw RequestError.SessionExpired(resp.status)
                 }
             }
             throw RequestError.Protocol("教务接口返回了意外的重定向")
         }
         if (resp.status == 200 && looksLikeLoginHtml(resp.body, resp.firstHeader("content-type"))) {
-            throw RequestError.SessionExpired
+            throw RequestError.SessionExpired(resp.status)
         }
         if (resp.status !in 200..299) {
-            throw RequestError.Protocol("教务接口返回 HTTP ${resp.status}")
+            throw RequestError.Protocol("教务接口返回 HTTP ${resp.status}", schoolHttpError(resp.status), resp.status)
         }
     }
 
@@ -556,7 +584,7 @@ internal class SchoolApiClient(
                 current = next
                 continue
             }
-            if (origins.isSsoUrl(resp.uri)) throw RequestError.SessionExpired
+            if (origins.isSsoUrl(resp.uri)) throw RequestError.SessionExpired(resp.status)
             if (
                 origins.isAcademicUrl(resp.uri) &&
                 resp.status == 200 &&
@@ -565,21 +593,20 @@ internal class SchoolApiClient(
                 returnedToAcademic = true
                 break
             }
-            throw RequestError.SessionExpired
+            throw RequestError.SessionExpired(resp.status)
         }
 
-        if (!returnedToAcademic) throw RequestError.SessionExpired
+        if (!returnedToAcademic) throw RequestError.SessionExpired()
 
         val postResp = sendOnce("POST", url(SESSION_CHECK_POST_PATH), "", true, MAX_JSON_BYTES)
         if (postResp.status == 904) throw RequestError.RateLimited
-        val valid = if (postResp.status == 200 && !looksLikeLoginHtml(postResp.body, postResp.firstHeader("content-type"))) {
-            true
-        } else {
+        if (postResp.status != 200 || looksLikeLoginHtml(postResp.body, postResp.firstHeader("content-type"))) {
             val getResp = sendOnce("GET", url(SESSION_CHECK_GET_PATH), null, false, MAX_JSON_BYTES)
             if (getResp.status == 904) throw RequestError.RateLimited
-            getResp.status == 200 && !looksLikeLoginHtml(getResp.body, getResp.firstHeader("content-type"))
+            if (getResp.status != 200 || looksLikeLoginHtml(getResp.body, getResp.firstHeader("content-type"))) {
+                throw RequestError.SessionExpired(getResp.status)
+            }
         }
-        if (!valid) throw RequestError.SessionExpired
         persistJar()
     }
 
@@ -700,13 +727,19 @@ internal class SchoolApiClient(
         fun firstHeader(name: String): String? = headers[name.lowercase(Locale.ROOT)]?.firstOrNull()
     }
 
-    private sealed class RequestError(message: String? = null) : Exception(message) {
-        data object SessionExpired : RequestError()
-        data object RateLimited : RequestError()
-        data object DisallowedRedirect : RequestError()
-        data object Cancelled : RequestError()
-        class Transport(message: String, val diagnosticCode: String = "network_unavailable") : RequestError(message)
-        class Protocol(message: String) : RequestError(message)
+    private sealed class RequestError(
+        val diagnosticCode: String?, val status: Int? = null, message: String? = null,
+    ) : Exception(message) {
+        // 续签未通过仍按原流程引导登录；保留服务端限流或故障的真实来源。
+        class SessionExpired(status: Int? = null) : RequestError(
+            if (status != null && (status == 429 || status in 500..599)) schoolHttpError(status) else "session_expired",
+            status,
+        )
+        data object RateLimited : RequestError("rate_limited", 904)
+        data object DisallowedRedirect : RequestError("permission_denied")
+        data object Cancelled : RequestError(null)
+        class Transport(message: String, diagnosticCode: String = "network_unavailable") : RequestError(diagnosticCode, message = message)
+        class Protocol(message: String, diagnosticCode: String = "invalid_response", status: Int? = null) : RequestError(diagnosticCode, status, message)
     }
 
     companion object {
