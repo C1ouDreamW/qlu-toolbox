@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, future::Future, io::Read, path::Path, time::Duration};
 use tauri::Url;
 
+mod diagnostic_feedback;
+pub use diagnostic_feedback::submit_feedback_with_diagnostics;
+
 const API_ORIGIN: &str = "https://api.lumatile.cn";
 const UPDATE_ORIGIN: &str = "https://lumatile.ishua.cloud";
 const GITHUB_API: &str = "https://api.github.com/repos/C1ouDreamW/qlu-toolbox";
@@ -764,7 +767,7 @@ fn config_etag(value: &str) -> Option<header::HeaderValue> {
 #[derive(Serialize)]
 pub struct ConfigResult {
     value: Value,
-    failed: bool,
+    pub failed: bool,
 }
 
 pub async fn fetch_remote_config(

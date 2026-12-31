@@ -8,6 +8,7 @@ mod windows;
 
 use crate::{
     crypto::CryptoBox,
+    diagnostics::{Channel as DiagnosticChannel, ErrorCode, Module, Operation, Outcome as DiagnosticOutcome, Stage},
     identity::AppPaths,
     school_api::{self, ApiOutcome, CancelHandle},
     session_vault::{CookieJar, SessionVault},
@@ -152,6 +153,14 @@ pub enum Request {
 }
 
 impl Request {
+    fn diagnostic_module(&self) -> Module {
+        match self {
+            Self::Grade(_) => Module::Grades,
+            Self::Schedule(_) => Module::Schedule,
+            Self::Credit => Module::Credits,
+        }
+    }
+
     fn metadata(&self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Grade(_) => ("grade-export", "分项成绩导出", "gradeExport"),
@@ -426,7 +435,13 @@ fn spawn_api_task(
     allow_login_handoff: bool,
 ) -> Result<(), String> {
     let (_, _, event_name) = request.metadata();
-    let (cancel_handle, cancel_token) = CancelHandle::pair();
+    let (cancel_handle, mut cancel_token) = CancelHandle::pair();
+    cancel_token.diagnostics = Operation::in_app(app, &task_id, request.diagnostic_module());
+    if initial_jar.is_some() {
+        if let Some(op) = &cancel_token.diagnostics {
+            op.session(Stage::Authentication, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+        }
+    }
     let cancel_observer = cancel_token.clone();
     let credit_store = CreditRulesStore::new(paths, crypto.clone());
     let credit_dir = credit_store.directory.clone();
@@ -759,6 +774,10 @@ fn start_webview_with_task(
     }
     if SESSION.with(|slot| slot.borrow().is_some()) || app.get_window(LABEL).is_some() {
         return Err("已有教务任务正在运行".into());
+    }
+    if let Some(op) = Operation::in_app(app, &task_id, request.diagnostic_module()) {
+        op.event(Stage::Navigate, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None);
+        op.session(Stage::Authentication, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None);
     }
     let temp = tempfile::Builder::new()
         .prefix("lumatile-school-")
@@ -1177,6 +1196,22 @@ fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
         }
     });
     if let Some(session) = session {
+        if let Some(op) = session.diagnostics() {
+            let (stage, outcome, code) = match status {
+                TaskEnd::Success => {
+                    let stage = match session.request {
+                        Request::Grade(_) => Stage::Export,
+                        Request::Credit => Stage::Calculate,
+                        Request::Schedule(_) => Stage::Collect,
+                    };
+                    (stage, DiagnosticOutcome::Succeeded, None)
+                }
+                TaskEnd::Failed => (Stage::Collect, DiagnosticOutcome::Failed, Some(ErrorCode::InvalidResponse)),
+                TaskEnd::Cancelled => (Stage::Collect, DiagnosticOutcome::Cancelled, None),
+                TaskEnd::Interrupted => (Stage::Collect, DiagnosticOutcome::Interrupted, None),
+            };
+            op.event(stage, outcome, DiagnosticChannel::Webview, code, None);
+        }
         let path = event["path"].as_str().unwrap_or_default();
         let message = event["message"].as_str().unwrap_or_default();
         if session
@@ -1520,6 +1555,10 @@ fn mac_school_store(identifier: &str) -> [u8; 16] {
 }
 
 impl Session {
+    fn diagnostics(&self) -> Option<Operation> {
+        Operation::in_app(self.window.app_handle(), &self.task_id, self.request.diagnostic_module())
+    }
+
     fn page(&mut self, raw: &str) -> Outcome {
         let Ok(url) = Url::parse(raw) else {
             return Ok(None);
@@ -1616,6 +1655,9 @@ impl Session {
                 if self.mode == WebViewMode::LoginForApi {
                     return Ok(Some(DispatchAction::HandoffLoginToApi));
                 }
+                if let Some(op) = self.diagnostics() {
+                    op.session(Stage::Authentication, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+                }
                 if self.keep_login {
                     self.capture_cookies_snapshot();
                 }
@@ -1653,6 +1695,9 @@ impl Session {
 
     fn navigate(&mut self, phase: Phase) -> Result<(), String> {
         let (path, module, _) = phase.page().expect("采集阶段应具有页面");
+        if let Some(op) = self.diagnostics() {
+            op.event(Stage::Query, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None);
+        }
         self.phase = phase;
         self.last_page = None;
         self.gate = Gate::new(Instant::now() + Duration::from_secs(15 * 60));
@@ -1786,13 +1831,22 @@ impl Session {
                     options.academic_year
                 ));
                 match workbook::save_grade_export(&file, bytes, term) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(op) = self.diagnostics() {
+                            op.event(Stage::Save, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+                        }
+                    }
                     Err(workbook::GradeExportError::SemesterMismatch) if self.grade_attempt < 2 => {
                         self.grade_attempt += 1;
                         self.navigate(Phase::Grade)?;
                         return Ok(None);
                     }
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => {
+                        if let Some(op) = self.diagnostics() {
+                            op.event(Stage::Save, DiagnosticOutcome::Failed, DiagnosticChannel::Webview, Some(ErrorCode::WriteFailed), None);
+                        }
+                        return Err(error.to_string());
+                    }
                 }
                 json!({"path": file})
             }
@@ -1803,6 +1857,9 @@ impl Session {
                     .credit_store
                     .save_progress_snapshot(&raw)
                     .map_err(|err| err.to_string())?;
+                if let Some(op) = self.diagnostics() {
+                    op.event(Stage::Collect, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+                }
                 let directory = &self.credit_store.directory;
                 #[cfg(debug_assertions)]
                 if std::env::args().any(|arg| arg == "--school-rehearsal") {

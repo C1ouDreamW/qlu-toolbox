@@ -11,6 +11,7 @@ fn main() -> io::Result<()> {
     fs::write(destination.join("build-info.json"), contents)?;
     let manifest = tauri_build::AppManifest::new().commands(&[
         "desktop_invoke",
+        "desktop_diagnostics",
         "clear_school_login",
         "desktop_network",
     ]);

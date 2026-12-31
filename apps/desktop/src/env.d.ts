@@ -9,6 +9,7 @@ interface Window {
     selectDirectory(defaultPath?: string): Promise<string | null>
     selectFile(options?: string | { title?: string; defaultPath?: string; filterName?: string; extensions?: string[] }): Promise<string | null>
     saveTextFile(options: { defaultName?: string; title?: string; contents: string }): Promise<string | null>
+    saveDiagnosticSnapshot(id: string): Promise<'saved' | 'cancelled' | 'expired'>
     openPath(target: string): Promise<string>
     showItem(target: string): Promise<void>
     copyText?(value: string): Promise<void>

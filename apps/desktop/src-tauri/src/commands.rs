@@ -1,5 +1,6 @@
 use crate::{
     crypto::CryptoBox,
+    diagnostics::{Diagnostics, ErrorCode, Module, Outcome, Record, Stage},
     identity::{AppPaths, BuildInfo},
     school_window::{self, GradeOptions, Request, ScheduleOptions},
     session_vault::SessionVault,
@@ -17,6 +18,7 @@ use tauri::{utils::config::Color, Manager, State, Theme, Url, WebviewWindow};
 pub struct Desktop {
     pub paths: AppPaths,
     pub info: BuildInfo,
+    pub diagnostics: Diagnostics,
     crypto: CryptoBox,
     vault: SessionVault,
     settings: SettingsStore,
@@ -32,7 +34,16 @@ impl Desktop {
         let vault = SessionVault::new(&paths, crypto.clone());
         let settings = SettingsStore::new(&paths, &info);
         let schedules = ScheduleStore::new(&paths, crypto.clone());
-        let tasks = TaskStore::open(&paths)?;
+        let diagnostics = Diagnostics::open(&paths.log_dir, &paths.data_dir);
+        let tasks = TaskStore::open_notifying(&paths, |id, tool| {
+            let module = match tool.as_str() {
+                "grade-export" => Module::Grades,
+                "schedule-import" => Module::Schedule,
+                "credit-report" => Module::Credits,
+                _ => return,
+            };
+            diagnostics.record(Record::new(id, module, Stage::Collect, Outcome::Interrupted));
+        })?;
         let credit_rules = CreditRulesStore::new(&paths, crypto.clone());
         if !rehearsal {
             let keep_login = settings.load().map(|s| s.keep_login_state).unwrap_or(false);
@@ -44,6 +55,7 @@ impl Desktop {
         Ok(Self {
             paths,
             info,
+            diagnostics,
             crypto,
             vault,
             settings,
@@ -252,14 +264,22 @@ pub fn desktop_invoke(
             Ok(json!(dialog.pick_file()))
         }
         "saveTextFile" => {
+            let diagnostics_id = params["diagnosticSnapshotId"].as_str();
+            if diagnostics_id.is_some_and(|id| state.diagnostics.frozen(id).is_none()) {
+                return Ok(json!("expired"));
+            }
             let mut dialog = dialog(&window, &params);
             if let Some(name) = params["defaultName"].as_str() {
                 dialog = dialog.set_file_name(name);
             }
             let Some(path) = dialog.save_file() else {
-                return Ok(Value::Null);
+                return Ok(if diagnostics_id.is_some() { json!("cancelled") } else { Value::Null });
             };
-            storage::atomic_write(&path, string(&params, "contents")?.as_bytes()).map_err(err)?;
+            if let Some(id) = diagnostics_id {
+                return Ok(json!(if state.diagnostics.save(id, &path).map_err(err)? { "saved" } else { "expired" }));
+            } else {
+                storage::atomic_write(&path, string(&params, "contents")?.as_bytes()).map_err(err)?;
+            }
             Ok(json!(path))
         }
         "openPath" => {
@@ -277,7 +297,6 @@ pub fn desktop_invoke(
             external_url(string(&params, "url")?)?.as_str(),
         )),
         "openDownloadPage" => response(open::that_detached(crate::network::download_page())),
-        "clearLogs" => response(clear_directory(&state.paths.log_dir)),
         "readUiState" => {
             #[cfg(target_os = "macos")]
             if !school_window::mac_named_web_stores() {
@@ -296,6 +315,45 @@ pub fn desktop_invoke(
         )),
         _ => Err("未知桌面操作".into()),
     }
+}
+
+#[tauri::command]
+pub async fn desktop_diagnostics(
+    window: WebviewWindow,
+    state: State<'_, Desktop>,
+    method: String,
+    params: Value,
+) -> Response {
+    if window.label() != "main" {
+        return Err("该窗口无权管理诊断".into());
+    }
+    let diagnostics = state.diagnostics.clone();
+    if method == "recordDiagnostic" {
+        // 不将可能包含拒绝字段的反序列化异常返回给日志调用方。
+        let record = serde_json::from_value::<Record>(params)
+            .map_err(|_| "诊断事件无效")?;
+        diagnostics.record(record);
+        return Ok(Value::Null);
+    }
+    tauri::async_runtime::spawn_blocking(move || match method.as_str() {
+        "diagnosticSettings" => response(diagnostics.settings()),
+        "diagnosticCooldown" => response(diagnostics.cooldown()),
+        "setDiagnosticEnabled" => response(diagnostics.set_enabled(
+            params["enabled"].as_bool().ok_or("诊断设置无效")?,
+        )),
+        "clearDiagnostics" => response(diagnostics.clear()),
+        "freezeDiagnostics" => response(diagnostics.freeze(
+            params["rangeHours"].as_u64().and_then(|hours| u32::try_from(hours).ok())
+                .ok_or("诊断范围无效")?,
+        )),
+        "releaseDiagnostics" => {
+            diagnostics.release(string(&params, "id")?);
+            Ok(Value::Null)
+        }
+        _ => Err("未知诊断操作".into()),
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -328,18 +386,26 @@ pub async fn desktop_network(
         return Err("该窗口无权执行联网操作".into());
     }
     match method.as_str() {
-        "checkUpdate" => response(crate::network::check_update(&state.info).await),
+        "checkUpdate" => {
+            let result = crate::network::check_update(&state.info).await;
+            log_network_result(&state, Module::Update, Stage::Check, result.is_err());
+            response(result)
+        }
         "fetchAnnouncement" => crate::network::fetch_announcement(&state.info).await,
-        "fetchRemoteConfig" => serde_json::to_value(
-            crate::network::fetch_remote_config(
+        "fetchRemoteConfig" => {
+            let cache_only = params["cacheOnly"].as_bool().unwrap_or(false);
+            let result = crate::network::fetch_remote_config(
                 &state.info,
                 &state.paths.config_dir,
                 params["force"].as_bool().unwrap_or(false),
-                params["cacheOnly"].as_bool().unwrap_or(false),
+                cache_only,
             )
-            .await,
-        )
-        .map_err(err),
+            .await;
+            if !cache_only {
+                log_network_result(&state, Module::Config, Stage::Refresh, result.failed);
+            }
+            serde_json::to_value(result).map_err(err)
+        }
         "sendStatsBeacon" => {
             let settings = state.settings.load().map_err(err)?;
             if settings.welcome_accepted && settings.anonymous_stats {
@@ -350,8 +416,23 @@ pub async fn desktop_network(
             Ok(Value::Bool(false))
         }
         "submitFeedback" => crate::network::submit_feedback(&state.info, &params).await,
+        "submitFeedbackWithDiagnostics" => {
+            if state.rehearsal { return Ok(json!({ "ok": false, "code": "unavailable" })); }
+            Ok(crate::network::submit_feedback_with_diagnostics(&state.info, &state.diagnostics, &params).await)
+        }
         _ => Err("未知联网操作".into()),
     }
+}
+
+fn log_network_result(state: &Desktop, module: Module, stage: Stage, failed: bool) {
+    let mut record = Record::new(
+        uuid::Uuid::new_v4().to_string(), module, stage,
+        if failed { Outcome::Failed } else { Outcome::Succeeded },
+    );
+    if failed {
+        record.error_code = Some(ErrorCode::NetworkUnavailable);
+    }
+    state.diagnostics.record(record);
 }
 
 fn dialog(window: &WebviewWindow, params: &Value) -> rfd::FileDialog {

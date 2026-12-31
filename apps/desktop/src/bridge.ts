@@ -5,7 +5,11 @@ import { defaultAcademicYear } from '@lumatile/academic-core'
 import type { BootstrapData } from './types'
 
 const taskEvents = ['gradeExport', 'scheduleImport', 'creditReport'] as const
-const networkMethods = new Set(['checkUpdate', 'sendStatsBeacon', 'fetchAnnouncement', 'fetchRemoteConfig', 'submitFeedback'])
+const networkMethods = new Set(['checkUpdate', 'sendStatsBeacon', 'fetchAnnouncement', 'fetchRemoteConfig', 'submitFeedback', 'submitFeedbackWithDiagnostics'])
+const diagnosticMethods = new Set([
+  'recordDiagnostic', 'diagnosticSettings', 'setDiagnosticEnabled', 'clearDiagnostics',
+  'freezeDiagnostics', 'releaseDiagnostics', 'diagnosticCooldown',
+])
 const presentationKey = (key: string) => key === 'lastPage' || key === 'lastAnnouncementId' ||
   key === 'lumatile:theme' || key.startsWith('lumatile.scheduleDisplayChoices.') ||
   /^lumatile:request:(stable|alpha):(update|beacon|announcement|config)$/.test(key)
@@ -21,6 +25,7 @@ async function invoke<T>(method: string, params: Record<string, unknown> = {}): 
   try {
     if (method === 'clearProfiles') return await call<T>('clear_school_login')
     if (networkMethods.has(method)) return await call<T>('desktop_network', { method, params })
+    if (diagnosticMethods.has(method)) return await call<T>('desktop_diagnostics', { method, params })
     if (method === 'bootstrap') {
       const data = await call<BootstrapData>('desktop_invoke', { method, params })
       return { ...data, defaultAcademicYear: defaultAcademicYear(), semesters: { '1': '3', '2': '12' }, tools, tool: tools[0] } as T
@@ -54,6 +59,9 @@ export async function installDesktopBridge() {
     selectDirectory: defaultPath => invoke('selectDirectory', { defaultPath, title: '选择保存位置' }),
     selectFile: options => invoke('selectFile', typeof options === 'string' ? { defaultPath: options } : options),
     saveTextFile: options => invoke('saveTextFile', options),
+    saveDiagnosticSnapshot: id => invoke('saveTextFile', {
+      diagnosticSnapshotId: id, defaultName: 'lumatile-diagnostics.json', title: '保存诊断日志',
+    }),
     openPath: target => invoke('openPath', { target }),
     showItem: target => invoke('showItem', { target }),
     copyText: value => invoke('copyText', { value }),

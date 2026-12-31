@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::{Channel, ErrorCode, Operation, Outcome, Stage},
     school_window::{GradeOptions, Request, ScheduleOptions, EXPORT_COLUMNS, GRADE_EXPORT_PATH},
     session_vault::{CookieJar, SessionVault, ACADEMIC_DOMAIN, SSO_DOMAIN},
     storage::CreditRulesStore,
@@ -40,6 +41,7 @@ const SESSION_CHECK_GET_PATH: &str = "/jwglxt/xtgl/index_initMenu.html";
 #[derive(Clone)]
 pub struct CancelToken {
     rx: watch::Receiver<bool>,
+    pub diagnostics: Option<Operation>,
 }
 
 #[derive(Clone)]
@@ -50,7 +52,7 @@ pub struct CancelHandle {
 impl CancelHandle {
     pub fn pair() -> (Self, CancelToken) {
         let (tx, rx) = watch::channel(false);
-        (Self { tx }, CancelToken { rx })
+        (Self { tx }, CancelToken { rx, diagnostics: None })
     }
 
     pub fn cancel(&self) {
@@ -213,6 +215,19 @@ enum RequestError {
     Cancelled,
     Transport(String),
     Protocol(String),
+}
+
+impl RequestError {
+    fn diagnostic_code(&self) -> Option<ErrorCode> {
+        Some(match self {
+            Self::SessionExpired => ErrorCode::SessionExpired,
+            Self::RateLimited => ErrorCode::RateLimited,
+            Self::DisallowedRedirect => ErrorCode::PermissionDenied,
+            Self::Transport(_) => ErrorCode::NetworkUnavailable,
+            Self::Protocol(_) => ErrorCode::InvalidResponse,
+            Self::Cancelled => return None,
+        })
+    }
 }
 
 struct ApiResponse {
@@ -384,7 +399,19 @@ impl ApiSession {
                         step,
                         total_steps,
                     });
-                    self.silent_sso_renew().await?;
+                    if let Some(op) = &self.cancel.diagnostics {
+                        op.session(Stage::Renewal, Outcome::Retry, Channel::Api, Some(ErrorCode::SessionExpired), Some(resp.status));
+                    }
+                    let renewed = self.silent_sso_renew().await;
+                    if let Some(op) = &self.cancel.diagnostics {
+                        let (outcome, error) = match &renewed {
+                            Ok(()) => (Outcome::Succeeded, None),
+                            Err(RequestError::Cancelled) => (Outcome::Cancelled, None),
+                            Err(error) => (Outcome::Failed, error.diagnostic_code()),
+                        };
+                        op.session(Stage::Renewal, outcome, Channel::Api, error, None);
+                    }
+                    renewed?;
                 }
                 Err(error) => return Err(error),
             }
@@ -645,11 +672,43 @@ async fn run_task_with_origins(
         Ok(session) => session,
         Err(reason) => return ApiOutcome::FallbackToWebView { reason },
     };
+    let diagnostics = session.cancel.diagnostics.clone();
+    if let Some(op) = &diagnostics {
+        op.event(Stage::Query, Outcome::Started, Channel::Api, None, None);
+    }
     let result = match request {
         Request::Schedule(options) => fetch_schedule(&mut session, options, on_progress).await,
         Request::Grade(options) => fetch_grade_export(&mut session, options, on_progress).await,
         Request::Credit => fetch_credit_report(&mut session, &credit_store, on_progress).await,
     };
+    if let Some(op) = &diagnostics {
+        match &result {
+            Ok(ApiOutcome::Success(_)) | Ok(ApiOutcome::CreditCaptured { .. }) => {
+                let stage = if matches!(request, Request::Grade(_)) { Stage::Export } else { Stage::Collect };
+                op.event(stage, Outcome::Succeeded, Channel::Api, None, None);
+            }
+            Ok(ApiOutcome::FallbackToWebView { .. }) => {
+                op.event(Stage::Query, Outcome::Fallback, Channel::Api, Some(ErrorCode::InvalidResponse), None);
+            }
+            Ok(ApiOutcome::Failed(_)) => {
+                op.event(Stage::Query, Outcome::Failed, Channel::Api, Some(ErrorCode::EmptyResult), None);
+            }
+            Ok(ApiOutcome::NeedsLogin { .. }) => {
+                op.session(Stage::Authentication, Outcome::Fallback, Channel::Api, Some(ErrorCode::SessionExpired), None);
+            }
+            Ok(ApiOutcome::Cancelled) | Err(RequestError::Cancelled) => {
+                op.event(Stage::Query, Outcome::Cancelled, Channel::Api, None, None);
+            }
+            Err(error) => {
+                let (outcome, status) = match error {
+                    RequestError::RateLimited => (Outcome::Fallback, Some(904)),
+                    RequestError::SessionExpired | RequestError::Protocol(_) => (Outcome::Fallback, None),
+                    _ => (Outcome::Failed, None),
+                };
+                op.event(Stage::Query, outcome, Channel::Api, error.diagnostic_code(), status);
+            }
+        }
+    }
     match result {
         Ok(outcome) => {
             session.persist_jar();
@@ -868,6 +927,9 @@ async fn fetch_grade_export(
         ));
         match workbook::save_grade_export(&file, &resp.body, term_num) {
             Ok(()) => {
+                if let Some(op) = &session.cancel.diagnostics {
+                    op.event(Stage::Save, Outcome::Succeeded, Channel::Api, None, None);
+                }
                 on_progress(ProgressUpdate {
                     stage: "save",
                     message: "成绩文件已保存".into(),
@@ -881,6 +943,14 @@ async fn fetch_grade_export(
                 return Err(RequestError::Protocol("导出的成绩文件学期与所选学期不一致".into()));
             }
             Err(GradeExportError::Workbook(error)) => {
+                if let Some(op) = &session.cancel.diagnostics {
+                    let (stage, code) = if error.kind() == std::io::ErrorKind::InvalidData {
+                        (Stage::Parse, ErrorCode::InvalidData)
+                    } else {
+                        (Stage::Save, ErrorCode::WriteFailed)
+                    };
+                    op.event(stage, Outcome::Failed, Channel::Api, Some(code), None);
+                }
                 return Err(RequestError::Protocol(error.to_string()));
             }
         }
@@ -2241,8 +2311,11 @@ mod tests {
         });
         *sso_origin_slot.lock().unwrap() = jw.origin.clone();
 
-        let (_, cancel) = CancelHandle::pair();
+        let (_, mut cancel) = CancelHandle::pair();
         let epoch = vault.current_epoch();
+        let log = crate::diagnostics::Diagnostics::open(dir.path(), dir.path());
+        let trace = uuid::Uuid::new_v4().to_string();
+        cancel.diagnostics = Some(Operation::new(log.clone(), &trace, crate::diagnostics::Module::Schedule));
         let outcome = block_on(run_task_with_origins(
             test_origins(&jw.origin, &sso.origin),
             &Request::Schedule(ScheduleOptions {
@@ -2261,6 +2334,13 @@ mod tests {
         assert_eq!(*hits.lock().unwrap(), 2);
         let stored = vault.load().unwrap();
         assert!(stored.cookies().iter().any(|c| c.name == "JSESSIONID" && c.path == "/jwglxt" && c.value == "renewed-sid"));
+        let packed = log.freeze(24).unwrap().contents;
+        let events: Value = serde_json::from_str(&packed).unwrap();
+        let events = events["events"].as_array().unwrap();
+        assert!(events.iter().all(|event| event["traceId"] == trace));
+        assert!(events.iter().any(|event| event["httpStatus"] == 901 && event["event"] == "retry"));
+        assert!(events.iter().any(|event| event["stage"] == "renewal" && event["event"] == "succeeded"));
+        assert!(!packed.contains("renewed-sid") && !packed.contains("编译原理"));
     }
 
     #[test]
@@ -2305,7 +2385,10 @@ mod tests {
         assert!(!*evil_hit.lock().unwrap());
 
         let limited = MockServer::start(|_| MockResponse { status: 904, headers: Vec::new(), body: Vec::new() });
-        let (_, cancel) = CancelHandle::pair();
+        let (_, mut cancel) = CancelHandle::pair();
+        let log = crate::diagnostics::Diagnostics::open(dir.path(), dir.path());
+        let trace = uuid::Uuid::new_v4().to_string();
+        cancel.diagnostics = Some(Operation::new(log.clone(), &trace, crate::diagnostics::Module::Schedule));
         let outcome = block_on(run_task_with_origins(
             test_origins(&limited.origin, "http://127.0.0.1:9"),
             &Request::Schedule(ScheduleOptions {
@@ -2321,6 +2404,10 @@ mod tests {
             &mut |_| {},
         ));
         assert!(matches!(outcome, ApiOutcome::FallbackToWebView { reason } if reason.contains("904")));
+        let packed = log.freeze(24).unwrap().contents;
+        let value: Value = serde_json::from_str(&packed).unwrap();
+        assert!(value["events"].as_array().unwrap().iter().any(|event|
+            event["traceId"] == trace && event["httpStatus"] == 904 && event["event"] == "fallback"));
     }
 
     #[test]

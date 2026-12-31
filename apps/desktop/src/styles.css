@@ -4731,6 +4731,16 @@ select {
     text-align: left
 }
 
+.feedback-modal .modal { max-height: calc(100vh - 40px); overflow: auto }
+.feedback-diagnostics { min-inline-size: 0; margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: var(--font-caption) }
+.feedback-diagnostics legend { font-weight: 650 }
+.diagnostic-actions { display: flex; flex-wrap: wrap; gap: 6px }
+.diagnostic-actions select { border: 1px solid var(--line); border-radius: 8px; padding: 0 4px; color: var(--text); background: var(--surface) }
+.feedback-diagnostics p { margin: 6px 0; line-height: 1.5 }
+.feedback-diagnostics details { margin: 6px 0 }
+.feedback-diagnostics pre { max-height: 145px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: inherit }
+.feedback-diagnostics label { display: flex; align-items: center; gap: 4px; margin-top: 6px }
+
 .feedback-types {
     display: grid;
     grid-template-columns: 1fr 1fr;

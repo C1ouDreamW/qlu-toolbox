@@ -2,6 +2,7 @@
 
 mod commands;
 mod crypto;
+mod diagnostics;
 mod identity;
 mod network;
 mod school_api;
@@ -48,6 +49,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::desktop_invoke,
+            commands::desktop_diagnostics,
             commands::clear_school_login,
             commands::desktop_network
         ])
@@ -79,6 +81,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let state = commands::Desktop::new(paths, info, ui_rehearsal)?;
             let webview_data = state.paths.data_dir.join("webview");
             let title = state.info.product_name.clone();
+            let sink = state.diagnostics.clone();
+            let prior = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                use diagnostics::{Environment, ErrorCode, Module, Outcome, Record, Runtime, Stage};
+                let mut record = Record::new(uuid::Uuid::new_v4().to_string(), Module::Runtime, Stage::Apply, Outcome::Exception);
+                record.error_code = Some(ErrorCode::Unexpected);
+                record.environment = Some(Environment { runtime: Some(Runtime::Native), ..Environment::default() });
+                sink.record(record);
+                prior(info);
+            }));
+            let startup = uuid::Uuid::new_v4().to_string();
+            state.diagnostics.record(diagnostics::Record::new(&startup, diagnostics::Module::App, diagnostics::Stage::Startup, diagnostics::Outcome::Started));
             app.manage(state);
             let config = &app.config().app.windows[0];
             let dev_url = app.config().build.dev_url.clone();
@@ -96,7 +110,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .traffic_light_position(tauri::LogicalPosition::new(14.0, 12.0));
             #[cfg(target_os = "windows")]
             let window = window.decorations(false);
-            window.build()?;
+            let loaded = window.build();
+            let mut event = diagnostics::Record::new(startup, diagnostics::Module::App, diagnostics::Stage::Startup,
+                if loaded.is_ok() { diagnostics::Outcome::Succeeded } else { diagnostics::Outcome::Failed });
+            if loaded.is_err() { event.error_code = Some(diagnostics::ErrorCode::Unexpected); }
+            app.state::<commands::Desktop>().diagnostics.record(event);
+            loaded?;
             Ok(())
         })
         .run(context)?;

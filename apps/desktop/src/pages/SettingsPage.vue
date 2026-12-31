@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { MANUAL_CHECK_HINT } from '@lumatile/academic-core'
+import { formatDiagnosticBytes, type DiagnosticSettings } from '@lumatile/contracts'
 import {
   FolderOpen, Monitor, Moon, Sun, RefreshCw, Shield, Database, Trash2,
   ExternalLink, Save,
@@ -9,6 +10,7 @@ import {
 import BaseModal from '@/components/BaseModal.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { appStore } from '@/store'
+import { desktopDiagnostics } from '@/diagnostics'
 import type { BootstrapData, Settings } from '@/types'
 
 const props = defineProps<{
@@ -19,24 +21,44 @@ const props = defineProps<{
 const api = window.lumatile
 const emit = defineEmits<{ 'check-update': []; 'open-download-page': [] }>()
 const form = reactive<Settings>({ ...props.data.settings })
-const pendingClear = ref<'clearProfiles' | 'clearLogs' | null>(null)
+const pendingClear = ref<'clearProfiles' | 'clearDiagnostics' | null>(null)
 const clearing = ref(false)
+const diagnostics = ref<DiagnosticSettings | null>(null)
+const changingDiagnostics = ref(false)
+const diagnosticError = ref('')
+onMounted(async () => {
+  try { diagnostics.value = await desktopDiagnostics.settings() }
+  catch { diagnosticError.value = '无法读取本机诊断设置。' }
+})
+
+async function toggleDiagnostics() {
+  if (!diagnostics.value || changingDiagnostics.value || clearing.value) return
+  changingDiagnostics.value = true
+  try {
+    diagnostics.value = await desktopDiagnostics.setEnabled(!diagnostics.value.enabled)
+    diagnosticError.value = ''
+  } catch { diagnosticError.value = '更新诊断设置失败。' }
+  finally { changingDiagnostics.value = false }
+}
 
 async function browse() {
   const selected = await window.lumatile.selectDirectory(form.default_output_dir)
   if (selected) form.default_output_dir = selected
 }
 async function save() { await appStore.saveSettings({ ...form }) }
-function clear(kind: 'clearProfiles' | 'clearLogs') {
+function clear(kind: NonNullable<typeof pendingClear.value>) {
   pendingClear.value = kind
 }
 async function confirmClear() {
   const kind = pendingClear.value
   if (!kind || clearing.value) return
-  const label = kind === 'clearProfiles' ? '教务登录状态' : '日志与缓存'
+  const label = kind === 'clearProfiles' ? '教务登录状态' : '本机诊断日志'
   clearing.value = true
   try {
-    await window.lumatile.invoke(kind)
+    if (kind === 'clearDiagnostics') {
+      diagnostics.value = await desktopDiagnostics.clear()
+      diagnosticError.value = ''
+    } else await window.lumatile.invoke(kind)
     pendingClear.value = null
     appStore.notify(`${label}已清除`, 'success')
   } catch (error) {
@@ -45,9 +67,9 @@ async function confirmClear() {
     clearing.value = false
   }
 }
-function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'profiles') {
+function openDataLocation(key: 'settings' | 'tasks' | 'schedules') {
   const target = props.data.paths[key]
-  return key === 'settings' || key === 'tasks' || key === 'schedules' ? api.showItem(target) : api.openPath(target)
+  return api.showItem(target)
 }
 </script>
 
@@ -73,8 +95,9 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
     <section class="settings-section">
       <div class="settings-title"><Database :size="20" /><div><h2>数据与隐私</h2><p>查看和管理保存在本机的数据</p></div></div>
       <div class="settings-card data-card">
-        <div v-for="item in [{k:'settings',n:'设置文件'},{k:'schedules',n:'课表数据'},{k:'tasks',n:'任务记录'},{k:'logs',n:'运行日志'}]" :key="item.k" class="data-row"><div><strong>{{ item.n }}</strong><span>{{ data.paths[item.k as keyof typeof data.paths] }}</span></div><button class="icon-button" title="打开位置" @click="openDataLocation(item.k as 'settings' | 'tasks' | 'schedules' | 'logs')"><ExternalLink :size="16" /></button></div>
-        <div class="danger-zone"><button class="danger-ghost" @click="clear('clearProfiles')"><Shield :size="16" /> 清除登录状态</button><button class="danger-ghost" @click="clear('clearLogs')"><Trash2 :size="16" /> 清除日志缓存</button></div>
+        <div v-for="item in [{k:'settings',n:'设置文件'},{k:'schedules',n:'课表数据'},{k:'tasks',n:'任务记录'}]" :key="item.k" class="data-row"><div><strong>{{ item.n }}</strong><span>{{ data.paths[item.k as keyof typeof data.paths] }}</span></div><button class="icon-button" title="打开位置" @click="openDataLocation(item.k as 'settings' | 'tasks' | 'schedules')"><ExternalLink :size="16" /></button></div>
+        <label class="setting-row toggle-row"><div><strong>本机诊断日志</strong><span>仅保存在本机 · 最近 7 天且最多 10 MiB · {{ diagnostics?.bytes == null ? '占用不可用' : `已占 ${formatDiagnosticBytes(diagnostics.bytes)}` }}</span><span v-if="diagnosticError" role="alert">{{ diagnosticError }}</span></div><input class="switch" type="checkbox" :checked="diagnostics?.enabled" :disabled="!diagnostics || changingDiagnostics || clearing" @click.prevent="toggleDiagnostics" /></label>
+        <div class="danger-zone"><button class="danger-ghost" @click="clear('clearProfiles')"><Shield :size="16" /> 清除登录状态</button><button class="danger-ghost" :disabled="changingDiagnostics" @click="clear('clearDiagnostics')"><Trash2 :size="16" /> 清除诊断日志</button></div>
       </div>
     </section>
 
@@ -102,7 +125,7 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
     <BaseModal
       v-if="pendingClear"
       class="modal-confirm"
-      :title="pendingClear === 'clearProfiles' ? '清除教务登录状态' : '清除日志与缓存'"
+      :title="pendingClear === 'clearProfiles' ? '清除教务登录状态' : '清除本机诊断日志'"
     >
       <template #icon>
         <div class="modal-confirm-icon">
@@ -114,7 +137,7 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules' | 'logs' | 'pr
         {{
           pendingClear === 'clearProfiles'
             ? '清除后将移除本机保存的登录凭证与会话缓存，下次使用需重新登录教务系统。'
-            : '将删除本地运行日志与临时缓存文件，不会影响已保存的课表和设置。'
+            : '将同时作废待发快照，不影响已导出的文件、学业数据或诊断发送的等待时间。'
         }}
       </p>
       <div class="modal-actions">

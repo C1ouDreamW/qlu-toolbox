@@ -1,6 +1,7 @@
 import { computed, reactive, watch } from 'vue'
 import { analyzeAcademicProgress, createStartupRequests, parseRemoteConfigEnvelope } from '@lumatile/academic-core'
 import type { AcademicProgressCapture, ResolvedRemoteConfig } from '@lumatile/contracts'
+import { logDiagnostic } from './diagnostics'
 import type {
   ActiveFetchChannel, BootstrapData, CreditEvent, CreditReport, GradeEvent, PageName,
   ScheduleImportEvent, ScheduleImportSource, SchoolFetchChannel, Settings, StoredSchedule, TaskRecord,
@@ -112,7 +113,7 @@ async function initialize() {
     })
     await window.lumatile.onEvent((name, payload) => {
       if (name === 'scheduleImport') {
-        const event = (payload as { event: ScheduleImportEvent }).event
+        const { taskId, event } = payload as { taskId: string; event: ScheduleImportEvent }
         if (event.channel) {
           state.scheduleImport.channel = event.channel
           if (event.channel === 'webview' && typeof event.step !== 'number') {
@@ -129,6 +130,7 @@ async function initialize() {
           state.scheduleImport.running = false
           state.scheduleImport.result = {
             kind: event.kind || 'workbook',
+            diagnosticTraceId: taskId,
             fileName: event.fileName || '教务课表.xls',
             rows: event.rows || [],
             dom: event.dom,
@@ -271,11 +273,13 @@ async function finishCreditReport(taskId: string, event: CreditEvent) {
     const capture = event.capture
     if (!capture) throw Error('没有读取到完整的学业进度数据')
     const report = analyzeAcademicProgress(capture)
+    logDiagnostic('credits', 'calculate', 'succeeded', { traceId: taskId })
     if (await window.lumatile.invoke<boolean>('finishCreditAnalysis', { taskId, success: true })) {
       state.credit.warnings = report.warnings
       state.credit.report = { ...report, snapshotDir: event.path }
     }
   } catch (error) {
+    logDiagnostic('credits', 'calculate', 'failed', { traceId: taskId, errorCode: 'parse_failed' })
     try { await window.lumatile.invoke('finishCreditAnalysis', { taskId, success: false }) } catch { /* 已关闭任务时直接显示本地错误。 */ }
     state.credit.failed = true
     state.credit.stage = 'error'

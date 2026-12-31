@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { calculateGpa, parseGradeRows } from '@lumatile/academic-core'
-import type { GPACourse, GPAWorkbook, GradeWorkbookRows } from '@lumatile/contracts'
+import { tryDiagnosticTrace, type GPACourse, type GPAWorkbook, type GradeWorkbookRows } from '@lumatile/contracts'
+import { logDiagnostic } from '@/diagnostics'
 import {
   ArrowLeft, Calculator, Check, FileSpreadsheet, FolderOpen, Search,
   ShieldCheck, UploadCloud, AlertCircle, RefreshCw,
@@ -46,11 +47,15 @@ async function loadFile(filePath: string) {
   }
   loading.value = true
   error.value = ''
+  const traceId = tryDiagnosticTrace()
+  logDiagnostic('gpa', 'parse', 'started', { traceId })
   try {
     workbook.value = parseGradeRows(await window.lumatile.invoke<GradeWorkbookRows>('parseGradeWorkbook', { filePath }))
+    logDiagnostic('gpa', 'calculate', 'succeeded', { traceId })
     query.value = ''
     appStore.notify(`已读取 ${workbook.value.courses.length} 门课程`, 'success')
   } catch (reason) {
+    logDiagnostic('gpa', 'parse', 'failed', { traceId, errorCode: 'parse_failed' })
     error.value = reason instanceof Error ? reason.message : String(reason)
     appStore.notify(error.value, 'error')
   } finally {

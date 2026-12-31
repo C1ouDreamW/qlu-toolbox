@@ -895,6 +895,10 @@ pub struct TaskStore {
 
 impl TaskStore {
     pub fn open(paths: &AppPaths) -> io::Result<Self> {
+        Self::open_notifying(paths, |_, _| {})
+    }
+
+    pub fn open_notifying(paths: &AppPaths, mut interrupted: impl FnMut(String, String)) -> io::Result<Self> {
         fs::create_dir_all(&paths.data_dir)?;
         let store = Self {
             path: paths.data_dir.join("tasks.sqlite3"),
@@ -919,11 +923,19 @@ impl TaskStore {
             CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC);",
             )
             .map_err(io::Error::other)?;
-        transaction.execute(
-            "UPDATE tasks SET status = 'interrupted', error_message = '上次运行异常中断', finished_at = ?1 WHERE status = 'running'",
-            [timestamp()],
-        ).map_err(io::Error::other)?;
+        let recovered = {
+            let mut statement = transaction.prepare(
+                "UPDATE tasks SET status = 'interrupted', error_message = '上次运行异常中断', finished_at = ?1
+                 WHERE status = 'running' RETURNING id, tool_id",
+            ).map_err(io::Error::other)?;
+            let rows = statement.query_map([timestamp()], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(io::Error::other)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(io::Error::other)?
+        };
         transaction.commit().map_err(io::Error::other)?;
+        for (id, tool) in recovered {
+            interrupted(id, tool);
+        }
         Ok(store)
     }
 

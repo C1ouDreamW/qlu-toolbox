@@ -16,7 +16,8 @@ import {
   scheduleSegments, normalizeScheduleColor, resolveDefaultTerm, resolveScheduleDay, resolveTermSettings,
 } from '@lumatile/academic-core'
 import type { ScheduleSegment, SchedulePlacement } from '@lumatile/academic-core'
-import type { ResolvedScheduleDay } from '@lumatile/contracts'
+import { tryDiagnosticTrace, type ResolvedScheduleDay } from '@lumatile/contracts'
+import { logDiagnostic } from '@/diagnostics'
 import { readScheduleDisplayChoices, saveScheduleDisplayChoices } from '@lumatile/schedule-ui'
 import type {
   ScheduleBook, ScheduleCourse, ScheduleImportPreview, ScheduleImportSource,
@@ -258,13 +259,17 @@ function emptyBook(): ScheduleBook {
 }
 
 let saveQueue = Promise.resolve(true)
-function saveBook(book: ScheduleBook, makeActive = false) {
+function saveBook(book: ScheduleBook, makeActive = false, traceId = tryDiagnosticTrace()) {
   const snapshot = JSON.parse(JSON.stringify(book)) as ScheduleBook
   saveQueue = saveQueue.then(() => run(async () => {
-    validateSchedule(snapshot)
-    await window.lumatile.invoke('saveSchedule', {
-      id: snapshot.id, name: snapshot.name, payload: JSON.stringify(snapshot), makeActive,
-    })
+    try { validateSchedule(snapshot) }
+    catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'invalid_data' }); throw error }
+    try {
+      await window.lumatile.invoke('saveSchedule', {
+        id: snapshot.id, name: snapshot.name, payload: JSON.stringify(snapshot), makeActive,
+      })
+      logDiagnostic('schedule', 'save', 'succeeded', { traceId })
+    } catch (error) { logDiagnostic('schedule', 'save', 'failed', { traceId, errorCode: 'write_failed' }); throw error }
     await load(snapshot.id)
   }))
   return saveQueue
@@ -343,7 +348,21 @@ function toggleMenu(target: 'import' | 'more') {
   menu.value = menu.value === target ? null : target
 }
 
+let previewTrace: string | undefined
 function openImportPreview(source: ScheduleImportSource) {
+  const traceId = source.diagnosticTraceId ?? tryDiagnosticTrace()
+  try {
+    buildImportPreview(source)
+    previewTrace = traceId
+    logDiagnostic('schedule', 'parse', 'succeeded', { traceId })
+    logDiagnostic('schedule', 'preview', 'succeeded', { traceId })
+  } catch (error) {
+    logDiagnostic('schedule', 'parse', 'failed', { traceId, errorCode: 'parse_failed', environment: { runtime: 'vue' } })
+    throw error
+  }
+}
+
+function buildImportPreview(source: ScheduleImportSource) {
   const now = new Date()
   let parse: (() => ScheduleImportPreview) | undefined
   if (source.kind === 'qlu-api') {
@@ -373,7 +392,9 @@ function openImportPreview(source: ScheduleImportSource) {
   overwriteId.value = ''
 }
 
-function closeImportPreview() {
+function closeImportPreview(saved = false) {
+  if (!saved && previewTrace) logDiagnostic('schedule', 'preview', 'cancelled', { traceId: previewTrace })
+  previewTrace = undefined
   importPreview.value = null
   rebuildImportPreview = undefined
 }
@@ -444,8 +465,8 @@ async function confirmImport() {
     name: target ? target.name : preview.schedule.name,
     updatedAt: new Date().toISOString(),
   }
-  if (!await saveBook(book, true)) return
-  closeImportPreview()
+  if (!await saveBook(book, true, previewTrace)) return
+  closeImportPreview(true)
   if (target) {
     displayChoices.value = {}
     if (!saveScheduleDisplayChoices(book.id, {})) {
@@ -722,7 +743,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
     </BaseModal>
 
-    <BaseModal v-if="importPreview" class="modal-wide" title="导入预览" dismissible @close="closeImportPreview">
+    <BaseModal v-if="importPreview" class="modal-wide" title="导入预览" dismissible @close="closeImportPreview()">
       <div class="import-preview">
         <div class="import-summary">
           <div class="import-stat"><strong>{{ importPreview.scheduledMeetings }}</strong><span>已排课程时段</span></div>
@@ -753,7 +774,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <p v-if="importMode === 'overwrite'" class="import-overwrite-hint">覆盖会替换目标课表中的全部课程与设置，且无法撤销。</p>
       </div>
       <div class="modal-actions">
-        <button class="secondary-button" @click="closeImportPreview">取消</button>
+        <button class="secondary-button" @click="closeImportPreview()">取消</button>
         <button class="primary-button" :disabled="busy || (importMode === 'overwrite' && !overwriteId)" @click="confirmImport">确认导入</button>
       </div>
     </BaseModal>

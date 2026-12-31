@@ -58,6 +58,9 @@ test('the Tauri bridge routes commands and forwards events and native file drops
   await api.fetchRemoteConfig(true)
   await api.fetchRemoteConfig(false, true)
   await api.invoke('clearProfiles')
+  await api.invoke('freezeDiagnostics', { rangeHours: 24 })
+  await api.saveDiagnosticSnapshot('synthetic-diagnostic-snapshot')
+  await api.invoke('submitFeedbackWithDiagnostics', { snapshotId: 'synthetic-diagnostic-snapshot' })
   assert.deepEqual(calls, [
     ['desktop_invoke', { method: 'readUiState', params: {} }],
     ['desktop_invoke', { method: 'listTasks', params: { limit: 2 } }],
@@ -68,6 +71,11 @@ test('the Tauri bridge routes commands and forwards events and native file drops
     ['desktop_network', { method: 'fetchRemoteConfig', params: { force: true, cacheOnly: false } }],
     ['desktop_network', { method: 'fetchRemoteConfig', params: { force: false, cacheOnly: true } }],
     ['clear_school_login'],
+    ['desktop_diagnostics', { method: 'freezeDiagnostics', params: { rangeHours: 24 } }],
+    ['desktop_invoke', { method: 'saveTextFile', params: {
+      diagnosticSnapshotId: 'synthetic-diagnostic-snapshot', defaultName: 'lumatile-diagnostics.json', title: '保存诊断日志',
+    } }],
+    ['desktop_network', { method: 'submitFeedbackWithDiagnostics', params: { snapshotId: 'synthetic-diagnostic-snapshot' } }],
   ])
 
   const events = []
