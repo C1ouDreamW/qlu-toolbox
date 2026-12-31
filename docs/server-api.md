@@ -41,8 +41,18 @@
 | 通用热更新配置包 | `GET /public/channels/{channel}/config.json` | 纯声明式配置数据（Data-only JSON），单渠道上限 `256 KiB`，详见下文。 |
 | 统一渠道公告 | `GET /public/channels/{channel}/announcement.json` | 始终返回 `200`。有生效公告时返回 `{ "schemaVersion": 1, "active": true, "announcement": { ... } }`；无公告时返回 `{ "schemaVersion": 1, "active": false, "announcement": null }`。 |
 | 匿名反馈提交 | `POST /api/v1/feedback` | 请求体上限 `16 KiB`（超限返回 `413`），实施防刷限流；字段与兼容路由一致，`platform` 支持 `"desktop"` \| `"android"` \| `"windows"` \| `"macos"`；成功返回 `201 { "id": "..." }`。 |
+| 诊断上传准入 | `POST /api/v1/feedback/diagnostics/prepare` | 用户主动附带诊断时调用，请求最多 `1 KiB`；`200` 返回短期票据或同一提交的成功回执。 |
+| 带诊断提交 | `POST /api/v1/feedback/with-diagnostics` | 必须先获票据；未压缩的 UTF-8 JSON 最多 `512 KiB`，其中快照最多 `496 KiB`。成功返回 `201 { "id": "...", "diagnosticsAccepted": true }`。 |
 | 新版匿名活跃心跳 | `GET /api/v1/telemetry/beacon` | 查询参数：`client`、`channel`、`v`、`os`、`arch`（仅桌面端）、`id`（匿名 UUID）。返回 `204 No Content`。 |
 | 公开探活 | `GET /api/v1/health` | 正常返回 `200 { "status": "ok" }`，异常返回 `503`。 |
+
+### 用户主动附带诊断（v1）
+
+- 纯文字反馈沿用原路径、字段与限流，不含任何诊断参数。两条诊断路径只用主域、无重定向和自动重试。没有用户本次勾选并提交，就不发起诊断联网；旧服务端没有准入路径时不发送大包，也不自动改发文字。
+- 快照 `{schemaVersion:1,rangeHours:1|24|72|168,truncated,events}` 使用[客户端白名单](../packages/contracts/src/diagnostics.ts)。上传要求 1–4096 条；本机可以预览空结果但不会上传。导出保存完全相同的快照，不含表单。
+- 将 `{feedback,diagnostics}` 冻结为紧凑 UTF-8。申请只传两个独立的小写 UUIDv4（`quotaKey`、`requestId`）及整个正文的 `bodyBytes`、`bodySha256`（SHA-256 小写十六进制）。`quotaKey` 独立于统计 ID，按安装和渠道在本机临时保留 24 小时。
+- 收到 `200 {ticket,expiresIn:120}` 后原样发送冻结正文；票据只放 `X-Diagnostics-Ticket` 请求头。收到 `200 {id,diagnosticsAccepted:true}` 表示同次提交已成功，不重发大包。Android 通过主 WebView 的无凭据请求发送，服务端需允许其本地来源并暴露 `Retry-After`。
+- `413` 提示缩短范围，`429` 按 `Retry-After` 秒数在本机保存等待期限，`409` 提示冲突或仍在处理。回执不明时保留表单，由用户以同一请求 ID、同一字节手动重试；修改表单或快照则换 ID。在线保留诊断 30 天，原文字反馈独立。
 
 ### 客户端启动请求
 
