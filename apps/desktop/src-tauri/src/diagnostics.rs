@@ -16,6 +16,7 @@ use std::{
         mpsc::{self, SyncSender},
         Arc, Mutex,
     },
+    time::Instant,
 };
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
@@ -132,36 +133,60 @@ impl Operation {
         channel: Channel,
         error: Option<ErrorCode>,
         status: Option<u16>,
+        started: Option<Instant>,
     ) {
-        self.write(self.module, stage, event, channel, error, status);
-    }
-
-    pub fn session(
-        &self,
-        stage: Stage,
-        event: Outcome,
-        channel: Channel,
-        error: Option<ErrorCode>,
-        status: Option<u16>,
-    ) {
-        self.write(Module::Session, stage, event, channel, error, status);
-    }
-
-    fn write(
-        &self,
-        module: Module,
-        stage: Stage,
-        event: Outcome,
-        channel: Channel,
-        error: Option<ErrorCode>,
-        status: Option<u16>,
-    ) {
+        let module = match stage {
+            Stage::Authentication | Stage::Renewal => Module::Session,
+            _ => self.module,
+        };
         let mut record = Record::new(&self.trace, module, stage, event);
         record.channel = Some(channel);
         record.error_code = error;
+        record.duration_ms = started.map(duration_ms);
         record.http_status =
             status.filter(|code| (100..=599).contains(code) || matches!(code, 901 | 904));
         self.sink.record(record);
+    }
+
+    pub fn finish_query(
+        &self,
+        stage: Stage,
+        event: Outcome,
+        channel: Channel,
+        error: Option<ErrorCode>,
+        status: Option<u16>,
+        started: Instant,
+    ) {
+        // 查询覆盖整个通道的一次尝试。另保留采集、导出或具体失败阶段，便于定位。
+        self.event(Stage::Query, event, channel, error, status, Some(started));
+        if stage != Stage::Query {
+            self.event(stage, event, channel, error, status, Some(started));
+        }
+    }
+
+    pub fn credit_capture(&self, channel: Channel, capture: &Value, started: Instant) {
+        let partial = capture["warnings"].as_array().is_some_and(|items| !items.is_empty());
+        self.finish_query(
+            Stage::Collect,
+            if partial { Outcome::Partial } else { Outcome::Succeeded },
+            channel,
+            partial.then_some(ErrorCode::InvalidResponse),
+            None,
+            started,
+        );
+    }
+}
+
+pub fn duration_ms(started: Instant) -> u32 {
+    started.elapsed().as_millis().min(86_400_000) as u32
+}
+
+pub fn write_error(error: &io::Error) -> ErrorCode {
+    match error.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => ErrorCode::InvalidData,
+        io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+        io::ErrorKind::StorageFull => ErrorCode::StorageFull,
+        _ => ErrorCode::WriteFailed,
     }
 }
 
@@ -722,6 +747,36 @@ mod tests {
 
     const FIXTURE: &str =
         include_str!("../../../../packages/contracts/fixtures/diagnostics-v1.json");
+
+    #[test]
+    fn credit_capture_never_records_warnings_or_confuses_partial_with_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Diagnostics::open(dir.path(), dir.path());
+        let op = Operation::new(log.clone(), Uuid::new_v4().to_string(), Module::Credits);
+        let started = Instant::now() - std::time::Duration::from_millis(42);
+        for channel in [Channel::Api, Channel::Webview] {
+            op.credit_capture(channel, &serde_json::json!({"warnings":["private-example"]}), started);
+            op.credit_capture(channel, &serde_json::json!({"warnings":[]}), started);
+        }
+        let packed = log.freeze(24).unwrap().contents;
+        assert!(!packed.contains("private-example"));
+        let snapshot: Value = serde_json::from_str(&packed).unwrap();
+        let events = snapshot["events"].as_array().unwrap();
+        assert_eq!(events.len(), 8);
+        for channel in ["api", "webview"] {
+            for stage in ["query", "collect"] {
+                let matching: Vec<_> = events.iter().filter(|event| event["channel"] == channel && event["stage"] == stage).collect();
+                assert_eq!(matching[0]["event"], "partial");
+                assert_eq!(matching[0]["errorCode"], "invalid_response");
+                assert_eq!(matching[1]["event"], "succeeded");
+                assert!(matching[1]["errorCode"].is_null());
+                assert!(matching.iter().all(|event| event["durationMs"].as_u64().unwrap() >= 42));
+            }
+        }
+        if let Some(earlier) = started.checked_sub(std::time::Duration::from_secs(86_401)) {
+            assert_eq!(duration_ms(earlier), 86_400_000);
+        }
+    }
 
     #[test]
     fn rejects_sensitive_fields_and_packs_in_time_order() {

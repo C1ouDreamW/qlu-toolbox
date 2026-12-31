@@ -1,6 +1,6 @@
 use crate::{
     crypto::CryptoBox,
-    diagnostics::{Diagnostics, ErrorCode, Module, Outcome, Record, Stage},
+    diagnostics::{duration_ms, Diagnostics, ErrorCode, Module, Outcome, Record, Stage},
     identity::{AppPaths, BuildInfo},
     school_window::{self, GradeOptions, Request, ScheduleOptions},
     session_vault::SessionVault,
@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 use tauri::{utils::config::Color, Manager, State, Theme, Url, WebviewWindow};
 
@@ -42,7 +43,7 @@ impl Desktop {
                 "credit-report" => Module::Credits,
                 _ => return,
             };
-            diagnostics.record(Record::new(id, module, Stage::Collect, Outcome::Interrupted));
+            diagnostics.record(Record::new(id, module, None, Outcome::Interrupted));
         })?;
         let credit_rules = CreditRulesStore::new(&paths, crypto.clone());
         if !rehearsal {
@@ -68,6 +69,28 @@ impl Desktop {
 }
 
 type Response = Result<Value, String>;
+
+fn read_workbook<T: Serialize>(
+    diagnostics: &Diagnostics,
+    module: Module,
+    params: &Value,
+    read: fn(&Path) -> io::Result<T>,
+) -> Response {
+    let started = Instant::now();
+    let result = read(Path::new(string(params, "filePath")?));
+    // 原生失败保留错误类型，成功则由 Vue 完成行解析后记录整个阶段。
+    if let (Err(error), Some(trace)) = (&result, params["diagnosticTraceId"].as_str()) {
+        let mut record = Record::new(trace, module, Stage::Parse, Outcome::Failed);
+        record.duration_ms = Some(duration_ms(started));
+        record.error_code = Some(match error.kind() {
+            io::ErrorKind::InvalidData => ErrorCode::ParseFailed,
+            io::ErrorKind::InvalidInput => ErrorCode::InvalidData,
+            _ => ErrorCode::ReadFailed,
+        });
+        diagnostics.record(record);
+    }
+    response(result)
+}
 
 #[tauri::command]
 pub fn desktop_invoke(
@@ -156,12 +179,8 @@ pub fn desktop_invoke(
                 .list(params["limit"].as_u64().unwrap_or(50).min(200) as u32),
         ),
         "clearTasks" => response(state.tasks.clear()),
-        "parseScheduleSource" => response(workbook::read_schedule_file(Path::new(string(
-            &params, "filePath",
-        )?))),
-        "parseGradeWorkbook" => response(workbook::read_grade_file(Path::new(string(
-            &params, "filePath",
-        )?))),
+        "parseScheduleSource" => read_workbook(&state.diagnostics, Module::Schedule, &params, workbook::read_schedule_file),
+        "parseGradeWorkbook" => read_workbook(&state.diagnostics, Module::Gpa, &params, workbook::read_grade_file),
         "getCreditSnapshot" => response(state.credit_rules.progress_snapshot()),
         "clearCreditSnapshot" => {
             response(state.credit_rules.clear_progress_snapshot().map(|()| true))
@@ -492,6 +511,30 @@ fn explorer_select_arg(path: &Path) -> io::Result<std::ffi::OsString> {
     arg.push(path);
     arg.push("\"");
     Ok(arg)
+}
+
+#[cfg(test)]
+#[test]
+fn file_import_distinguishes_missing_and_damaged_workbooks_without_logging_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let diagnostics = Diagnostics::open(dir.path(), dir.path());
+    let path = dir.path().join("private-example.xlsx");
+    let trace = uuid::Uuid::new_v4().to_string();
+    let params = json!({"filePath": path, "diagnosticTraceId": trace});
+    assert!(read_workbook(&diagnostics, Module::Schedule, &params, workbook::read_schedule_file).is_err());
+    fs::write(path, b"PK\x03\x04broken").unwrap();
+    assert!(read_workbook(&diagnostics, Module::Gpa, &params, workbook::read_grade_file).is_err());
+    diagnostics.record(Record::new(&trace, Module::Credits, None, Outcome::Interrupted));
+    let packed = diagnostics.freeze(24).unwrap().contents;
+    assert!(!packed.contains("private-example"));
+    let snapshot: Value = serde_json::from_str(&packed).unwrap();
+    let events = snapshot["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|event| event["traceId"] == trace));
+    assert_eq!(events[0]["errorCode"], "read_failed");
+    assert_eq!(events[1]["errorCode"], "parse_failed");
+    assert!(events[1]["durationMs"].is_u64());
+    assert!(events[2].get("stage").is_none());
 }
 
 #[cfg(test)]

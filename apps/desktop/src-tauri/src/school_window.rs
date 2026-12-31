@@ -8,7 +8,7 @@ mod windows;
 
 use crate::{
     crypto::CryptoBox,
-    diagnostics::{Channel as DiagnosticChannel, ErrorCode, Module, Operation, Outcome as DiagnosticOutcome, Stage},
+    diagnostics::{write_error, Channel as DiagnosticChannel, ErrorCode, Module, Operation, Outcome as DiagnosticOutcome, Stage},
     identity::AppPaths,
     school_api::{self, ApiOutcome, CancelHandle},
     session_vault::{CookieJar, SessionVault},
@@ -52,8 +52,9 @@ const GRADE_SCRIPT: &str = include_str!("../../../../packages/school-web/grade-e
 const CREDIT_SCRIPT: &str = include_str!("../../../../packages/school-web/credit-capture.js");
 const TRANSPORT: &str = include_str!("school_window/transport.js");
 const NETWORK_ERROR: &str = "访问教务超时，请检查校园网或学校 VPN 后重试";
-const DOWNLOAD_FAILED: &str = "教务下载未完成";
-const DOWNLOAD_SIZE_ERROR: &str = "教务下载为空或超过 20 MB 限制";
+type DownloadError = (ErrorCode, &'static str);
+const DOWNLOAD_FAILED: DownloadError = (ErrorCode::NetworkUnavailable, "教务下载未完成");
+const DOWNLOAD_SIZE_ERROR: DownloadError = (ErrorCode::InvalidData, "教务下载为空或超过 20 MB 限制");
 pub(crate) const EXPORT_COLUMNS: [&str; 9] = [
     "kcmc@课程名称",
     "xnmmc@学年",
@@ -102,13 +103,14 @@ enum ActiveTask {
         task_id: String,
         event_name: &'static str,
         cancel: CancelHandle,
-        awaiting_credit_analysis: bool,
+        analysis_started: Option<Instant>,
         task_store: TaskStore,
         credit_dir: PathBuf,
     },
     WebView {
         task_id: String,
         event_name: &'static str,
+        module: Module,
         task_store: TaskStore,
     },
 }
@@ -272,6 +274,7 @@ struct Session {
     request: Request,
     mode: WebViewMode,
     phase: Phase,
+    phase_started: Instant,
     gate: Gate,
     task_id: String,
     session_id: Uuid,
@@ -297,7 +300,7 @@ enum NativeEvent {
     #[cfg(target_os = "macos")]
     MacPage(String, u64),
     Message(String, String),
-    NativeDownload(Result<(), &'static str>),
+    NativeDownload(Result<(), DownloadError>),
     #[cfg(target_os = "macos")]
     NetworkFailure,
     #[cfg(target_os = "macos")]
@@ -353,6 +356,7 @@ pub fn start_task(
         *slot = Some(ActiveTask::WebView {
             task_id: id.clone(),
             event_name,
+            module: request.diagnostic_module(),
             task_store: tasks.clone(),
         });
         id
@@ -439,7 +443,7 @@ fn spawn_api_task(
     cancel_token.diagnostics = Operation::in_app(app, &task_id, request.diagnostic_module());
     if initial_jar.is_some() {
         if let Some(op) = &cancel_token.diagnostics {
-            op.session(Stage::Authentication, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+            op.event(Stage::Authentication, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None, None);
         }
     }
     let cancel_observer = cancel_token.clone();
@@ -453,7 +457,7 @@ fn spawn_api_task(
             task_id: task_id.clone(),
             event_name,
             cancel: cancel_handle,
-            awaiting_credit_analysis: false,
+            analysis_started: None,
             task_store: tasks.clone(),
             credit_dir,
         });
@@ -522,15 +526,16 @@ fn spawn_api_task(
                 release_active_task(&task_id_worker);
             }
             ApiOutcome::CreditCaptured { capture, directory } => {
+                let started = Instant::now();
                 if let Ok(mut slot) = active_task().lock() {
                     if let Some(ActiveTask::Api {
                         task_id: id,
-                        awaiting_credit_analysis,
+                        analysis_started,
                         ..
                     }) = slot.as_mut()
                     {
                         if id == &task_id_worker {
-                            *awaiting_credit_analysis = true;
+                            *analysis_started = Some(started);
                         }
                     }
                 }
@@ -555,7 +560,7 @@ fn spawn_api_task(
                             slot.as_ref(),
                             Some(ActiveTask::Api {
                                 task_id: id,
-                                awaiting_credit_analysis: true,
+                                analysis_started: Some(_),
                                 ..
                             }) if id == &tid
                         );
@@ -566,6 +571,7 @@ fn spawn_api_task(
                         }
                     });
                     if timed_out.is_some() {
+                        record_api_analysis(&app_timeout, &tid, started, TaskEnd::Failed, Some(ErrorCode::Timeout));
                         let _ = tasks_timeout.finish(&tid, TaskEnd::Failed, "", "学分统计分析超时");
                         emit_task_event(
                             &app_timeout,
@@ -583,6 +589,9 @@ fn spawn_api_task(
                     WebViewMode::FullWorkflow
                 };
                 if cancel_observer.is_cancelled() {
+                    if let Some(op) = &cancel_observer.diagnostics {
+                        op.event(Stage::Authentication, DiagnosticOutcome::Cancelled, DiagnosticChannel::Api, None, None, None);
+                    }
                     let _ = tasks.finish(&task_id_worker, TaskEnd::Cancelled, "", "操作已取消");
                     emit_task_event(
                         &app_handle,
@@ -601,6 +610,7 @@ fn spawn_api_task(
                         *slot = Some(ActiveTask::WebView {
                             task_id: task_id_worker.clone(),
                             event_name,
+                            module: request.diagnostic_module(),
                             task_store: tasks.clone(),
                         });
                     } else {
@@ -647,6 +657,9 @@ fn spawn_api_task(
             }
             ApiOutcome::FallbackToWebView { reason } => {
                 if cancel_observer.is_cancelled() {
+                    if let Some(op) = &cancel_observer.diagnostics {
+                        op.event(Stage::Navigate, DiagnosticOutcome::Cancelled, DiagnosticChannel::Api, None, None, None);
+                    }
                     let _ = tasks.finish(&task_id_worker, TaskEnd::Cancelled, "", "操作已取消");
                     emit_task_event(
                         &app_handle,
@@ -665,6 +678,7 @@ fn spawn_api_task(
                         *slot = Some(ActiveTask::WebView {
                             task_id: task_id_worker.clone(),
                             event_name,
+                            module: request.diagnostic_module(),
                             task_store: tasks.clone(),
                         });
                     } else {
@@ -775,13 +789,20 @@ fn start_webview_with_task(
     if SESSION.with(|slot| slot.borrow().is_some()) || app.get_window(LABEL).is_some() {
         return Err("已有教务任务正在运行".into());
     }
-    if let Some(op) = Operation::in_app(app, &task_id, request.diagnostic_module()) {
-        op.event(Stage::Navigate, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None);
-        op.session(Stage::Authentication, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None);
+    let phase_started = Instant::now();
+    let diagnostics = Operation::in_app(app, &task_id, request.diagnostic_module());
+    if let Some(op) = &diagnostics {
+        op.event(Stage::Navigate, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None, None);
     }
+    let startup_failure = |code| {
+        if let Some(op) = &diagnostics {
+            op.event(Stage::Navigate, DiagnosticOutcome::Failed, DiagnosticChannel::Webview, Some(code), None, Some(phase_started));
+        }
+    };
     let temp = tempfile::Builder::new()
         .prefix("lumatile-school-")
         .tempdir()
+        .inspect_err(|error| startup_failure(write_error(error)))
         .map_err(|e| e.to_string())?;
     let (_, title, _) = request.metadata();
     let window = WindowBuilder::new(app, LABEL)
@@ -790,6 +811,7 @@ fn start_webview_with_task(
         .min_inner_size(700.0, 480.0)
         .visible(false)
         .build()
+        .inspect_err(|_| startup_failure(ErrorCode::Unexpected))
         .map_err(|e| e.to_string())?;
     let session_id = Uuid::new_v4();
     let events = event_queue(app, session_id);
@@ -821,7 +843,8 @@ fn start_webview_with_task(
     #[cfg(target_os = "macos")]
     let builder = {
         use wry::WebViewBuilderExtMacos;
-        let config = macos::configuration(&app.config().identifier, keep, events.clone())?;
+        let config = macos::configuration(&app.config().identifier, keep, events.clone())
+            .inspect_err(|_| startup_failure(ErrorCode::Unexpected))?;
         WebViewBuilder::new().with_webview_configuration(config)
     };
     let builder = builder
@@ -843,14 +866,17 @@ fn start_webview_with_task(
     let view = match view {
         Ok(view) => view,
         Err(error) => {
+            startup_failure(ErrorCode::Unexpected);
             let _ = window.destroy();
             return Err(format!("无法启动教务 WebView：{error}"));
         }
     };
     #[cfg(target_os = "macos")]
-    let navigation = macos::install_navigation(&view, session_id, events.clone())?;
+    let navigation = macos::install_navigation(&view, session_id, events.clone())
+        .inspect_err(|_| startup_failure(ErrorCode::Unexpected))?;
     #[cfg(target_os = "windows")]
     if let Err(error) = windows::install_hooks(&view, session_id, events.clone()) {
+        startup_failure(ErrorCode::Unexpected);
         drop(view);
         let _ = window.destroy();
         return Err(format!("无法初始化教务下载校验：{error}"));
@@ -884,6 +910,7 @@ fn start_webview_with_task(
         request,
         mode,
         phase: Phase::Login,
+        phase_started,
         gate: Gate::new(Instant::now() + Duration::from_secs(300)),
         task_id,
         session_id,
@@ -902,7 +929,7 @@ fn start_webview_with_task(
     };
     session.status("login", initial_note.unwrap_or("请在教务窗口手动登录"));
     session.arm_timeout();
-    let shown = session.window.show().map_err(|_| "无法显示教务窗口".to_owned());
+    let shown = session.window.show().map_err(|_| (ErrorCode::Unexpected, "无法显示教务窗口"));
     #[cfg(target_os = "windows")]
     let shown = shown.and_then(|()| {
         if !saved_cookies.is_empty() {
@@ -911,14 +938,18 @@ fn start_webview_with_task(
         session
             .view
             .load_url(LOGIN_URL)
-            .map_err(|_| NETWORK_ERROR.to_owned())
+            .map_err(|_| (ErrorCode::NetworkUnavailable, NETWORK_ERROR))
     });
     #[cfg(target_os = "macos")]
     let should_inject = shown.is_ok();
     SESSION.with(|slot| *slot.borrow_mut() = Some(session));
-    if let Err(error) = shown {
-        finish_current(session_id, TaskEnd::Failed, json!({"message": error}));
-        return Err(error);
+    if let Err((code, error)) = shown {
+        finish_current(session_id, TaskEnd::Failed, json!({"message": error}), Some((Stage::Navigate, code)));
+        return Err(error.into());
+    }
+    if let Some(op) = &diagnostics {
+        op.event(Stage::Navigate, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None, Some(phase_started));
+        op.event(Stage::Authentication, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None, None);
     }
     #[cfg(target_os = "macos")]
     if should_inject {
@@ -959,6 +990,22 @@ enum DispatchAction {
     HandoffLoginToApi,
 }
 
+struct CaptureError {
+    stage: Stage,
+    code: ErrorCode,
+    message: String,
+}
+
+impl CaptureError {
+    fn new(stage: Stage, code: ErrorCode, message: impl ToString) -> Self {
+        Self { stage, code, message: message.to_string() }
+    }
+
+    fn invalid(message: impl ToString) -> Self {
+        Self::new(Stage::Parse, ErrorCode::InvalidData, message)
+    }
+}
+
 fn dispatch(id: Uuid, event: NativeEvent) {
     let outcome = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -969,7 +1016,7 @@ fn dispatch(id: Uuid, event: NativeEvent) {
                 .view
                 .load_url(LOGIN_URL)
                 .map(|()| None)
-                .map_err(|_| NETWORK_ERROR.to_owned()),
+                .map_err(|_| CaptureError::new(Stage::Authentication, ErrorCode::NetworkUnavailable, NETWORK_ERROR)),
             #[cfg(target_os = "macos")]
             NativeEvent::CookiesReady(_) => Ok(None),
             #[cfg(target_os = "windows")]
@@ -985,12 +1032,14 @@ fn dispatch(id: Uuid, event: NativeEvent) {
             NativeEvent::Message(uri, raw) => session.receive(&uri, &raw),
             NativeEvent::NativeDownload(result) => session.finish_native_download(result),
             #[cfg(target_os = "macos")]
-            NativeEvent::NetworkFailure => Err("无法加载教务页面，请检查校园网或学校 VPN".into()),
+            NativeEvent::NetworkFailure => Err(CaptureError::new(
+                session.current_stage(), ErrorCode::NetworkUnavailable, "无法加载教务页面，请检查校园网或学校 VPN",
+            )),
             #[cfg(target_os = "macos")]
             NativeEvent::ScriptFailure(token, generation)
                 if session.gate.token == token && session.navigation.generation() == generation =>
             {
-                Err("无法执行教务采集脚本，请重新打开教务任务".into())
+                Err(CaptureError::new(session.current_stage(), ErrorCode::Unexpected, "无法执行教务采集脚本，请重新打开教务任务"))
             }
             #[cfg(target_os = "macos")]
             NativeEvent::ScriptFailure(_, _) => Ok(None),
@@ -998,19 +1047,21 @@ fn dispatch(id: Uuid, event: NativeEvent) {
                 TaskEnd::Interrupted,
                 json!({"message": "教务窗口已关闭"}),
             ))),
-            NativeEvent::Timeout(token) if session.gate.token == token => Err(NETWORK_ERROR.into()),
+            NativeEvent::Timeout(token) if session.gate.token == token => {
+                Err(CaptureError::new(session.current_stage(), ErrorCode::Timeout, NETWORK_ERROR))
+            }
             NativeEvent::Timeout(_) => Ok(None),
         })
     });
     match outcome {
-        Some(Ok(Some(DispatchAction::Finish(status, event)))) => finish_current(id, status, event),
+        Some(Ok(Some(DispatchAction::Finish(status, event)))) => finish_current(id, status, event, None),
         Some(Ok(Some(DispatchAction::HandoffLoginToApi))) => handoff_login_to_api(id),
-        Some(Err(message)) => finish_current(id, TaskEnd::Failed, json!({"message": message})),
+        Some(Err(error)) => finish_current(id, TaskEnd::Failed, json!({"message": error.message}), Some((error.stage, error.code))),
         _ => {}
     }
 }
 
-type Outcome = Result<Option<DispatchAction>, String>;
+type Outcome = Result<Option<DispatchAction>, CaptureError>;
 
 fn handoff_login_to_api(id: Uuid) {
     let session = SESSION.with(|slot| {
@@ -1031,6 +1082,9 @@ fn handoff_login_to_api(id: Uuid) {
     let app_for_cb = app.clone();
     let app_for_timeout = app.clone();
     let event_name = session.request.metadata().2;
+    let diagnostics = session.diagnostics();
+    let timeout_diagnostics = diagnostics.clone();
+    let phase_started = session.phase_started;
     let task_id = session.task_id.clone();
     let paths = session.paths.clone_paths();
     let crypto = session.crypto.clone();
@@ -1123,6 +1177,9 @@ fn handoff_login_to_api(id: Uuid) {
                 }
             } else {
                 let reason = "未能读取到登录态，请在教务窗口继续操作";
+                if let Some(op) = &diagnostics {
+                    op.event(Stage::Authentication, DiagnosticOutcome::Fallback, DiagnosticChannel::Webview, Some(ErrorCode::ReadFailed), None, Some(phase_started));
+                }
                 if let Err(error) = start_webview_with_task(
                     &app,
                     &paths,
@@ -1170,6 +1227,9 @@ fn handoff_login_to_api(id: Uuid) {
             });
             if still_active {
                 let message = "读取登录态超时，请重试";
+                if let Some(op) = &timeout_diagnostics {
+                    op.event(Stage::Authentication, DiagnosticOutcome::Failed, DiagnosticChannel::Webview, Some(ErrorCode::Timeout), None, Some(phase_started));
+                }
                 let _ = tasks_timeout.finish(&task_id_timeout, TaskEnd::Failed, "", message);
                 emit_task_event(
                     &app_for_timeout_err,
@@ -1183,7 +1243,22 @@ fn handoff_login_to_api(id: Uuid) {
     });
 }
 
-fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
+fn task_outcome(status: TaskEnd) -> DiagnosticOutcome {
+    match status {
+        TaskEnd::Success => DiagnosticOutcome::Succeeded,
+        TaskEnd::Failed => DiagnosticOutcome::Failed,
+        TaskEnd::Cancelled => DiagnosticOutcome::Cancelled,
+        TaskEnd::Interrupted => DiagnosticOutcome::Interrupted,
+    }
+}
+
+fn record_api_analysis(app: &AppHandle, id: &str, started: Instant, status: TaskEnd, error: Option<ErrorCode>) {
+    if let Some(op) = Operation::in_app(app, id, Module::Credits) {
+        op.event(Stage::Calculate, task_outcome(status), DiagnosticChannel::Api, error, None, Some(started));
+    }
+}
+
+fn finish_current(id: Uuid, status: TaskEnd, mut event: Value, failure: Option<(Stage, ErrorCode)>) {
     let session = SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot
@@ -1197,20 +1272,16 @@ fn finish_current(id: Uuid, status: TaskEnd, mut event: Value) {
     });
     if let Some(session) = session {
         if let Some(op) = session.diagnostics() {
-            let (stage, outcome, code) = match status {
-                TaskEnd::Success => {
-                    let stage = match session.request {
-                        Request::Grade(_) => Stage::Export,
-                        Request::Credit => Stage::Calculate,
-                        Request::Schedule(_) => Stage::Collect,
-                    };
-                    (stage, DiagnosticOutcome::Succeeded, None)
+            // 演练模式仅验证学分采集，未发起分析，采集结果已单独记录。
+            if !matches!(status, TaskEnd::Success) || session.phase != Phase::Credit || session.awaiting_credit_analysis {
+                let stage = failure.map_or_else(|| session.current_stage(), |(stage, _)| stage);
+                let code = failure.map(|(_, code)| code);
+                if session.phase == Phase::Login || session.awaiting_credit_analysis {
+                    op.event(stage, task_outcome(status), DiagnosticChannel::Webview, code, None, Some(session.phase_started));
+                } else {
+                    op.finish_query(stage, task_outcome(status), DiagnosticChannel::Webview, code, None, session.phase_started);
                 }
-                TaskEnd::Failed => (Stage::Collect, DiagnosticOutcome::Failed, Some(ErrorCode::InvalidResponse)),
-                TaskEnd::Cancelled => (Stage::Collect, DiagnosticOutcome::Cancelled, None),
-                TaskEnd::Interrupted => (Stage::Collect, DiagnosticOutcome::Interrupted, None),
-            };
-            op.event(stage, outcome, DiagnosticChannel::Webview, code, None);
+            }
         }
         let path = event["path"].as_str().unwrap_or_default();
         let message = event["message"].as_str().unwrap_or_default();
@@ -1278,12 +1349,13 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
             task_id: String,
             event_name: &'static str,
             cancel: CancelHandle,
-            awaiting_credit_analysis: bool,
+            analysis_started: Option<Instant>,
             task_store: TaskStore,
         },
         PendingWebView {
             task_id: String,
             event_name: &'static str,
+            module: Module,
             task_store: TaskStore,
         },
     }
@@ -1293,7 +1365,7 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
                 task_id,
                 event_name,
                 cancel,
-                awaiting_credit_analysis,
+                analysis_started,
                 task_store,
                 ..
             }) if *event_name == event && command == "cancel" => {
@@ -1301,10 +1373,10 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
                     task_id: task_id.clone(),
                     event_name: *event_name,
                     cancel: cancel.clone(),
-                    awaiting_credit_analysis: *awaiting_credit_analysis,
+                    analysis_started: *analysis_started,
                     task_store: task_store.clone(),
                 };
-                if *awaiting_credit_analysis {
+                if analysis_started.is_some() {
                     slot.take();
                 }
                 Some(res)
@@ -1312,6 +1384,7 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
             Some(ActiveTask::WebView {
                 task_id,
                 event_name,
+                module,
                 task_store,
             }) if *event_name == event && command == "cancel" => {
                 let session_exists = SESSION.with(|s| s.borrow().is_some());
@@ -1319,6 +1392,7 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
                     let res = PendingCancel::PendingWebView {
                         task_id: task_id.clone(),
                         event_name: *event_name,
+                        module: *module,
                         task_store: task_store.clone(),
                     };
                     slot.take();
@@ -1336,11 +1410,12 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
                 task_id,
                 event_name,
                 cancel,
-                awaiting_credit_analysis,
+                analysis_started,
                 task_store,
             } => {
                 cancel.cancel();
-                if awaiting_credit_analysis {
+                if let Some(started) = analysis_started {
+                    record_api_analysis(app, &task_id, started, TaskEnd::Cancelled, None);
                     let _ = task_store.finish(&task_id, TaskEnd::Cancelled, "", "操作已取消");
                     emit_task_event(
                         app,
@@ -1353,8 +1428,12 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
             PendingCancel::PendingWebView {
                 task_id,
                 event_name,
+                module,
                 task_store,
             } => {
+                if let Some(op) = Operation::in_app(app, &task_id, module) {
+                    op.event(Stage::Authentication, DiagnosticOutcome::Cancelled, DiagnosticChannel::Webview, None, None, None);
+                }
                 let _ = task_store.finish(&task_id, TaskEnd::Cancelled, "", "操作已取消");
                 emit_task_event(
                     app,
@@ -1376,13 +1455,13 @@ pub fn command(app: &AppHandle, event: &str, command: &str) -> Result<bool, Stri
     });
     let Some(id) = id else { return Ok(false) };
     match command {
-        "cancel" => finish_current(id, TaskEnd::Cancelled, json!({"message": "操作已取消"})),
+        "cancel" => finish_current(id, TaskEnd::Cancelled, json!({"message": "操作已取消"}), None),
         "continue" => {
             SESSION.with(|slot| {
                 let mut slot = slot.borrow_mut();
                 let session = slot.as_mut().expect("当前任务存在");
                 if let Some(url) = session.last_page.clone() {
-                    session.page(url.as_str())?;
+                    session.page(url.as_str()).map_err(|error| error.message)?;
                 }
                 session
                     .window
@@ -1401,7 +1480,7 @@ pub fn credit_analysis_finished(app: &AppHandle, task_id: &str, success: bool) -
             slot.as_ref(),
             Some(ActiveTask::Api {
                 task_id: id,
-                awaiting_credit_analysis: true,
+                analysis_started: Some(_),
                 ..
             }) if id == task_id
         );
@@ -1414,12 +1493,13 @@ pub fn credit_analysis_finished(app: &AppHandle, task_id: &str, success: bool) -
                 event_name,
                 task_store,
                 credit_dir,
+                analysis_started: Some(started),
                 ..
-            }) => Some((task_id, event_name, task_store, credit_dir)),
+            }) => Some((task_id, event_name, task_store, credit_dir, started)),
             _ => None,
         }
     });
-    if let Some((tid, event_name, task_store, credit_dir)) = api_finished {
+    if let Some((tid, event_name, task_store, credit_dir, started)) = api_finished {
         let (status, event) = if success {
             (
                 TaskEnd::Success,
@@ -1433,6 +1513,7 @@ pub fn credit_analysis_finished(app: &AppHandle, task_id: &str, success: bool) -
         };
         let path = event["path"].as_str().unwrap_or_default();
         let message = event["message"].as_str().unwrap_or_default();
+        record_api_analysis(app, &tid, started, status, (!success).then_some(ErrorCode::ParseFailed));
         let _ = task_store.finish(&tid, status, path, message);
         emit_task_event(app, event_name, &tid, event);
         return Ok(true);
@@ -1457,7 +1538,7 @@ pub fn credit_analysis_finished(app: &AppHandle, task_id: &str, success: bool) -
             _ => json!({"message": "未能完成学分统计"}),
         }
     });
-    finish_current(id, status, event);
+    finish_current(id, status, event, (!success).then_some((Stage::Calculate, ErrorCode::ParseFailed)));
     Ok(true)
 }
 
@@ -1555,6 +1636,15 @@ fn mac_school_store(identifier: &str) -> [u8; 16] {
 }
 
 impl Session {
+    fn current_stage(&self) -> Stage {
+        match self.phase {
+            Phase::Login => Stage::Authentication,
+            Phase::Credit if self.awaiting_credit_analysis => Stage::Calculate,
+            Phase::Grade => Stage::Export,
+            Phase::Schedule | Phase::Credit => Stage::Collect,
+        }
+    }
+
     fn diagnostics(&self) -> Option<Operation> {
         Operation::in_app(self.window.app_handle(), &self.task_id, self.request.diagnostic_module())
     }
@@ -1617,7 +1707,7 @@ impl Session {
         page: &str,
         script: &str,
         config: Value,
-    ) -> Result<(), String> {
+    ) -> Result<(), CaptureError> {
         let args = json!({"taskToken": self.gate.token, "page": page, "workflow": workflow, "config": config});
         let script = format!("{TRANSPORT}({args}, () => {{\n{script}\n}});");
         #[cfg(target_os = "macos")]
@@ -1630,7 +1720,7 @@ impl Session {
         {
             self.view
                 .evaluate_script(&script)
-                .map_err(|_| "无法初始化教务采集脚本".into())
+                .map_err(|_| CaptureError::new(self.current_stage(), ErrorCode::Unexpected, "无法初始化教务采集脚本"))
         }
     }
 
@@ -1656,7 +1746,7 @@ impl Session {
                     return Ok(Some(DispatchAction::HandoffLoginToApi));
                 }
                 if let Some(op) = self.diagnostics() {
-                    op.session(Stage::Authentication, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+                    op.event(Stage::Authentication, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None, Some(self.phase_started));
                 }
                 if self.keep_login {
                     self.capture_cookies_snapshot();
@@ -1674,18 +1764,22 @@ impl Session {
             Message::DirectUnavailable if self.phase == Phase::Schedule => {
                 self.status("query", "网页读取未完成，请使用教务页面的“输出EXCEL”");
             }
-            Message::CaptureFailed => return Err("未能读取完整教务数据，请重新登录后再试".into()),
+            Message::CaptureFailed => return Err(CaptureError::new(
+                self.current_stage(), ErrorCode::InvalidResponse, "未能读取完整教务数据，请重新登录后再试",
+            )),
             Message::Begin { kind, size, sha256 } if self.phase.accepts(kind) => {
                 if self.native_download.is_some() {
                     return Ok(None);
                 }
-                self.gate.begin(kind, size, sha256)?;
+                self.gate.begin(kind, size, sha256).map_err(CaptureError::invalid)?;
             }
             Message::Chunk { offset, data } if self.gate.transferring() => {
-                self.gate.chunk(offset, data)?
+                self.gate.chunk(offset, data).map_err(CaptureError::invalid)?
             }
             Message::End if self.gate.transferring() => {
-                let (kind, bytes) = self.gate.end()?;
+                let (kind, bytes) = self.gate.end().map_err(|message| {
+                    CaptureError::new(Stage::Collect, ErrorCode::IntegrityFailed, message)
+                })?;
                 return self.complete(kind, &bytes);
             }
             _ => {}
@@ -1693,10 +1787,11 @@ impl Session {
         Ok(None)
     }
 
-    fn navigate(&mut self, phase: Phase) -> Result<(), String> {
+    fn navigate(&mut self, phase: Phase) -> Result<(), CaptureError> {
         let (path, module, _) = phase.page().expect("采集阶段应具有页面");
+        self.phase_started = Instant::now();
         if let Some(op) = self.diagnostics() {
-            op.event(Stage::Query, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None);
+            op.event(Stage::Query, DiagnosticOutcome::Started, DiagnosticChannel::Webview, None, None, None);
         }
         self.phase = phase;
         self.last_page = None;
@@ -1714,7 +1809,7 @@ impl Session {
                 "{}{path}?gnmkdm={module}&layout=default",
                 transfer::ACADEMIC_ORIGIN
             ))
-            .map_err(|_| NETWORK_ERROR.into())
+            .map_err(|_| CaptureError::new(Stage::Query, ErrorCode::NetworkUnavailable, NETWORK_ERROR))
     }
 
     fn arm_timeout(&self) {
@@ -1783,17 +1878,17 @@ impl Session {
         Some(path)
     }
 
-    fn finish_native_download(&mut self, result: Result<(), &'static str>) -> Outcome {
+    fn finish_native_download(&mut self, result: Result<(), DownloadError>) -> Outcome {
         let Some((token, path, kind)) = self.native_download.take() else {
             return Ok(None);
         };
         if token != self.gate.token {
             return Ok(None);
         }
-        result?;
+        result.map_err(|(code, message)| CaptureError::new(Stage::Download, code, message))?;
         // 原生下载的数据来自 WebView 校验过的 HTTPS 响应，只允许读取本任务私有路径。
         // SHA-256 由跨 WebView 消息传输通道提供并校验。
-        let bytes = read_download(&path)?;
+        let bytes = read_download(&path).map_err(|(code, message)| CaptureError::new(Stage::Download, code, message))?;
         self.gate.deadline = Instant::now();
         self.complete(kind, &bytes)
     }
@@ -1801,64 +1896,62 @@ impl Session {
     fn complete(&mut self, kind: PayloadKind, bytes: &[u8]) -> Outcome {
         let event = match kind {
             PayloadKind::ScheduleDom => {
-                let dom: Value = serde_json::from_slice(bytes).map_err(|_| "网页课表格式无效")?;
+                let dom: Value = serde_json::from_slice(bytes)
+                    .map_err(|_| CaptureError::new(Stage::Parse, ErrorCode::ParseFailed, "网页课表格式无效"))?;
                 if !dom["records"]
                     .as_array()
                     .is_some_and(|records| !records.is_empty())
                 {
-                    return Err("没有找到完整的网页课表".into());
+                    let code = if dom["records"].is_array() { ErrorCode::EmptyResult } else { ErrorCode::InvalidResponse };
+                    return Err(CaptureError::new(Stage::Collect, code, "没有找到完整的网页课表"));
                 }
                 json!({"kind": "qlu-dom", "fileName": "教务网页课表", "dom": dom})
             }
             PayloadKind::ScheduleFile => {
-                let extension = workbook::export_extension(bytes).map_err(|err| err.to_string())?;
+                let extension = workbook::export_extension(bytes).map_err(CaptureError::invalid)?;
                 serde_json::to_value(
                     workbook::read_schedule_bytes(format!("教务课表.{extension}"), bytes)
-                        .map_err(|err| err.to_string())?,
+                        .map_err(|error| CaptureError::new(Stage::Parse, ErrorCode::ParseFailed, error))?,
                 )
-                .map_err(|_| "课表数据无效")?
+                .map_err(|_| CaptureError::invalid("课表数据无效"))?
             }
             PayloadKind::GradeFile => {
                 let Request::Grade(options) = &self.request else {
                     return Ok(None);
                 };
                 self.status("validate", "正在校验成绩文件");
-                let extension = workbook::export_extension(bytes).map_err(|err| err.to_string())?;
+                let extension = workbook::export_extension(bytes).map_err(CaptureError::invalid)?;
                 let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
                 let term = if options.semester == "3" { 1 } else { 2 };
                 let file = options.output_dir.join(format!(
                     "齐鲁工业大学分项成绩_{}_第{term}学期_{stamp}.{extension}",
                     options.academic_year
                 ));
-                match workbook::save_grade_export(&file, bytes, term) {
-                    Ok(()) => {
-                        if let Some(op) = self.diagnostics() {
-                            op.event(Stage::Save, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
-                        }
-                    }
+                let diagnostics = self.diagnostics();
+                let log = diagnostics.as_ref().map(|op| (op, DiagnosticChannel::Webview));
+                match workbook::save_grade_export(&file, bytes, term, self.grade_attempt < 2, log) {
+                    Ok(()) => {}
                     Err(workbook::GradeExportError::SemesterMismatch) if self.grade_attempt < 2 => {
+                        if let Some(op) = &diagnostics {
+                            op.event(Stage::Query, DiagnosticOutcome::Retry, DiagnosticChannel::Webview, Some(ErrorCode::InvalidData), None, Some(self.phase_started));
+                        }
                         self.grade_attempt += 1;
                         self.navigate(Phase::Grade)?;
                         return Ok(None);
                     }
-                    Err(error) => {
-                        if let Some(op) = self.diagnostics() {
-                            op.event(Stage::Save, DiagnosticOutcome::Failed, DiagnosticChannel::Webview, Some(ErrorCode::WriteFailed), None);
-                        }
-                        return Err(error.to_string());
-                    }
+                    Err(error) => return Err(CaptureError::new(Stage::Export, error.code(), error)),
                 }
                 json!({"path": file})
             }
             PayloadKind::AcademicProgress => {
-                let raw: Value =
-                    serde_json::from_slice(bytes).map_err(|_| "学业进度数据格式无效")?;
+                let raw: Value = serde_json::from_slice(bytes)
+                    .map_err(|_| CaptureError::new(Stage::Parse, ErrorCode::ParseFailed, "学业进度数据格式无效"))?;
                 let capture = self
                     .credit_store
                     .save_progress_snapshot(&raw)
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|error| CaptureError::new(Stage::Save, write_error(&error), error))?;
                 if let Some(op) = self.diagnostics() {
-                    op.event(Stage::Collect, DiagnosticOutcome::Succeeded, DiagnosticChannel::Webview, None, None);
+                    op.credit_capture(DiagnosticChannel::Webview, &capture, self.phase_started);
                 }
                 let directory = &self.credit_store.directory;
                 #[cfg(debug_assertions)]
@@ -1869,6 +1962,7 @@ impl Session {
                     )));
                 }
                 self.awaiting_credit_analysis = true;
+                self.phase_started = Instant::now();
                 self.gate = Gate::new(Instant::now() + Duration::from_secs(60));
                 self.arm_timeout();
                 self.emit(json!({"type": "captured", "capture": capture, "path": directory}));
@@ -1884,22 +1978,22 @@ fn valid_download_length(length: i64) -> bool {
     length == -1 || (1..=MAX_WORKBOOK_BYTES as i64).contains(&length)
 }
 
-fn read_download(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| "教务下载文件不可用")?;
+fn read_download(path: &Path) -> Result<Vec<u8>, DownloadError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| (ErrorCode::ReadFailed, "教务下载文件不可用"))?;
     if !metadata.is_file() {
-        return Err("教务下载文件格式无效".into());
+        return Err((ErrorCode::InvalidData, "教务下载文件格式无效"));
     }
     if metadata.len() == 0 || metadata.len() > MAX_WORKBOOK_BYTES as u64 {
-        return Err(DOWNLOAD_SIZE_ERROR.into());
+        return Err(DOWNLOAD_SIZE_ERROR);
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .map_err(|_| "无法打开教务下载文件")?
+        .map_err(|_| (ErrorCode::ReadFailed, "无法打开教务下载文件"))?
         .take(MAX_WORKBOOK_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "无法读取教务下载文件")?;
+        .map_err(|_| (ErrorCode::ReadFailed, "无法读取教务下载文件"))?;
     if bytes.is_empty() || bytes.len() > MAX_WORKBOOK_BYTES {
-        return Err(DOWNLOAD_SIZE_ERROR.into());
+        return Err(DOWNLOAD_SIZE_ERROR);
     }
     Ok(bytes)
 }
@@ -1922,6 +2016,8 @@ mod download_tests {
     fn validates_actual_bytes_when_response_length_was_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("synthetic-download");
+        assert_eq!(read_download(&path).unwrap_err().0, ErrorCode::ReadFailed);
+        assert_eq!(read_download(dir.path()).unwrap_err().0, ErrorCode::InvalidData);
         fs::write(&path, b"synthetic workbook").unwrap();
         assert_eq!(read_download(&path).unwrap(), b"synthetic workbook");
 

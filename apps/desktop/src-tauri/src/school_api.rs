@@ -1,5 +1,5 @@
 use crate::{
-    diagnostics::{Channel, ErrorCode, Operation, Outcome, Stage},
+    diagnostics::{write_error, Channel, ErrorCode, Operation, Outcome, Stage},
     school_window::{GradeOptions, Request, ScheduleOptions, EXPORT_COLUMNS, GRADE_EXPORT_PATH},
     session_vault::{CookieJar, SessionVault, ACADEMIC_DOMAIN, SSO_DOMAIN},
     storage::CreditRulesStore,
@@ -19,7 +19,7 @@ use std::{
     pin::Pin,
     sync::OnceLock,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::Url;
 use tokio::sync::watch;
@@ -209,21 +209,47 @@ pub enum ApiOutcome {
 }
 
 enum RequestError {
-    SessionExpired,
+    SessionExpired(Option<u16>),
     RateLimited,
     DisallowedRedirect,
     Cancelled,
-    Transport(String),
+    Transport(String, ErrorCode),
+    Http(u16),
+    Parse(String),
+    Grade(String, ErrorCode),
+    Snapshot(std::io::Error),
+    AllLeavesFailed(Option<ErrorCode>, Option<u16>),
     Protocol(String),
 }
 
 impl RequestError {
+    fn transport(error: reqwest::Error, message: &str) -> Self {
+        let code = if error.is_timeout() { ErrorCode::Timeout } else { ErrorCode::NetworkUnavailable };
+        Self::Transport(message.into(), code)
+    }
+
+    fn status(&self) -> Option<u16> {
+        match self {
+            Self::RateLimited => Some(904),
+            Self::Http(status) => Some(*status),
+            Self::SessionExpired(status) | Self::AllLeavesFailed(_, status) => *status,
+            _ => None,
+        }
+    }
+
     fn diagnostic_code(&self) -> Option<ErrorCode> {
         Some(match self {
-            Self::SessionExpired => ErrorCode::SessionExpired,
+            Self::SessionExpired(Some(429 | 904)) => ErrorCode::RateLimited,
+            Self::SessionExpired(Some(400..=599)) => ErrorCode::HttpError,
+            Self::SessionExpired(_) => ErrorCode::SessionExpired,
+            Self::AllLeavesFailed(code, _) => return *code,
             Self::RateLimited => ErrorCode::RateLimited,
             Self::DisallowedRedirect => ErrorCode::PermissionDenied,
-            Self::Transport(_) => ErrorCode::NetworkUnavailable,
+            Self::Transport(_, code) | Self::Grade(_, code) => *code,
+            Self::Http(429) => ErrorCode::RateLimited,
+            Self::Http(_) => ErrorCode::HttpError,
+            Self::Parse(_) => ErrorCode::ParseFailed,
+            Self::Snapshot(error) => write_error(error),
             Self::Protocol(_) => ErrorCode::InvalidResponse,
             Self::Cancelled => return None,
         })
@@ -327,7 +353,7 @@ impl ApiSession {
             .cancel
             .race(req.send())
             .await?
-            .map_err(|_| RequestError::Transport("访问教务接口失败或超时，请检查校园网或 VPN".into()))?;
+            .map_err(|error| RequestError::transport(error, "访问教务接口失败或超时，请检查校园网或 VPN"))?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let set_cookies: Vec<&str> = headers
@@ -357,7 +383,7 @@ impl ApiSession {
                 .cancel
                 .race(response.chunk())
                 .await?
-                .map_err(|_| RequestError::Transport("读取教务响应中断".into()))?;
+                .map_err(|error| RequestError::transport(error, "读取教务响应中断"))?;
             let Some(chunk) = chunk else {
                 break;
             };
@@ -391,7 +417,7 @@ impl ApiSession {
                 .await?;
             match self.classify_response(&resp) {
                 Ok(()) => return Ok(resp),
-                Err(RequestError::SessionExpired) if !self.renew_attempted => {
+                Err(RequestError::SessionExpired(_)) if !self.renew_attempted => {
                     self.renew_attempted = true;
                     on_progress(ProgressUpdate {
                         stage: "login",
@@ -400,8 +426,9 @@ impl ApiSession {
                         total_steps,
                     });
                     if let Some(op) = &self.cancel.diagnostics {
-                        op.session(Stage::Renewal, Outcome::Retry, Channel::Api, Some(ErrorCode::SessionExpired), Some(resp.status));
+                        op.event(Stage::Renewal, Outcome::Retry, Channel::Api, Some(ErrorCode::SessionExpired), Some(resp.status), None);
                     }
+                    let started = Instant::now();
                     let renewed = self.silent_sso_renew().await;
                     if let Some(op) = &self.cancel.diagnostics {
                         let (outcome, error) = match &renewed {
@@ -409,7 +436,8 @@ impl ApiSession {
                             Err(RequestError::Cancelled) => (Outcome::Cancelled, None),
                             Err(error) => (Outcome::Failed, error.diagnostic_code()),
                         };
-                        op.session(Stage::Renewal, outcome, Channel::Api, error, None);
+                        let status = renewed.as_ref().err().and_then(RequestError::status);
+                        op.event(Stage::Renewal, outcome, Channel::Api, error, status, Some(started));
                     }
                     renewed?;
                 }
@@ -420,7 +448,7 @@ impl ApiSession {
 
     fn classify_response(&self, resp: &ApiResponse) -> Result<(), RequestError> {
         if resp.status == 901 {
-            return Err(RequestError::SessionExpired);
+            return Err(RequestError::SessionExpired(Some(resp.status)));
         }
         if resp.status == 904 {
             return Err(RequestError::RateLimited);
@@ -439,19 +467,16 @@ impl ApiSession {
                     || target.path().contains("login_slogin.html")
                     || target.path().contains("/login")
                 {
-                    return Err(RequestError::SessionExpired);
+                    return Err(RequestError::SessionExpired(Some(resp.status)));
                 }
             }
             return Err(RequestError::Protocol("教务接口返回了意外的重定向".into()));
         }
         if resp.status == 200 && looks_like_login_html(&resp.body, &resp.headers) {
-            return Err(RequestError::SessionExpired);
+            return Err(RequestError::SessionExpired(Some(resp.status)));
         }
         if !(200..300).contains(&resp.status) {
-            return Err(RequestError::Protocol(format!(
-                "教务接口返回 HTTP {}",
-                resp.status
-            )));
+            return Err(RequestError::Http(resp.status));
         }
         Ok(())
     }
@@ -487,7 +512,7 @@ impl ApiSession {
                 continue;
             }
             if self.origins.is_sso_url(&resp.url) {
-                return Err(RequestError::SessionExpired);
+                return Err(RequestError::SessionExpired(Some(resp.status)));
             }
             if self.origins.is_academic_url(&resp.url)
                 && resp.status == 200
@@ -496,11 +521,11 @@ impl ApiSession {
                 returned_to_academic = true;
                 break;
             }
-            return Err(RequestError::SessionExpired);
+            return Err(RequestError::SessionExpired(Some(resp.status)));
         }
 
         if !returned_to_academic {
-            return Err(RequestError::SessionExpired);
+            return Err(RequestError::SessionExpired(None));
         }
 
         // 用轻量业务接口确认会话已经可用。
@@ -508,17 +533,14 @@ impl ApiSession {
         let post_resp = self
             .send_once(Method::POST, &check_post, Some(""), true, MAX_JSON_BYTES)
             .await?;
-        let valid = if post_resp.status == 200 && !looks_like_login_html(&post_resp.body, &post_resp.headers) {
-            true
-        } else {
+        if post_resp.status != 200 || looks_like_login_html(&post_resp.body, &post_resp.headers) {
             let check_get = self.url(SESSION_CHECK_GET_PATH)?;
             let get_resp = self
                 .send_once(Method::GET, &check_get, None, false, MAX_JSON_BYTES)
                 .await?;
-            get_resp.status == 200 && !looks_like_login_html(&get_resp.body, &get_resp.headers)
-        };
-        if !valid {
-            return Err(RequestError::SessionExpired);
+            if get_resp.status != 200 || looks_like_login_html(&get_resp.body, &get_resp.headers) {
+                return Err(RequestError::SessionExpired(Some(get_resp.status)));
+            }
         }
         self.persist_jar();
         Ok(())
@@ -668,44 +690,56 @@ async fn run_task_with_origins(
     cancel: CancelToken,
     on_progress: &mut impl FnMut(ProgressUpdate),
 ) -> ApiOutcome {
+    let diagnostics = cancel.diagnostics.clone();
+    let started = Instant::now();
+    if let Some(op) = &diagnostics {
+        op.event(Stage::Query, Outcome::Started, Channel::Api, None, None, None);
+    }
     let mut session = match ApiSession::new(origins, vault, vault_epoch, initial_jar, keep_login, cancel) {
         Ok(session) => session,
-        Err(reason) => return ApiOutcome::FallbackToWebView { reason },
+        Err(reason) => {
+            if let Some(op) = &diagnostics {
+                op.event(Stage::Query, Outcome::Fallback, Channel::Api, Some(ErrorCode::Unexpected), None, Some(started));
+            }
+            return ApiOutcome::FallbackToWebView { reason };
+        }
     };
-    let diagnostics = session.cancel.diagnostics.clone();
-    if let Some(op) = &diagnostics {
-        op.event(Stage::Query, Outcome::Started, Channel::Api, None, None);
-    }
     let result = match request {
         Request::Schedule(options) => fetch_schedule(&mut session, options, on_progress).await,
         Request::Grade(options) => fetch_grade_export(&mut session, options, on_progress).await,
         Request::Credit => fetch_credit_report(&mut session, &credit_store, on_progress).await,
     };
     if let Some(op) = &diagnostics {
+        let record = |stage, event, error, status| {
+            op.finish_query(stage, event, Channel::Api, error, status, started);
+        };
         match &result {
-            Ok(ApiOutcome::Success(_)) | Ok(ApiOutcome::CreditCaptured { .. }) => {
+            Ok(ApiOutcome::CreditCaptured { capture, .. }) => op.credit_capture(Channel::Api, capture, started),
+            Ok(ApiOutcome::Success(_)) => {
                 let stage = if matches!(request, Request::Grade(_)) { Stage::Export } else { Stage::Collect };
-                op.event(stage, Outcome::Succeeded, Channel::Api, None, None);
+                record(stage, Outcome::Succeeded, None, None);
             }
             Ok(ApiOutcome::FallbackToWebView { .. }) => {
-                op.event(Stage::Query, Outcome::Fallback, Channel::Api, Some(ErrorCode::InvalidResponse), None);
+                record(Stage::Query, Outcome::Fallback, Some(ErrorCode::InvalidResponse), None);
             }
             Ok(ApiOutcome::Failed(_)) => {
-                op.event(Stage::Query, Outcome::Failed, Channel::Api, Some(ErrorCode::EmptyResult), None);
+                record(Stage::Query, Outcome::Failed, Some(ErrorCode::EmptyResult), None);
             }
             Ok(ApiOutcome::NeedsLogin { .. }) => {
-                op.session(Stage::Authentication, Outcome::Fallback, Channel::Api, Some(ErrorCode::SessionExpired), None);
+                record(Stage::Authentication, Outcome::Fallback, Some(ErrorCode::SessionExpired), None);
             }
             Ok(ApiOutcome::Cancelled) | Err(RequestError::Cancelled) => {
-                op.event(Stage::Query, Outcome::Cancelled, Channel::Api, None, None);
+                record(Stage::Query, Outcome::Cancelled, None, None);
             }
             Err(error) => {
-                let (outcome, status) = match error {
-                    RequestError::RateLimited => (Outcome::Fallback, Some(904)),
-                    RequestError::SessionExpired | RequestError::Protocol(_) => (Outcome::Fallback, None),
-                    _ => (Outcome::Failed, None),
+                let (stage, outcome) = match error {
+                    RequestError::Transport(..) | RequestError::DisallowedRedirect => (Stage::Query, Outcome::Failed),
+                    RequestError::Snapshot(_) => (Stage::Save, Outcome::Failed),
+                    RequestError::Grade(..) => (Stage::Export, Outcome::Fallback),
+                    RequestError::Parse(_) => (Stage::Parse, Outcome::Fallback),
+                    _ => (Stage::Query, Outcome::Fallback),
                 };
-                op.event(Stage::Query, outcome, Channel::Api, error.diagnostic_code(), status);
+                record(stage, outcome, error.diagnostic_code(), error.status());
             }
         }
     }
@@ -715,15 +749,22 @@ async fn run_task_with_origins(
             outcome
         }
         Err(RequestError::Cancelled) => ApiOutcome::Cancelled,
-        Err(RequestError::SessionExpired) => ApiOutcome::NeedsLogin {
+        Err(RequestError::SessionExpired(_)) => ApiOutcome::NeedsLogin {
             reason: "本地登录态已失效，请在教务窗口登录后自动继续快速接口".into(),
+        },
+        Err(RequestError::AllLeavesFailed(..)) => ApiOutcome::FallbackToWebView {
+            reason: "所有培养方案课程节点均读取失败，正在切换浏览器通道".into(),
         },
         Err(RequestError::RateLimited) => ApiOutcome::FallbackToWebView {
             reason: "教务系统触发限流（HTTP 904），正在切换浏览器通道".into(),
         },
         Err(RequestError::DisallowedRedirect) => ApiOutcome::Failed("检测到未授权的重定向，已拒绝发送登录凭据".into()),
-        Err(RequestError::Transport(message)) => ApiOutcome::Failed(message),
-        Err(RequestError::Protocol(message)) => ApiOutcome::FallbackToWebView {
+        Err(RequestError::Transport(message, _)) => ApiOutcome::Failed(message),
+        Err(RequestError::Snapshot(error)) => ApiOutcome::Failed(error.to_string()),
+        Err(RequestError::Http(status)) => ApiOutcome::FallbackToWebView {
+            reason: format!("教务接口返回 HTTP {status}，正在切换浏览器通道"),
+        },
+        Err(RequestError::Protocol(message) | RequestError::Parse(message) | RequestError::Grade(message, _)) => ApiOutcome::FallbackToWebView {
             reason: format!("{message}，正在切换浏览器通道"),
         },
     }
@@ -763,7 +804,7 @@ async fn fetch_schedule(
             Err(
                 error @ (RequestError::Cancelled
                 | RequestError::DisallowedRedirect
-                | RequestError::SessionExpired
+                | RequestError::SessionExpired(_)
                 | RequestError::RateLimited),
             ) => return Err(error),
             Err(_) => {}
@@ -815,7 +856,7 @@ async fn fetch_schedule(
         total_steps,
     });
     let raw: Value = parse_json_bytes(&resp.body)
-        .map_err(|_| RequestError::Protocol("课表接口返回非 JSON 数据".into()))?;
+        .map_err(|_| RequestError::Parse("课表接口返回非 JSON 数据".into()))?;
     let kb_list = raw
         .get("kbList")
         .and_then(Value::as_array)
@@ -919,17 +960,15 @@ async fn fetch_grade_export(
             total_steps,
         });
         let extension = workbook::export_extension(&resp.body)
-            .map_err(|_| RequestError::Protocol("导出接口未返回有效的 Excel 文件".into()))?;
+            .map_err(|_| RequestError::Grade("导出接口未返回有效的 Excel 文件".into(), ErrorCode::InvalidData))?;
         let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
         let file = options.output_dir.join(format!(
             "齐鲁工业大学分项成绩_{}_第{term_num}学期_{stamp}.{extension}",
             options.academic_year
         ));
-        match workbook::save_grade_export(&file, &resp.body, term_num) {
+        let diagnostics = session.cancel.diagnostics.as_ref().map(|op| (op, Channel::Api));
+        match workbook::save_grade_export(&file, &resp.body, term_num, idx == 0, diagnostics) {
             Ok(()) => {
-                if let Some(op) = &session.cancel.diagnostics {
-                    op.event(Stage::Save, Outcome::Succeeded, Channel::Api, None, None);
-                }
                 on_progress(ProgressUpdate {
                     stage: "save",
                     message: "成绩文件已保存".into(),
@@ -940,19 +979,9 @@ async fn fetch_grade_export(
             }
             Err(GradeExportError::SemesterMismatch) if idx == 0 => continue,
             Err(GradeExportError::SemesterMismatch) => {
-                return Err(RequestError::Protocol("导出的成绩文件学期与所选学期不一致".into()));
+                return Err(RequestError::Grade("导出的成绩文件学期与所选学期不一致".into(), ErrorCode::InvalidData));
             }
-            Err(GradeExportError::Workbook(error)) => {
-                if let Some(op) = &session.cancel.diagnostics {
-                    let (stage, code) = if error.kind() == std::io::ErrorKind::InvalidData {
-                        (Stage::Parse, ErrorCode::InvalidData)
-                    } else {
-                        (Stage::Save, ErrorCode::WriteFailed)
-                    };
-                    op.event(stage, Outcome::Failed, Channel::Api, Some(code), None);
-                }
-                return Err(RequestError::Protocol(error.to_string()));
-            }
+            Err(error) => return Err(RequestError::Grade(error.to_string(), error.code())),
         }
     }
     Err(RequestError::Protocol("未能完成分项成绩导出".into()))
@@ -1048,7 +1077,7 @@ async fn fetch_credit_report(
     drop(html);
     drop(index_resp);
     if parsed.nodes.is_empty() {
-        return Err(RequestError::Protocol("未解析到培养方案节点".into()));
+        return Err(RequestError::Parse("未解析到培养方案节点".into()));
     }
 
     let ParsedAcademicIndex {
@@ -1075,8 +1104,8 @@ async fn fetch_credit_report(
 
     // ③ 逐叶子节点拉取课程明细及计划外/创新创业区块
     let mut node_courses: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut leaf_succeeded = 0usize;
     let mut leaf_failed = 0usize;
+    let mut first_failure = None;
     let kcxx_url = session.url(ACADEMIC_PROGRESS_KCXX_PATH)?;
     let fkcxx_url = session.url(ACADEMIC_PROGRESS_FKCXX_PATH)?;
 
@@ -1116,22 +1145,24 @@ async fn fetch_credit_report(
             Ok(list) => {
                 let courses = list.iter().filter_map(map_raw_academic_course).collect();
                 node_courses.insert(node.id.clone(), courses);
-                leaf_succeeded += 1;
             }
             Err(
                 error @ (RequestError::Cancelled
-                | RequestError::SessionExpired
+                | RequestError::SessionExpired(_)
                 | RequestError::RateLimited
                 | RequestError::DisallowedRedirect),
             ) => return Err(error),
-            Err(_) => {
+            Err(error) => {
+                first_failure.get_or_insert_with(|| RequestError::AllLeavesFailed(error.diagnostic_code(), error.status()));
                 leaf_failed += 1;
             }
         }
     }
 
-    if !leaf_indices.is_empty() && leaf_succeeded == 0 {
-        return Err(RequestError::Protocol("所有培养方案课程节点均读取失败".into()));
+    if leaf_failed == leaf_indices.len() {
+        if let Some(error) = first_failure {
+            return Err(error);
+        }
     }
     if leaf_failed > 0 {
         warnings.push(format!(
@@ -1162,7 +1193,7 @@ async fn fetch_credit_report(
             }
             Err(
                 error @ (RequestError::Cancelled
-                | RequestError::SessionExpired
+                | RequestError::SessionExpired(_)
                 | RequestError::RateLimited
                 | RequestError::DisallowedRedirect),
             ) => return Err(error),
@@ -1195,7 +1226,7 @@ async fn fetch_credit_report(
             }
             Err(
                 error @ (RequestError::Cancelled
-                | RequestError::SessionExpired
+                | RequestError::SessionExpired(_)
                 | RequestError::RateLimited
                 | RequestError::DisallowedRedirect),
             ) => return Err(error),
@@ -1255,7 +1286,7 @@ async fn fetch_credit_report(
 
     let capture = credit_store
         .save_progress_snapshot(&Value::Object(raw_capture))
-        .map_err(|err| RequestError::Transport(err.to_string()))?;
+        .map_err(RequestError::Snapshot)?;
     Ok(ApiOutcome::CreditCaptured {
         capture,
         directory: credit_store.directory.clone(),
@@ -1283,7 +1314,7 @@ async fn fetch_academic_json_array(
         )
         .await?;
     let value: Value = parse_json_bytes(&resp.body)
-        .map_err(|_| RequestError::Protocol("教务课程列表返回非 JSON 数据".into()))?;
+        .map_err(|_| RequestError::Parse("教务课程列表返回非 JSON 数据".into()))?;
     match value {
         Value::Array(list) => Ok(list),
         _ => Err(RequestError::Protocol("教务课程列表响应格式异常".into())),
@@ -2339,8 +2370,53 @@ mod tests {
         let events = events["events"].as_array().unwrap();
         assert!(events.iter().all(|event| event["traceId"] == trace));
         assert!(events.iter().any(|event| event["httpStatus"] == 901 && event["event"] == "retry"));
-        assert!(events.iter().any(|event| event["stage"] == "renewal" && event["event"] == "succeeded"));
+        for stage in ["renewal", "query", "collect"] {
+            assert!(events.iter().any(|event| event["stage"] == stage
+                && event["event"] == "succeeded" && event["durationMs"].is_u64()));
+        }
         assert!(!packed.contains("renewed-sid") && !packed.contains("编译原理"));
+    }
+
+    #[test]
+    fn renewal_preserves_http_cause_without_changing_login_handoff() {
+        for (failure, code) in [(503, "http_error"), (429, "rate_limited"), (502, "http_error")] {
+            let dir = TempDir::new().unwrap();
+            let (vault, credit) = fixture(&dir);
+            let sso = MockServer::start(|_| MockResponse { status: 429, headers: vec![], body: vec![] });
+            let sso_url = sso.origin.clone();
+            let jw = MockServer::start(move |req| {
+                let mut headers = vec![];
+                let status = match req.target.as_str() {
+                    SCHEDULE_API_PATH => 901,
+                    "/" if failure == 429 => {
+                        headers.push(("Location".into(), format!("{sso_url}/login")));
+                        302
+                    }
+                    "/" if failure == 502 => 200,
+                    SESSION_CHECK_POST_PATH => 401,
+                    _ => failure,
+                };
+                MockResponse { status, headers, body: vec![] }
+            });
+            let (_, mut cancel) = CancelHandle::pair();
+            let log = crate::diagnostics::Diagnostics::open(dir.path(), dir.path());
+            cancel.diagnostics = Some(Operation::new(log.clone(), uuid::Uuid::new_v4().to_string(), crate::diagnostics::Module::Schedule));
+            let outcome = block_on(run_task_with_origins(
+                test_origins(&jw.origin, &sso.origin),
+                &Request::Schedule(ScheduleOptions {
+                    academic_year: Some("2026-2027".into()),
+                    semester: Some("3".into()),
+                }),
+                vault.clone(), vault.current_epoch(), None, credit, false, cancel, &mut |_| {},
+            ));
+            assert!(matches!(outcome, ApiOutcome::NeedsLogin { .. }));
+            let snapshot: Value = serde_json::from_str(&log.freeze(24).unwrap().contents).unwrap();
+            let events = snapshot["events"].as_array().unwrap();
+            for (stage, outcome) in [("renewal", "failed"), ("query", "fallback")] {
+                assert!(events.iter().any(|event| event["stage"] == stage && event["event"] == outcome
+                    && event["errorCode"] == code && event["httpStatus"] == failure));
+            }
+        }
     }
 
     #[test]
@@ -2582,7 +2658,9 @@ mod tests {
             }
         });
         let epoch = vault.current_epoch();
-        let (_guard, cancel) = CancelHandle::pair();
+        let (_guard, mut cancel) = CancelHandle::pair();
+        let log = crate::diagnostics::Diagnostics::open(dir.path(), dir.path());
+        cancel.diagnostics = Some(Operation::new(log.clone(), uuid::Uuid::new_v4().to_string(), crate::diagnostics::Module::Grades));
         let outcome = block_on(run_task_with_origins(
             test_origins(&server.origin, "http://127.0.0.1:9"),
             &Request::Grade(GradeOptions {
@@ -2607,6 +2685,13 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert!(recorded[0].body.contains("xqm=3&"));
         assert!(recorded[1].body.contains("xqm=1&"));
+        let snapshot: Value = serde_json::from_str(&log.freeze(24).unwrap().contents).unwrap();
+        let events = snapshot["events"].as_array().unwrap();
+        for (stage, outcome) in [("parse", "retry"), ("parse", "succeeded"), ("save", "succeeded")] {
+            assert!(events.iter().any(|event| event["stage"] == stage
+                && event["event"] == outcome && event["durationMs"].is_u64()));
+        }
+        assert!(!events.iter().any(|event| event["event"] == "failed"));
     }
 
     #[test]
@@ -2755,7 +2840,9 @@ mod tests {
             MockResponse { status: 500, headers: Vec::new(), body: Vec::new() }
         });
         let epoch = vault.current_epoch();
-        let (_, cancel) = CancelHandle::pair();
+        let (_, mut cancel) = CancelHandle::pair();
+        let log = crate::diagnostics::Diagnostics::open(dir.path(), dir.path());
+        cancel.diagnostics = Some(Operation::new(log.clone(), uuid::Uuid::new_v4().to_string(), crate::diagnostics::Module::Credits));
         let outcome = block_on(run_task_with_origins(
             test_origins(&partial_server.origin, "http://127.0.0.1:9"),
             &Request::Credit,
@@ -2773,6 +2860,33 @@ mod tests {
         let warnings = capture["warnings"].to_string();
         assert!(warnings.contains("部分培养方案节点的课程明细读取失败"));
         assert!(warnings.contains("其他课程"));
+        let packed = log.freeze(24).unwrap().contents;
+        let snapshot: Value = serde_json::from_str(&packed).unwrap();
+        let collect: Vec<_> = snapshot["events"].as_array().unwrap().iter()
+            .filter(|event| event["stage"] == "collect").collect();
+        assert_eq!(collect.len(), 1);
+        assert_eq!(collect[0]["event"], "partial");
+        assert_eq!(collect[0]["errorCode"], "invalid_response");
+        assert!(!packed.contains("培养方案") && !packed.contains("课A"));
+
+        let failed_server = MockServer::start(move |req| {
+            if req.target.contains("xsxyqk_cxXsxyqkIndex.html") {
+                return MockResponse { status: 200, headers: vec![], body: two_leaf_html.as_bytes().to_vec() };
+            }
+            let status = if req.body.contains("xfyqjd_id=A") { 503 } else { 429 };
+            MockResponse { status, headers: vec![], body: vec![] }
+        });
+        let (_, mut cancel) = CancelHandle::pair();
+        let trace = uuid::Uuid::new_v4().to_string();
+        cancel.diagnostics = Some(Operation::new(log.clone(), &trace, crate::diagnostics::Module::Credits));
+        let outcome = block_on(run_task_with_origins(
+            test_origins(&failed_server.origin, "http://127.0.0.1:9"),
+            &Request::Credit, vault.clone(), epoch, None, credit.clone(), true, cancel, &mut |_| {},
+        ));
+        assert!(matches!(outcome, ApiOutcome::FallbackToWebView { .. }));
+        let snapshot: Value = serde_json::from_str(&log.freeze(24).unwrap().contents).unwrap();
+        assert!(snapshot["events"].as_array().unwrap().iter().any(|event| event["traceId"] == trace
+            && event["event"] == "fallback" && event["errorCode"] == "http_error" && event["httpStatus"] == 503));
 
         // 叶子遇到 HTTP 904 -> FallbackToWebView
         let rate_limited_server = MockServer::start(move |req| {

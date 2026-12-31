@@ -128,7 +128,7 @@ pub struct Record {
 }
 
 impl Record {
-    pub fn new(trace_id: impl Into<String>, module: Module, stage: Stage, event: Outcome) -> Self {
+    pub fn new(trace_id: impl Into<String>, module: Module, stage: impl Into<Option<Stage>>, event: Outcome) -> Self {
         let level = match event {
             Outcome::Failed | Outcome::Exception => Level::Error,
             Outcome::Interrupted | Outcome::Retry | Outcome::Fallback | Outcome::Partial => {
@@ -141,7 +141,7 @@ impl Record {
             module,
             level,
             event,
-            stage: Some(stage),
+            stage: stage.into(),
             error_code: None,
             channel: None,
             http_status: None,

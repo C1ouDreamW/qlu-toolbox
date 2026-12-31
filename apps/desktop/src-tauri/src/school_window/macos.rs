@@ -328,7 +328,7 @@ impl NavigationHandler {
         }));
     }
 
-    fn finish_download(&self, download: &WKDownload, result: Result<(), &'static str>) {
+    fn finish_download(&self, download: &WKDownload, result: Result<(), super::DownloadError>) {
         let mut active = self.ivars().download.borrow_mut();
         if active
             .as_ref()

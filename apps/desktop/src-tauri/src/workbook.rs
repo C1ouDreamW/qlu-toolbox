@@ -1,10 +1,14 @@
-use crate::storage::atomic_write;
+use crate::{
+    diagnostics::{write_error, Channel, ErrorCode, Operation, Outcome, Stage},
+    storage::atomic_write,
+};
 use calamine::{Data, DataRef, ExcelDateTime, Reader, Xls, Xlsx};
 use serde::Serialize;
 use std::{
     fs,
     io::{self, Cursor, Read},
     path::Path,
+    time::Instant,
 };
 use zip::ZipArchive;
 
@@ -89,13 +93,23 @@ pub fn export_extension(bytes: &[u8]) -> io::Result<&'static str> {
 pub enum GradeExportError {
     SemesterMismatch,
     Workbook(io::Error),
+    Save(io::Error),
+}
+
+impl GradeExportError {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::SemesterMismatch | Self::Workbook(_) => ErrorCode::InvalidData,
+            Self::Save(error) => write_error(error),
+        }
+    }
 }
 
 impl std::fmt::Display for GradeExportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SemesterMismatch => f.write_str("成绩文件的学期与所选学期不一致，已拒绝保存"),
-            Self::Workbook(error) => error.fmt(f),
+            Self::Workbook(error) | Self::Save(error) => error.fmt(f),
         }
     }
 }
@@ -106,12 +120,36 @@ impl From<io::Error> for GradeExportError {
     }
 }
 
-pub fn save_grade_export(path: &Path, bytes: &[u8], wanted: u8) -> Result<(), GradeExportError> {
-    if path.extension().and_then(|extension| extension.to_str()) != Some(export_extension(bytes)?) {
-        return Err(invalid("成绩文件扩展名与导出内容不匹配").into());
+pub fn save_grade_export(
+    path: &Path,
+    bytes: &[u8],
+    wanted: u8,
+    retry_mismatch: bool,
+    diagnostics: Option<(&Operation, Channel)>,
+) -> Result<(), GradeExportError> {
+    let started = Instant::now();
+    let validation = (|| {
+        if path.extension().and_then(|extension| extension.to_str()) != Some(export_extension(bytes)?) {
+            return Err(invalid("成绩文件扩展名与导出内容不匹配").into());
+        }
+        validate_grade_period(&workbook_rows(bytes)?, wanted)
+    })();
+    if let Some((op, channel)) = diagnostics {
+        let outcome = match validation {
+            Ok(()) => Outcome::Succeeded,
+            Err(GradeExportError::SemesterMismatch) if retry_mismatch => Outcome::Retry,
+            Err(_) => Outcome::Failed,
+        };
+        op.event(Stage::Parse, outcome, channel, validation.as_ref().err().map(GradeExportError::code), None, Some(started));
     }
-    validate_grade_period(&workbook_rows(bytes)?, wanted)?;
-    Ok(atomic_write(path, bytes)?)
+    validation?;
+    let started = Instant::now();
+    let saved = atomic_write(path, bytes);
+    if let Some((op, channel)) = diagnostics {
+        let outcome = if saved.is_ok() { Outcome::Succeeded } else { Outcome::Failed };
+        op.event(Stage::Save, outcome, channel, saved.as_ref().err().map(write_error), None, Some(started));
+    }
+    saved.map_err(GradeExportError::Save)
 }
 
 fn validate_grade_period(rows: &[Vec<String>], wanted: u8) -> Result<(), GradeExportError> {
@@ -157,7 +195,8 @@ fn file_name(path: &Path) -> io::Result<String> {
 }
 
 fn read_file(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
-    let metadata = fs::metadata(path).map_err(|_| invalid("所选文件不存在或无法读取"))?;
+    let metadata = fs::metadata(path)
+        .map_err(|error| io::Error::new(error.kind(), "所选文件不存在或无法读取"))?;
     if !metadata.is_file() {
         return Err(invalid("请选择普通文件"));
     }
@@ -409,17 +448,17 @@ mod tests {
         let header = r#"<row><c r="A1" t="inlineStr"><is><t>课程名称</t></is></c><c r="B1" t="inlineStr"><is><t>学期</t></is></c></row>"#;
         let grade = r#"<row><c r="A2" t="inlineStr"><is><t>合成课程</t></is></c><c r="B2"><v>2</v></c></row>"#;
         let bytes = xlsx_sheet(&format!("{header}{grade}"));
-        save_grade_export(&path, &bytes, 2).unwrap();
+        save_grade_export(&path, &bytes, 2, false, None).unwrap();
         assert_eq!(
             read_grade_file(&path).unwrap().rows[1],
             vec!["合成课程", "2"]
         );
-        assert!(save_grade_export(&path, &xlsx_sheet(header), 2).is_err());
+        assert!(save_grade_export(&path, &xlsx_sheet(header), 2, false, None).is_err());
         assert!(matches!(
-            save_grade_export(&path, &bytes, 1),
+            save_grade_export(&path, &bytes, 1, false, None),
             Err(GradeExportError::SemesterMismatch)
         ));
-        assert!(save_grade_export(&path, b"PK\x03\x04broken", 2).is_err());
+        assert!(save_grade_export(&path, b"PK\x03\x04broken", 2, false, None).is_err());
         assert_eq!(fs::read(path).unwrap(), bytes);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
