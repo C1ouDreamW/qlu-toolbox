@@ -1421,21 +1421,10 @@ nav.primary-nav svg {
   margin: 0 auto 12px;
 }
 
-.legal-dialog > .eyebrow {
-  text-align: center;
-}
-
 .legal-dialog h1 {
-  margin: 4px 0 6px;
+  margin: 4px 0 16px;
   text-align: center;
   font-size: 22px;
-}
-
-.dialog-lead {
-  margin: 0 0 16px;
-  text-align: center;
-  color: var(--muted);
-  font-size: 13px;
 }
 
 .legal-notice-list {
@@ -1818,21 +1807,10 @@ nav.primary-nav svg {
   box-shadow: var(--shadow-sheet);
 }
 
-.start-page-dialog > .eyebrow {
-  margin: 0 2px 4px;
-}
-
 .start-page-dialog h1 {
-  margin: 0 2px;
+  margin: 0 2px 16px;
   font-size: 22px;
   line-height: 1.25;
-}
-
-.start-page-lead {
-  margin: 6px 2px 16px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.5;
 }
 
 .start-page-options {
@@ -1986,20 +1964,10 @@ nav.primary-nav svg {
   height: 18px;
 }
 
-.feedback-dialog form > .eyebrow {
-  margin: 0 0 4px;
-}
-
 .feedback-dialog h1 {
-  margin: 0;
+  margin: 0 0 16px;
   font-size: 22px;
   line-height: 1.25;
-}
-
-.feedback-lead {
-  margin: 6px 0 16px;
-  color: var(--muted);
-  font-size: 13px;
 }
 
 .feedback-types {

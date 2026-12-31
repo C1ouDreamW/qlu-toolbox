@@ -66,15 +66,13 @@ async function submit() {
         <button class="primary" @click="emit('close')">完成</button>
       </div>
       <form v-else @submit.prevent="submit">
-        <p class="eyebrow">FEEDBACK</p>
         <h1 id="feedback-title">反馈与建议</h1>
-        <p class="feedback-lead">哪里不顺手？一句话也可以。</p>
         <div class="feedback-types" role="group" aria-label="反馈类型">
           <button type="button" :class="{ active: type === 'bug' }" :aria-pressed="type === 'bug'" :disabled="submitting" @click="type = 'bug'">
-            <Bug /><span><strong>遇到问题</strong><small>功能异常或结果不对</small></span>
+            <Bug /><span><strong>遇到问题</strong></span>
           </button>
           <button type="button" :class="{ active: type === 'suggestion' }" :aria-pressed="type === 'suggestion'" :disabled="submitting" @click="type = 'suggestion'">
-            <Lightbulb /><span><strong>有个想法</strong><small>希望增加或改进功能</small></span>
+            <Lightbulb /><span><strong>有个想法</strong></span>
           </button>
         </div>
         <label class="feedback-field">

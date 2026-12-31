@@ -94,7 +94,7 @@ function save() {
     <p class="week-count" role="status">已选 {{ selectedCount }} / {{ totalWeeks }} 周</p>
 
     <button type="button" class="expr-toggle" :aria-expanded="expressionOpen" @click="expressionOpen = !expressionOpen">
-      {{ expressionOpen ? '收起表达式输入' : '使用表达式输入（如 1-8单、3,5,7）' }}
+      {{ expressionOpen ? '收起表达式' : '按表达式输入' }}
     </button>
     <div v-if="expressionOpen" class="expr-box">
       <input v-model="expression" placeholder="例如：1-15单 或 1,3,5" @keyup.enter="applyExpression" />

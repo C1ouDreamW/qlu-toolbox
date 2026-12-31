@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
-import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Copy, Download, Eraser, ExternalLink, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, Mail, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Wifi, Zap } from 'lucide-vue-next'
+import { AlertCircle, Archive, BookOpen, Calculator, CalendarDays, Check, ChevronRight, Code2, Copy, Download, Eraser, ExternalLink, FileDown, FileSpreadsheet, FolderOpen, Grid2X2, Heart, Info, LockKeyhole, Mail, MessageSquareText, Monitor, Moon, Play, RefreshCw, RotateCcw, Search, Settings, ShieldAlert, ShieldCheck, SquareActivity, Sun, UploadCloud, UserRoundCheck, Zap } from 'lucide-vue-next'
 import { calculateGpa, MANUAL_CHECK_HINT, resolveDefaultTerm, semesterName } from '@lumatile/academic-core'
 import { formatDiagnosticBytes, type ActiveSchoolChannel, type DiagnosticSettings, type GPACourse, type GPAWorkbook, type GradeEvent, type GradeTaskSnapshot, type ResolvedRemoteConfig, type SchoolFetchChannel, type SemesterCode } from '@lumatile/contracts'
 import { gradeExport } from './gradeExport'
@@ -37,9 +37,9 @@ const feedbackOpen = ref(false)
 const feedbackSheet = ref<InstanceType<typeof FeedbackSheet> | null>(null)
 const exitHintVisible = ref(false)
 const startPageOptions = [
-  { value: 'schedule' as const, label: '课表', description: '打开后直接查看本周课程', icon: CalendarDays },
-  { value: 'toolbox' as const, label: '工具箱', description: '优先进入校园工具集合', icon: Grid2X2 },
-  { value: 'last' as const, label: '上次页面', description: '继续上次停留的主要页面', icon: RotateCcw },
+  { value: 'schedule' as const, label: '课表', icon: CalendarDays },
+  { value: 'toolbox' as const, label: '工具箱', icon: Grid2X2 },
+  { value: 'last' as const, label: '上次页面', icon: RotateCcw },
 ]
 const themeOptions: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
   { value: 'light', label: '浅色', icon: Sun },
@@ -122,7 +122,7 @@ watch(defaultTerm, term => {
   academicYear.value = String(term.startYear)
   semester.value = term.semesterCode
 })
-const message = computed(() => task.value?.message || '选择范围后即可开始查询')
+const message = computed(() => task.value?.message || '正在准备…')
 const gradeChannelBadge = computed(() => channelLabel(gradeActiveChannel.value))
 const gradeStepPercent = computed(() => stepProgress(gradeStep.value, gradeTotalSteps.value))
 const gradeStepLabel = computed(() => gradeTotalSteps.value > 0 && gradeStep.value > 0 ? `第 ${gradeStep.value}/${gradeTotalSteps.value} 步` : '')
@@ -495,16 +495,15 @@ onBeforeUnmount(() => {
               <h1>工具箱</h1>
               <span v-if="channelBadge" class="channel-badge">{{ channelBadge }}</span>
             </div>
-            <p>一格有光 · 本地校园效率工具</p>
           </div>
         </div>
       </header>
-      <div class="unofficial-banner"><ShieldAlert /><span><strong>非学校官方应用</strong><small>仅供个人学习与交流使用，不代表学校官方立场</small></span></div>
+      <div class="unofficial-banner"><ShieldAlert /><span><strong>非学校官方应用，仅供个人学习交流</strong></span></div>
       <div v-if="!nativeAndroid" class="notice error">当前为网页预览，原生功能仅在 Android 安装包中可用。</div>
       <div class="tool-list">
-        <button class="tool-card" @click="selectPage('grade')"><span class="tool-icon"><FileDown /></span><span class="tool-copy"><strong>分项成绩查询</strong><small>选择学年学期，登录后自动导出 XLSX</small></span><span class="tool-meta"><em>已可用</em><ChevronRight /></span></button>
-        <button class="tool-card" @click="selectPage('gpa')"><span class="tool-icon gpa-icon"><Calculator /></span><span class="tool-copy"><strong>绩点计算器</strong><small>导入成绩文件，自由选择课程并计算加权 GPA</small></span><span class="tool-meta"><em>已可用</em><ChevronRight /></span></button>
-        <button class="tool-card" @click="selectPage('credit')"><span class="tool-icon credit-icon"><BookOpen /></span><span class="tool-copy"><strong>学分修读情况</strong><small>对照培养方案核对各模块学分，查看修读建议</small></span><span class="tool-meta"><em class="is-new">新增</em><ChevronRight /></span></button>
+        <button class="tool-card" @click="selectPage('grade')"><span class="tool-icon"><FileDown /></span><span class="tool-copy"><strong>分项成绩查询</strong><small>导出学期分项成绩（XLSX）</small></span><span class="tool-meta"><ChevronRight /></span></button>
+        <button class="tool-card" @click="selectPage('gpa')"><span class="tool-icon gpa-icon"><Calculator /></span><span class="tool-copy"><strong>绩点计算器</strong><small>导入成绩单计算加权 GPA</small></span><span class="tool-meta"><ChevronRight /></span></button>
+        <button class="tool-card" @click="selectPage('credit')"><span class="tool-icon credit-icon"><BookOpen /></span><span class="tool-copy"><strong>学分修读情况</strong><small>核对培养方案与模块学分</small></span><span class="tool-meta"><ChevronRight /></span></button>
       </div>
       <div class="privacy"><span><ShieldCheck />不上传成绩</span><span><LockKeyhole />不读取密码</span></div>
     </section>
@@ -512,18 +511,17 @@ onBeforeUnmount(() => {
     <section v-else-if="page === 'grade'" class="subpage">
       <MobileTopBar title="分项成绩查询" back-label="返回工具箱" @back="selectPage('home')" />
       <div class="page">
-        <p class="page-lead">请先通过 aTrust 或校园网确保教务系统可访问；导出校验通过后将自动弹出保存位置。</p>
+        <p class="page-lead">需自行连接校园网或 aTrust 访问教务系统（应用不内置 VPN）。</p>
         <div class="card">
           <label><span>学年</span><select v-model="academicYear" :disabled="busy" @change="userTouchedTerm = true"><option v-for="year in years" :key="year" :value="String(year)">{{ year }}-{{ year + 1 }}</option></select></label>
           <div class="field-label">学期</div>
           <div class="segments"><button v-for="code in (['3','12'] as SemesterCode[])" :key="code" :class="{ active: semester === code }" :disabled="busy" @click="selectSemester(code)">{{ semesterName(code) }}</button></div>
           <div class="field-label">采集通道</div>
-          <div class="segments"><button type="button" :class="{ active: gradeChannel === 'auto' }" :disabled="busy" @click="gradeChannel = 'auto'">快速接口（默认）</button><button type="button" :class="{ active: gradeChannel === 'webview' }" :disabled="busy" @click="gradeChannel = 'webview'">教务浏览器</button></div>
-          <p class="field-hint">{{ gradeChannel === 'auto' ? '优先复用本地加密登录态直连后台接口，缺登录态时自动打开登录页，异常自动回退浏览器。' : '在独立受限浏览器中完成登录并导出 XLSX。' }}</p>
+          <div class="segments"><button type="button" :class="{ active: gradeChannel === 'auto' }" :disabled="busy" @click="gradeChannel = 'auto'">快速接口</button><button type="button" :class="{ active: gradeChannel === 'webview' }" :disabled="busy" @click="gradeChannel = 'webview'">教务浏览器</button></div>
+          <p class="field-hint">{{ gradeChannel === 'auto' ? '直连教务接口，未登录或异常时自动切至浏览器。' : '在内置教务浏览器中登录并导出。' }}</p>
         </div>
-        <div class="notice"><Wifi /><span><strong>网络由你控制</strong><small>工具箱不会安装、启动或配置 VPN。</small></span></div>
         <div v-if="uiError" class="notice error">{{ uiError }}</div>
-        <div class="card status school-progress-card">
+        <div v-if="busy || task" class="card status school-progress-card">
           <SquareActivity />
           <div class="school-progress-body">
             <div class="school-progress-head">
@@ -546,27 +544,26 @@ onBeforeUnmount(() => {
     <section v-else-if="page === 'gpa'" class="subpage">
       <MobileTopBar title="绩点计算器" back-label="返回工具箱" @back="selectPage('home')" />
       <div class="page">
-        <p class="page-lead">课程成绩只在本机读取和计算，可随时排除不参与统计的课程。</p>
-        <div class="notice"><ShieldCheck /><span><strong>成绩不会上传</strong><small>原生层安全读取 XLSX，共享核心在设备本地计算。</small></span></div>
+        <div class="notice"><ShieldCheck /><span><strong>成绩仅在本机计算，不会上传</strong></span></div>
         <div v-if="gpaError" class="notice error"><AlertCircle /><span><strong>无法读取成绩</strong><small>{{ gpaError }}</small></span></div>
 
         <div v-if="!gpaWorkbook" class="card gpa-import">
           <span class="import-icon"><UploadCloud /></span>
           <strong>{{ gpaLoading ? '正在读取成绩…' : '导入分项成绩 XLSX' }}</strong>
-          <small>可选择查分工具刚导出的文件，或从手机存储导入。</small>
+          <small>支持查分导出的成绩单 XLSX</small>
           <button class="primary" :disabled="!nativeAndroid || gpaLoading" @click="chooseGpaWorkbook"><FolderOpen />选择 XLSX 文件</button>
         </div>
 
         <template v-else>
           <div class="card gpa-filebar"><FileSpreadsheet /><span><strong>{{ gpaWorkbook.fileName }}</strong><small>{{ gpaWorkbook.rowCount }} 条成绩数据 · {{ gpaWorkbook.courses.length }} 门课程</small></span><button :disabled="gpaLoading" @click="chooseGpaWorkbook"><RefreshCw :class="{ spin: gpaLoading }" /></button></div>
           <div class="gpa-summary">
-            <article><span>课程</span><strong>{{ gpaSummary.selectedCourses }}</strong><small>已选择</small></article>
-            <article><span>总学分</span><strong>{{ displayNumber(gpaSummary.totalCredits, 2) }}</strong><small>所选课程</small></article>
+            <article><span>已选课程</span><strong>{{ gpaSummary.selectedCourses }}</strong></article>
+            <article><span>总学分</span><strong>{{ displayNumber(gpaSummary.totalCredits, 2) }}</strong></article>
             <article><span>成绩点</span><strong>{{ displayNumber(gpaSummary.totalGradePoints, 2) }}</strong><small>绩点 × 学分</small></article>
             <article class="highlight"><span>加权 GPA</span><strong>{{ displayNumber(gpaSummary.averageGpa, 3) }}</strong><small>满绩点 5.0</small></article>
           </div>
           <div class="gpa-controls"><button :class="{ active: allCoursesSelected }" @click="toggleAllCourses"><Check />{{ allCoursesSelected ? '取消全选' : '全选可计算课程' }}</button><label><Search /><input v-model="gpaQuery" placeholder="搜索课程" /></label></div>
-          <div v-if="gpaWorkbook.warnings.length" class="notice error"><AlertCircle /><span><strong>{{ gpaWorkbook.warnings.length }} 门课程未自动计入</strong><small>请查看课程卡片中的具体原因。</small></span></div>
+          <div v-if="gpaWorkbook.warnings.length" class="notice error"><AlertCircle /><span><strong>{{ gpaWorkbook.warnings.length }} 门课程未自动计入</strong></span></div>
           <div class="gpa-course-list">
             <article v-for="course in visibleGpaCourses" :key="course.id" class="card gpa-course" :class="{ invalid: course.issue }">
               <button class="course-check" :class="{ active: course.included }" :disabled="Boolean(course.issue)" @click="toggleCourse(course)"><Check /></button>
@@ -584,8 +581,7 @@ onBeforeUnmount(() => {
     <section v-else-if="page === 'tasks'" class="subpage">
       <MobileTopBar title="最近任务" back-label="返回查分" @back="selectPage('grade')" />
       <div class="page">
-        <p class="page-lead">历史结果与文件保存状态分开记录。</p>
-        <div v-if="!tasks.length" class="empty"><Archive /><strong>暂无任务</strong><span>完成一次成绩查询后会显示在这里。</span></div>
+        <div v-if="!tasks.length" class="empty"><Archive /><strong>暂无任务</strong><span>查询成绩后会显示在这里</span></div>
         <article v-for="item in tasks" :key="item.taskId" class="task-card"><div><strong>{{ item.academicYear }}-{{ Number(item.academicYear)+1 }} · {{ semesterName(item.semester) }}</strong><small>{{ item.message }}</small></div><span :class="['pill', item.outcome]">{{ item.outcome }}</span><button v-if="item.artifactState === 'temporary'" @click="retrySave(item)">保存</button><button v-if="item.artifactState === 'saved'" @click="openSaved(item)">打开</button><button v-if="item.artifact" @click="share(item)">分享</button><button v-if="item.artifact" @click="calculateFromTask(item)">计算 GPA</button></article>
       </div>
     </section>
@@ -595,7 +591,6 @@ onBeforeUnmount(() => {
         <div class="primary-header-main">
           <div class="primary-title-copy">
             <h1>我的</h1>
-            <p>外观、数据与本地偏好</p>
           </div>
         </div>
       </header>
@@ -606,7 +601,7 @@ onBeforeUnmount(() => {
           <div class="setting-row setting-row-theme">
             <div class="setting-row-theme-head">
               <Monitor />
-              <span class="setting-row-copy"><strong>外观主题</strong><small>即时切换浅色、深色或跟随系统</small></span>
+              <span class="setting-row-copy"><strong>外观主题</strong></span>
             </div>
             <div class="theme-segments" role="group" aria-label="外观主题">
               <button
@@ -622,32 +617,32 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-          <button class="setting-row" type="button" aria-haspopup="dialog" :aria-expanded="startPageDialogOpen" @click="startPageDialogOpen = true"><CalendarDays /><span class="setting-row-copy"><strong>应用启动页</strong><small>可单独选择课表、工具箱或上次页面</small></span><span class="start-page-current">{{ selectedStartPage.label }}<ChevronRight /></span></button>
+          <button class="setting-row" type="button" aria-haspopup="dialog" :aria-expanded="startPageDialogOpen" @click="startPageDialogOpen = true"><CalendarDays /><span class="setting-row-copy"><strong>应用启动页</strong></span><span class="start-page-current">{{ selectedStartPage.label }}<ChevronRight /></span></button>
         </div>
       </div>
 
       <div class="settings-group-block">
         <h2 class="settings-group-title">数据与更新</h2>
         <div class="settings-list">
-          <button class="setting-row switch-card" type="button" role="switch" :aria-checked="keepLoginState" @click="toggleKeepLoginState"><LockKeyhole /><span class="setting-row-copy"><strong>保留教务登录状态</strong><small>会话通过 Android Keystore 加密保存在本机，关闭时立即清除</small></span><span class="switch-track" :class="{ on: keepLoginState }"><i class="switch-thumb"></i></span></button>
+          <button class="setting-row switch-card" type="button" role="switch" :aria-checked="keepLoginState" @click="toggleKeepLoginState"><LockKeyhole /><span class="setting-row-copy"><strong>保留教务登录状态</strong><small>加密保存在本机，关闭时立即清除</small></span><span class="switch-track" :class="{ on: keepLoginState }"><i class="switch-thumb"></i></span></button>
           <div class="setting-row setting-row-theme">
             <div class="setting-row-theme-head">
               <Zap />
-              <span class="setting-row-copy"><strong>教务采集通道</strong><small>默认优先快速接口，课表、成绩与学分共享此偏好</small></span>
+              <span class="setting-row-copy"><strong>教务采集通道</strong><small>课表、成绩与学分共用此设置</small></span>
             </div>
             <div class="theme-segments channel-segments" role="group" aria-label="教务采集通道">
               <button type="button" :class="{ active: schoolFetchChannel === 'auto' }" :aria-pressed="schoolFetchChannel === 'auto'" @click="setSchoolFetchChannel('auto')">快速接口优先</button>
               <button type="button" :class="{ active: schoolFetchChannel === 'webview' }" :aria-pressed="schoolFetchChannel === 'webview'" @click="setSchoolFetchChannel('webview')">仅使用浏览器</button>
             </div>
           </div>
-          <button class="setting-row" type="button" :disabled="loginClearing" @click="clearLogin"><Eraser /><span class="setting-row-copy"><strong>清除教务登录状态</strong><small>{{ loginClearing ? '正在清除本地加密会话、Cookie 与站点数据…' : '清除本地加密会话、Cookie、缓存与站点数据' }}</small></span></button>
+          <button class="setting-row" type="button" :disabled="loginClearing" @click="clearLogin"><Eraser /><span class="setting-row-copy"><strong>清除教务登录状态</strong><small v-if="loginClearing">正在清除…</small></span></button>
           <button class="setting-row" type="button" :disabled="updateChecking || !buildInformation.updatesEnabled" @click="checkForUpdate(true)"><RefreshCw :class="{ spin: updateChecking }" /><span class="setting-row-copy"><strong>检查更新</strong><small>{{ updateMessage || `当前版本 v${mobilePackage.version}` }}</small></span><ChevronRight /></button>
           <a v-if="updateViaWebsite" class="setting-row" :href="WEBSITE_URL" rel="noreferrer"><Download /><span class="setting-row-copy"><strong>前往官网下载</strong><small>{{ WEBSITE_URL }}</small></span><ChevronRight /></a>
-          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>启动时检查，成功后 6 小时内仍可手动检查</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>
-          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.telemetryEnabled" :aria-checked="anonymousStats" @click="toggleAnonymousStats"><ShieldCheck /><span class="setting-row-copy"><strong>匿名使用统计</strong><small>正式版每天成功上报一次，仅含随机安装编号、版本、渠道和系统信息</small></span><span class="switch-track" :class="{ on: anonymousStats }"><i class="switch-thumb"></i></span></button>
+          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.updatesEnabled" :aria-checked="autoUpdateCheck" @click="toggleAutoUpdateCheck"><RefreshCw /><span class="setting-row-copy"><strong>自动检查更新</strong><small>应用启动时自动检查</small></span><span class="switch-track" :class="{ on: autoUpdateCheck }"><i class="switch-thumb"></i></span></button>
+          <button class="setting-row switch-card" type="button" role="switch" :disabled="!buildInformation.telemetryEnabled" :aria-checked="anonymousStats" @click="toggleAnonymousStats"><ShieldCheck /><span class="setting-row-copy"><strong>匿名使用统计</strong><small>仅上报随机编号、版本与系统信息，不含个人数据</small></span><span class="switch-track" :class="{ on: anonymousStats }"><i class="switch-thumb"></i></span></button>
           <template v-if="nativeAndroid">
-            <button class="setting-row switch-card" type="button" role="switch" :disabled="diagnosticBusy || !diagnosticSettings" :aria-checked="diagnosticSettings?.enabled ?? false" @click="changeDiagnosticSettings()"><SquareActivity /><span class="setting-row-copy"><strong>本机诊断日志</strong><small>仅保存在本机 · 最近 7 天且最多 10 MiB · {{ diagnosticSettings?.bytes == null ? '占用不可用' : `已占 ${formatDiagnosticBytes(diagnosticSettings.bytes)}` }}</small></span><span class="switch-track" :class="{ on: diagnosticSettings?.enabled }"><i class="switch-thumb"></i></span></button>
-            <button class="setting-row" type="button" :disabled="diagnosticBusy" @click="clearDiagnosticsOpen = true"><Eraser /><span class="setting-row-copy"><strong>清除本机诊断日志</strong><small>{{ diagnosticSettingsMessage || '关闭记录后仍可清除历史，不影响课表和已导出文件' }}</small></span></button>
+            <button class="setting-row switch-card" type="button" role="switch" :disabled="diagnosticBusy || !diagnosticSettings" :aria-checked="diagnosticSettings?.enabled ?? false" @click="changeDiagnosticSettings()"><SquareActivity /><span class="setting-row-copy"><strong>本机诊断日志</strong><small>仅存本机（保留 7 天）· {{ diagnosticSettings?.bytes == null ? '占用未知' : `已占 ${formatDiagnosticBytes(diagnosticSettings.bytes)}` }}</small></span><span class="switch-track" :class="{ on: diagnosticSettings?.enabled }"><i class="switch-thumb"></i></span></button>
+            <button class="setting-row" type="button" :disabled="diagnosticBusy" @click="clearDiagnosticsOpen = true"><Eraser /><span class="setting-row-copy"><strong>清除本机诊断日志</strong><small v-if="diagnosticSettingsMessage">{{ diagnosticSettingsMessage }}</small></span></button>
           </template>
         </div>
       </div>
@@ -655,8 +650,8 @@ onBeforeUnmount(() => {
       <div class="settings-group-block">
         <h2 class="settings-group-title">支持与声明</h2>
         <div class="settings-list">
-          <button class="setting-row" type="button" @click="feedbackOpen = true"><MessageSquareText /><span class="setting-row-copy"><strong>反馈与建议</strong><small>遇到问题或有个想法？一句话告诉我们</small></span><ChevronRight /></button>
-          <button class="setting-row" type="button" @click="selectPage('about')"><Info /><span class="setting-row-copy"><strong>关于与声明</strong><small>查看非官方声明、职责声明和免责声明</small></span><ChevronRight /></button>
+          <button class="setting-row" type="button" @click="feedbackOpen = true"><MessageSquareText /><span class="setting-row-copy"><strong>反馈与建议</strong></span><ChevronRight /></button>
+          <button class="setting-row" type="button" @click="selectPage('about')"><Info /><span class="setting-row-copy"><strong>关于与声明</strong></span><ChevronRight /></button>
         </div>
       </div>
 
@@ -666,10 +661,9 @@ onBeforeUnmount(() => {
     <section v-else class="subpage about-page">
       <MobileTopBar title="关于一格有光" back-label="返回设置" @back="selectPage('settings')" />
       <div class="page">
-        <p class="page-lead">由学生开发者维护的本地校园效率工具。</p>
         <div class="card about-identity">
           <span class="about-logo"><img :src="brandIconUrl" alt="一格有光 Logo" /></span>
-          <span><strong>一格有光 · {{ buildInformation.productName }}</strong><small>Android v{{ mobilePackage.version }} · {{ buildInformation.channel }}</small><small v-if="buildInformation.commit">{{ buildInformation.commit.slice(0, 7) }}</small><small>Vue 3 + TypeScript + Capacitor + Kotlin</small></span>
+          <span><strong>一格有光 · {{ buildInformation.productName }}</strong><small>Android v{{ mobilePackage.version }} · {{ buildInformation.channel }}<template v-if="buildInformation.commit"> · {{ buildInformation.commit.slice(0, 7) }}</template></small></span>
         </div>
         <div class="unofficial-banner prominent"><ShieldAlert /><span><strong>本应用并非齐鲁工业大学官方应用</strong><small>与齐鲁工业大学及其教务系统服务商不存在隶属、授权、合作或担保关系，也不代表学校官方立场。</small></span></div>
         <div class="about-values">
@@ -686,10 +680,10 @@ onBeforeUnmount(() => {
         <section class="settings-group-block">
           <h2 class="settings-group-title">项目与反馈</h2>
           <div class="settings-list">
-            <a class="setting-row" href="https://github.com/C1ouDreamW/qlu-toolbox" rel="noreferrer"><Code2 /><span class="setting-row-copy"><strong>GitHub</strong><small>查看项目源码</small></span><ExternalLink /></a>
+            <a class="setting-row" href="https://github.com/C1ouDreamW/qlu-toolbox" rel="noreferrer"><Code2 /><span class="setting-row-copy"><strong>GitHub</strong><small>C1ouDreamW/qlu-toolbox</small></span><ExternalLink /></a>
             <button class="setting-row" type="button" @click="copyQQGroupNumber"><Copy /><span class="setting-row-copy"><strong>复制 QQ 群号</strong><small>{{ qqGroupNumber }}</small></span></button>
             <a class="setting-row" href="mailto:cloud_aaa@163.com"><Mail /><span class="setting-row-copy"><strong>联系作者</strong><small>cloud_aaa@163.com</small></span></a>
-            <button class="setting-row" type="button" @click="feedbackOpen = true"><MessageSquareText /><span class="setting-row-copy"><strong>反馈与建议</strong><small>在应用内告诉我们</small></span><ChevronRight /></button>
+            <button class="setting-row" type="button" @click="feedbackOpen = true"><MessageSquareText /><span class="setting-row-copy"><strong>反馈与建议</strong></span><ChevronRight /></button>
             <template v-if="remoteLinks">
               <a v-if="remoteLinks.qqGroup" class="setting-row" :href="remoteLinks.qqGroup" rel="noreferrer"><ExternalLink /><span class="setting-row-copy"><strong>QQ 群直达</strong></span></a>
               <a v-if="remoteLinks.helpDoc" class="setting-row" :href="remoteLinks.helpDoc" rel="noreferrer"><ExternalLink /><span class="setting-row-copy"><strong>帮助文档</strong></span></a>
@@ -721,13 +715,11 @@ onBeforeUnmount(() => {
     <div v-if="startPageDialogOpen" class="start-page-backdrop" @click.self="startPageDialogOpen = false">
       <section class="start-page-dialog" role="dialog" aria-modal="true" aria-labelledby="start-page-dialog-title">
         <span class="sheet-handle" aria-hidden="true" />
-        <p class="eyebrow">OPEN LUMATILE</p>
         <h1 id="start-page-dialog-title">打开时先去哪？</h1>
-        <p class="start-page-lead">选择最顺手的起点，之后也可以随时更改。</p>
         <div class="start-page-options">
           <button v-for="option in startPageOptions" :key="option.value" type="button" :class="{ active: startPage === option.value }" :aria-pressed="startPage === option.value" @click="chooseStartPage(option.value)">
             <span class="start-page-option-icon"><component :is="option.icon" /></span>
-            <span><strong>{{ option.label }}</strong><small>{{ option.description }}</small></span>
+            <span><strong>{{ option.label }}</strong></span>
             <span class="start-page-check"><Check v-if="startPage === option.value" /></span>
           </button>
         </div>
@@ -738,9 +730,7 @@ onBeforeUnmount(() => {
     <div v-if="!legalNoticeAccepted" class="legal-backdrop">
       <section class="legal-dialog" role="dialog" aria-modal="true" aria-labelledby="legal-dialog-title">
         <span class="dialog-logo"><img :src="brandIconUrl" alt="" /></span>
-        <p class="eyebrow">BEFORE YOU START</p>
         <h1 id="legal-dialog-title">免责声明与使用须知</h1>
-        <p class="dialog-lead">请先了解本应用的性质和使用边界。</p>
         <div class="legal-notice-list">
           <article class="critical"><ShieldAlert /><span><strong>非学校官方</strong><small>本应用与齐鲁工业大学及教务系统服务商不存在隶属、授权、合作或担保关系，不代表学校官方立场。</small></span></article>
           <article><Heart /><span><strong>仅供学习交流</strong><small>仅限个人学习、交流和非商业用途，禁止用于收费服务、商业推广、代运营或其他营利活动。</small></span></article>
@@ -761,16 +751,14 @@ onBeforeUnmount(() => {
           <a v-if="announcement.url" class="secondary update-action-link" :href="announcement.url" rel="noreferrer">查看详情</a>
           <button class="primary" @click="dismissAnnouncement">知道了</button>
         </div>
-        <small class="update-safety">启动时按需读取公告，成功后缓存 1 小时，不受自动更新和匿名统计开关影响。</small>
       </section>
     </div>
 
     <div v-if="availableUpdate" class="update-backdrop">
       <section class="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-dialog-title">
         <span class="update-icon"><Download /></span>
-        <p class="eyebrow">APP UPDATE</p>
         <h1 id="update-dialog-title">{{ availableUpdate.title }}</h1>
-        <p class="update-version">v{{ availableUpdate.versionName }} · versionCode {{ availableUpdate.versionCode }} · {{ formatBytes(availableUpdate.size) }}</p>
+        <p class="update-version">v{{ availableUpdate.versionName }} · {{ formatBytes(availableUpdate.size) }}</p>
         <MarkdownNotes class="update-notes" :text="availableUpdate.notes" />
         <div v-if="updateProgress" class="update-progress">
           <div><span>{{ updateProgress.message || (updateProgress.state === 'ready' ? '校验完成' : '正在下载并校验更新包') }}</span><strong v-if="updateProgress.percent !== undefined && updateProgress.percent >= 0">{{ updateProgress.percent }}%</strong></div>
@@ -785,7 +773,7 @@ onBeforeUnmount(() => {
           <button v-if="!availableUpdate.mandatory" class="secondary" :disabled="updateInstalling" @click="availableUpdate = null">稍后提醒</button>
           <button class="primary" :disabled="updateInstalling" @click="installAvailableUpdate"><RefreshCw v-if="updateInstalling" class="spin" /><Download v-else />{{ updateInstalling ? '正在准备更新' : '下载并安装' }}</button>
         </div>
-        <small class="update-safety">更新包将校验 applicationId、版本号、签名和 SHA-256，确认无误后才会交给 Android 系统安装。</small>
+        <small class="update-safety">下载后自动校验安装包签名与完整性</small>
       </section>
     </div>
   </main>

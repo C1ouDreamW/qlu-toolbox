@@ -540,15 +540,15 @@ onBeforeUnmount(() => {
 <template>
   <section class="schedule-page">
     <header class="schedule-header">
-      <div><div class="schedule-title-row"><h1>{{ title }}</h1><button v-if="schedule && week !== Math.max(1, Math.min(schedule.totalWeeks, weekForDate(schedule)))" class="current-week-button" @click="currentWeek">回到本周</button></div><p><span class="schedule-kicker">{{ schedule?.name || 'LUMATILE SCHEDULE' }}</span><i v-if="dateRange">·</i><span>{{ dateRange || '把教务课表装进口袋' }}</span></p></div>
+      <div><div class="schedule-title-row"><h1>{{ title }}</h1><button v-if="schedule && week !== Math.max(1, Math.min(schedule.totalWeeks, weekForDate(schedule)))" class="current-week-button" @click="currentWeek">回到本周</button></div><p v-if="schedule"><span class="schedule-kicker">{{ schedule.name }}</span><i v-if="dateRange">·</i><span v-if="dateRange">{{ dateRange }}</span></p></div>
       <div class="schedule-actions"><button aria-label="添加课程" @click="openEditor()"><Plus /></button><button aria-label="导入课表" :aria-expanded="importMenuOpen" @click="menuOpen = false; importMenuOpen = !importMenuOpen"><Download /></button><button aria-label="更多" @click="importMenuOpen = false; menuOpen = !menuOpen"><MoreHorizontal /></button></div>
     </header>
 
     <Transition name="fade"><button v-if="importMenuOpen" class="import-menu-scrim" aria-label="关闭导入菜单" @click="importMenuOpen = false" /></Transition>
     <Transition name="import-pop"><section v-if="importMenuOpen" class="import-menu">
-      <button :disabled="!nativeAndroid || busy" @click="importFromSchool"><School /><span><strong>从教务导入</strong><small>登录教务并读取当前课表</small></span></button>
+      <button :disabled="!nativeAndroid || busy" @click="importFromSchool"><School /><span><strong>从教务导入</strong></span></button>
       <button :disabled="!nativeAndroid || busy" @click="chooseImport"><FileSpreadsheet /><span><strong>从文件导入</strong><small>Excel 或课表备份</small></span></button>
-      <button :disabled="busy" @click="importShowcase"><Sparkles /><span><strong>导入展示课表</strong><small>内置全虚拟场景样本</small></span></button>
+      <button :disabled="busy" @click="importShowcase"><Sparkles /><span><strong>导入展示课表</strong><small>虚拟示例课表</small></span></button>
     </section></Transition>
 
     <div v-if="schoolImporting" class="school-progress-banner" role="status">
@@ -623,7 +623,7 @@ onBeforeUnmount(() => {
           <button class="secondary" @click="deleteBroken(item)">删除此课表</button>
         </div>
       </div>
-      <span><CalendarDays /></span><h1>还没有课表</h1><p>从教务导入 XLS 或 XLSX，也可以从同学分享的备份开始。</p>
+      <span><CalendarDays /></span><h1>还没有课表</h1>
       <button class="primary" :disabled="!nativeAndroid || busy" @click="importFromSchool"><School />{{ busy ? '正在读取…' : '从教务导入' }}</button>
       <button class="secondary" :disabled="!nativeAndroid || busy" @click="chooseImport"><FolderOpen />从文件导入</button>
       <button class="secondary" :disabled="busy" @click="importShowcase"><Sparkles />导入展示课表</button>
@@ -653,7 +653,7 @@ onBeforeUnmount(() => {
       <p><Users />{{ selected.meeting.teachers.join('、') || selected.course.teachers.join('、') || '教师待定' }}</p>
       <fieldset v-if="selectedSegment && selectedSegment.candidates.length > 1" class="course-conflict-picker">
         <legend>重叠时段 · 第{{ selectedSegment.startPeriod }}–{{ selectedSegment.endPeriod }}节</legend>
-        <p>选择在课表中显示的课程，仅本周生效，不改变课程安排。</p>
+        <p>切换本时段优先显示的课程，不影响原安排。</p>
         <label v-for="item in selectedSegment.candidates" :key="item.meeting.id" class="course-conflict-option" :class="{ active: selectedSegment.item.meeting.id === item.meeting.id }">
           <i :style="{ background: normalizeScheduleColor(item.course.color) }" />
           <span><strong>{{ item.course.name }}</strong><small>完整 {{ item.meeting.startPeriod }}–{{ item.meeting.endPeriod }}节 · {{ item.meeting.location || '地点待定' }}</small><small>{{ item.meeting.teachers.join('、') || item.course.teachers.join('、') || '教师待定' }}</small></span>
@@ -684,10 +684,10 @@ onBeforeUnmount(() => {
         </div>
         <div class="field-label">采集通道</div>
         <div class="segments">
-          <button type="button" :class="{ active: schoolImportChannel === 'auto' }" @click="schoolImportChannel = 'auto'">快速接口（默认）</button>
+          <button type="button" :class="{ active: schoolImportChannel === 'auto' }" @click="schoolImportChannel = 'auto'">快速接口</button>
           <button type="button" :class="{ active: schoolImportChannel === 'webview' }" @click="schoolImportChannel = 'webview'">教务浏览器</button>
         </div>
-        <p class="field-hint">{{ schoolImportChannel === 'auto' ? '优先复用本地加密登录态直连后台接口，缺登录态时自动打开登录页，异常自动回退浏览器。' : '在独立受限浏览器中手动查询并导入当前课表。' }}</p>
+        <p class="field-hint">{{ schoolImportChannel === 'auto' ? '直连教务接口，未登录或异常时自动切至浏览器。' : '在内置教务浏览器中登录并导入。' }}</p>
       </div>
       <template #footer>
         <button class="primary" :disabled="!nativeAndroid || busy" @click="confirmSchoolImport">开始导入</button>

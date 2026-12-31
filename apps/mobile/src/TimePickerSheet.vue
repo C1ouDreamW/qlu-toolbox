@@ -58,7 +58,7 @@ function save() {
 <template>
   <BottomSheet title="选择上课时间" :open="open" @close="emit('close')">
     <button type="button" class="pending-toggle" role="switch" :aria-checked="pending" @click="pending = !pending">
-      <span class="pending-switch" :class="{ on: pending }" /><span>暂时不确定时间（待安排）</span>
+      <span class="pending-switch" :class="{ on: pending }" /><span>时间待安排</span>
     </button>
 
     <div class="time-wheels" :class="{ dimmed: pending }">
@@ -67,7 +67,7 @@ function save() {
       <span class="wheel-dash">—</span>
       <WheelPicker v-model="end" :options="endOptions" :disabled="pending" :min="start" aria-label="结束节次" class="wheel-end" />
     </div>
-    <p class="time-hint" role="status">{{ timeHint || '未设置具体时间' }}</p>
+    <p v-if="!pending && timeHint" class="time-hint" role="status">{{ timeHint }}</p>
 
     <template #footer>
       <button type="button" class="primary" @click="save">{{ pending ? '保存为待安排' : '保存时间' }}</button>

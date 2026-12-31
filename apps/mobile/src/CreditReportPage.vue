@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
-  AlertTriangle, BookOpenCheck, Check, ChevronDown, ChevronUp, Compass,
+  AlertTriangle, BookOpenCheck, ChevronDown, ChevronUp, Compass,
   GraduationCap, RefreshCw, Search, ShieldCheck, Trash2,
 } from 'lucide-vue-next'
 import {
@@ -249,14 +249,12 @@ function jumpToNode(nodeId: string) {
   <section class="subpage m-ap-page">
     <MobileTopBar title="学分修读情况" back-label="返回工具箱" :back-disabled="running" @back="emit('back')" />
     <div class="page">
-      <p class="page-lead">直连教务「学生学业情况查询」（N105515），加密保存在本机以便离线查看。</p>
-
       <section class="card m-ap-control">
         <h2><BookOpenCheck />数据同步</h2>
         <div class="field-label">采集通道</div>
         <div class="segments">
           <button type="button" :class="{ active: channel === 'auto' }" :disabled="running" @click="channel = 'auto'">
-            快速接口（默认）
+            快速接口
           </button>
           <button type="button" :class="{ active: channel === 'webview' }" :disabled="running" @click="channel = 'webview'">
             教务浏览器
@@ -266,8 +264,8 @@ function jumpToNode(nodeId: string) {
           <ShieldCheck />
           {{
             channel === 'auto'
-              ? '优先复用本地加密登录态直连后台接口，异常或未登录时自动跳转。学号、姓名与原始页面仅在内存解析后丢弃。'
-              : '将在独立受限浏览器中完成登录并单页采集，学号、姓名与原始页面不会落盘。'
+              ? '直连教务接口，异常自动切至浏览器；不保存学号、姓名与原始页面。'
+              : '在内置浏览器登录后采集；不保存学号、姓名与原始页面。'
           }}
         </p>
 
@@ -299,8 +297,8 @@ function jumpToNode(nodeId: string) {
 
       <section v-if="!report && !running && !loadingSnapshot" class="card m-ap-empty">
         <GraduationCap :size="30" />
-        <strong>还没有本地学业进度快照</strong>
-        <p>连接校园网或 VPN 后点击上方「获取学业情况」，即可查看完整培养方案树、在修学分与选课建议。</p>
+        <strong>暂无学业记录</strong>
+        <p>连接校园网或 VPN 后，点击上方「获取学业情况」。</p>
       </section>
 
       <template v-if="report">
@@ -416,9 +414,6 @@ function jumpToNode(nodeId: string) {
               <p>{{ rec.detail }}</p>
             </article>
           </div>
-          <p v-else-if="report.generalElective.status === 'met' || report.generalElective.status === 'exceeded'" class="m-ap-ok">
-            <Check :size="15" />综合素质选修课及全部子模块均已达标。
-          </p>
         </section>
 
         <section v-if="report.unmetNodes.length" class="card">
@@ -515,7 +510,7 @@ function jumpToNode(nodeId: string) {
     </div>
 
     <BottomSheet title="清除本地学业记录" :open="confirmClearOpen" @close="!clearing && (confirmClearOpen = false)">
-      <p class="m-ap-sheet-text">清除后将删除本机加密保存的培养方案与学业进度快照，不影响教务系统原始数据与已保存课表。</p>
+      <p class="m-ap-sheet-text">将删除本机保存的学业记录，不影响教务数据与已保存课表。</p>
       <template #footer>
         <button type="button" class="secondary danger" :disabled="clearing" @click="confirmClear">
           {{ clearing ? '正在清除…' : '确认清除' }}

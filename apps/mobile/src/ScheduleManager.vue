@@ -76,7 +76,7 @@ function save() {
     <div class="tabs"><button :class="{ active: tab === 'courses' }" @click="tab = 'courses'">课程</button><button :class="{ active: tab === 'settings' }" @click="tab = 'settings'">设置</button></div>
     <main v-if="tab === 'courses'">
       <button class="primary add-course" @click="emit('add')"><Plus />添加课程</button>
-      <div v-if="!book.courses.length" class="manager-empty"><BookOpen /><strong>暂无课程</strong><span>可以手工添加，或回到课表页从教务文件导入。</span></div>
+      <div v-if="!book.courses.length" class="manager-empty"><BookOpen /><strong>暂无课程</strong><span>可点击上方添加，或回到课表页导入。</span></div>
       <button v-for="course in book.courses" :key="course.id" class="course-row" @click="emit('edit', course)">
         <i :style="{ background: course.color }" /><span><strong>{{ course.name }}</strong><small>{{ course.teachers.join('、') || '教师待定' }} · {{ course.meetings.length }} 个时段</small></span><em v-if="pending(course)">待安排</em><ChevronRight />
       </button>
@@ -111,7 +111,7 @@ function save() {
         <p v-if="!academicCalendar" class="setting-hint">暂无可用的官方校历。</p>
         <p v-else-if="!calendarEvents.length" class="setting-hint">当前课表范围内暂无官方放假或调休。</p>
         <template v-else>
-          <p class="setting-hint">手工设置优先。忽略补课日会解除这次补课对原日期的自动停课。</p>
+          <p class="setting-hint">手工设置优先；忽略补课日将同步取消原日停课。</p>
           <div v-for="event in calendarEvents" :key="event.date" class="off-row calendar-event">
             <span>
               <strong>{{ event.date }}</strong>
@@ -128,19 +128,17 @@ function save() {
       <section class="settings-group">
         <h2><CalendarOff />整天停课</h2>
         <div class="settings-card off-adder"><input v-model="newOffDate" type="date" /><input v-model="newOffReason" placeholder="原因" /><button @click="addNoClassDate"><Plus /></button></div>
-        <div v-if="!draft.noClassDates.length" class="setting-hint">尚未设置特殊停课日期</div>
         <div v-for="(item, index) in draft.noClassDates" :key="item.date" class="off-row"><span><strong>{{ item.date }}</strong><small>{{ item.reason }}</small></span><button @click="removeNoClassDate(index)"><Trash2 /></button></div>
       </section>
       <section class="settings-group">
         <h2><CalendarOff />调休/补课</h2>
-        <p class="setting-hint">原日期自动停课；删除全部关联调休后恢复，手动设置的停课日期仍保留。补课日仅显示对应日期的课程。</p>
+        <p class="setting-hint">添加后原日期自动停课，补课日按原日期排课。</p>
         <div class="settings-card makeup-adder">
           <label><span>实际补课日</span><input v-model="newMakeUpDate" type="date" /></label>
           <label><span>补哪一天的课</span><input v-model="newMakeUpSourceDate" type="date" /></label>
           <label><span>原因</span><input v-model="newMakeUpReason" placeholder="调休补课" /></label>
           <button class="primary" @click="addDateOverride"><Plus />添加调休</button>
         </div>
-        <div v-if="!draft.dateOverrides?.length" class="setting-hint">尚未设置调休日期</div>
         <div v-for="(item, index) in draft.dateOverrides" :key="`${item.date}-${item.sourceDate}`" class="off-row"><span><strong>{{ item.date }} ← {{ item.sourceDate }}</strong><small>{{ item.reason }}</small></span><button @click="removeDateOverride(index)"><Trash2 /></button></div>
       </section>
       <section class="settings-group">
