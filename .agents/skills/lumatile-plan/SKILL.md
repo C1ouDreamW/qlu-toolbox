@@ -3,7 +3,7 @@ name: lumatile-plan
 description: >-
   一格有光（LumaTile）跨端与复杂变更的规划工作流（只读对齐方案）。
   当用户提出新功能、跨端或跨层改造、复杂 Bug 排查，或明确要求“先讨论方案、不要改代码”时激活；
-  先只读调研多端影响面并对齐取舍，经用户确认后在本地 .changes/<YYYY-MM-DD>-<slug>.md 落盘单文件交接方案。
+  只读核对工程约束与多端影响面，经用户确认后在本地 .changes/ 落盘单文件交接方案。
 ---
 
 # LumaTile 变更规划工作流（只读对齐）
@@ -20,7 +20,7 @@ description: >-
 
 动口提问或给方案前，先按需只读核对相关上下文（避免无关全库扫描）：
 
-1. 阅读根目录 [AGENTS.md](../../../AGENTS.md) 与受影响模块的现有源码、测试。
+1. 阅读根目录 [AGENTS.md](../../../AGENTS.md)，按需求行为查[长期工程约束](../../../docs/engineering-constraints.md)，与相关源码、契约和测试核实。新功能也要查：例如新增资讯自动刷新时，用 `NET-001` 评估双端流量和失败退避。识别哪些约束影响方案、本次是否需新增、修订或废止约束；冲突先对齐，规划阶段只记入交接方案。
 2. 对照 [多端联动与红线速查](./references/platform-map.md)，逐项快速核对以下 5 个问题（不涉及直接标“无”）：
    - **双端规则/教务脚本对称性**：`packages/academic-core` 与 `packages/school-web/` 的变化会影响哪些桌面和 Android 调用方？
    - **调用链与契约**：是否跨桌面（Vue → `src/bridge.ts` → Tauri IPC → Rust）、Android（Vue ↔ Capacitor 插件 ↔ Kotlin/Room）或服务端公开接口契约（`docs/server-api.md`）？

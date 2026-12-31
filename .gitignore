@@ -39,6 +39,7 @@ node_modules/
 /artifacts/
 /tmp/
 /docs/*
+!/docs/engineering-constraints.md
 !/docs/readme/
 !/docs/release-security.md
 !/docs/releasing.md

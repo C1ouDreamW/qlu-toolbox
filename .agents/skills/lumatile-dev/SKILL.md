@@ -2,8 +2,8 @@
 name: lumatile-dev
 description: >-
   一格有光（LumaTile）研发实施、受影响面精准验证与原子化提交工作流。
-  在新会话依据 .changes/<YYYY-MM-DD>-<slug>.md 施工，或在多端改动完成后执行影响面检查、
-  版本注入脏改动排雷、高危 diff 复核与提交收口时激活。
+  在新会话依据 .changes/ 中的已确认方案施工，或在多端改动完成后执行影响面检查、
+  工程约束回写、版本注入排雷、高危 diff 复核与提交收口时激活。
 ---
 
 # LumaTile 研发实施与自检收口工作流
@@ -16,6 +16,7 @@ description: >-
    - 若用户指定了 `.changes/<YYYY-MM-DD>-<slug>.md`，先完整读取并确认其状态为 `已确认`；若文档缺失或仍标为 `讨论中`，先向用户确认再写代码。
    - 若用户只说“按刚才的方案开始施工”而未给路径，先列出 `.changes/` 下最新文件并向用户确认目标，防止拿错旧方案。
 2. **严守范围与按项打勾**：
+   - 动手前按方案编号和实际行为复查[长期工程约束](../../../docs/engineering-constraints.md)及其依据。直通车、旧方案没列编号也要按需查；与方案冲突时按下文暂停确认。
    - 严格按方案单的 Non-Goals 与实施清单顺序推进，每完成一项即勾选 `[x]`。
    - 复用现有组件、服务与状态组织，不做无关重构、顺手格式化或未经要求的依赖引入。
 3. **偏差刹车（强制）**：
@@ -38,7 +39,7 @@ description: >-
    - **版本注入脏 diff 检查**：桌面配置与构建元数据由 Tauri 打包入口生成并被 Git 忽略。执行 `npm run mobile:build` 后检查 `apps/mobile/package.json` 和 `package-lock.json` 中的移动版本字段，只清理本次注入产生的无关改动。
    - **Android 资源同步顺序**：修改了 `apps/mobile/src/`、`apps/mobile/webview-scripts/` 或相关 `packages/*` 且要跑 Android Gradle 验证时，必须先 `npm run mobile:build` 再 `npm run mobile:sync`，然后才跑 `./gradlew`。
    - **协议与安全净空**：确认教务 WebView 的隔离和消息边界保持有效。账号、密码、Cookie、真实成绩、`build-info.json`、数据库、签名材料和未脱敏日志均不进入待提交改动。
-   - **最小必要文档同步**：仅当改了公开接口对接约定（`docs/server-api.md`）或实际目录/命令/发布流程（`AGENTS.md`、`docs/releasing.md`、`config/README.md`）时顺手更新；不额外创建总结报告或验收清单文档。
+   - **约束与文档同步**：结合实际 diff、方案和脚本提醒核对新增、修订或废止的长期约束。只将已确认且落地、影响后续需求的决定随实现提交到约束文档；没有变化不写。公开接口变化同步 `docs/server-api.md`，说明对端待核对项；目录、命令或发布流程变化才改对应指南。不另写报告。
 
 ## 三、高危改动轻量复核（替代手动第 3 会话）
 
