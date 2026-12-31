@@ -9,7 +9,7 @@ import { parseGradeWorkbook } from './gpaWorker'
 import { channelLabel, keepLoginState, schoolFetchChannel, setKeepLoginState, setSchoolFetchChannel, stepProgress } from './schoolPreferences'
 import { scheduleStorage } from './schedule'
 import { sendStatsBeacon } from './stats'
-import { appUpdate, isUpdateDownloadNetworkError } from './update/appUpdate'
+import { appUpdate, isUpdateDownloadNetworkError, updateDownloadDiagnostic } from './update/appUpdate'
 import { checkAndroidUpdate, fetchAndroidDistributionMode, fetchAnnouncement, UPDATE_NETWORK_ERROR, WEBSITE_URL } from './update/updateService'
 import { loadRemoteConfig } from './remoteConfig'
 import type { Announcement, AvailableUpdate, UpdateDownloadProgress } from './update/types'
@@ -307,8 +307,6 @@ async function checkForUpdate(manual = true) {
   if (manual) updateMessage.value = ''
   try {
     const result = await checkAndroidUpdate(manual)
-    if (result.status === 'checked') logDiagnostic('update', 'check', 'succeeded')
-    if (result.status === 'failed') logDiagnostic('update', 'check', 'failed', { errorCode: 'network_unavailable' })
     if (result.status !== 'checked') {
       if (manual && result.status === 'cooldown') updateMessage.value = MANUAL_CHECK_HINT
       if (manual && result.status === 'failed') {
@@ -348,9 +346,7 @@ async function installAvailableUpdate() {
   } catch (error) {
     updateProgress.value = null
     updateDownloadFailed.value = isUpdateDownloadNetworkError(error)
-    logDiagnostic('update', 'download', 'failed', {
-      errorCode: updateDownloadFailed.value ? 'network_unavailable' : 'unexpected',
-    })
+    logDiagnostic('update', 'download', 'failed', { errorCode: updateDownloadDiagnostic(error) })
     updateMessage.value = updateDownloadFailed.value
       ? '无法下载更新，请检查网络连接，或访问 https://lumatile.cn 下载。'
       : (error as { message?: string } | null)?.message || '暂时无法安装更新'

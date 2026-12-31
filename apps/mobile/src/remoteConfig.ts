@@ -16,13 +16,16 @@ async function readConfigBody(response: Response): Promise<string | null> {
   try {
     for (;;) {
       const chunk = await reader.read()
-      if (chunk.done) return text + decoder.decode()
+      if (chunk.done) {
+        try { return text + decoder.decode() } catch { return null }
+      }
       size += chunk.value.byteLength
       if (size > MAX_REMOTE_CONFIG_BYTES) {
         void reader.cancel().catch(() => {})
         return null
       }
-      text += decoder.decode(chunk.value, { stream: true })
+      try { text += decoder.decode(chunk.value, { stream: true }) }
+      catch { return null }
     }
   } finally { reader.releaseLock() }
 }
@@ -59,7 +62,7 @@ async function readRemoteConfig(channel: 'stable' | 'alpha', cacheOnly: boolean)
       cache: 'no-cache', redirect: 'error', signal: controller.signal,
     })
     if (response.status !== 200) {
-      logDiagnostic('config', 'refresh', 'failed', { errorCode: 'http_error' })
+      logDiagnostic('config', 'refresh', 'failed', { errorCode: response.status === 429 ? 'rate_limited' : 'http_error' })
       return failed
     }
     const next = parseRemoteConfigEnvelope(await readConfigBody(response), options)
@@ -71,7 +74,10 @@ async function readRemoteConfig(channel: 'stable' | 'alpha', cacheOnly: boolean)
       localStorage.setItem(key, JSON.stringify({
         fetchedAt: Date.now(), ttlSeconds: next.envelope.ttlSeconds, envelope: next.envelope,
       }))
-    } catch { /* 缓存不可写时仍可使用这次已校验的配置。 */ }
+    } catch {
+      logDiagnostic('config', 'refresh', 'partial', { errorCode: 'write_failed' })
+      return { value: next, failed: false }
+    }
     logDiagnostic('config', 'refresh', 'succeeded')
     return { value: next, failed: false }
   } catch {

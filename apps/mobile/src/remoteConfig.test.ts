@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { loadRemoteConfig } from './remoteConfig'
+import { logDiagnostic } from './diagnostics'
 
 const information = vi.hoisted(() => ({ channel: 'stable', version: '2.1.0' }))
 vi.mock('./build-info', () => ({ buildInformation: information }))
+vi.mock('./diagnostics', () => ({ logDiagnostic: vi.fn() }))
 
 const url = 'https://api.lumatile.cn/public/channels/stable/config.json'
 const key = 'lumatile:remote-config:stable'
@@ -14,6 +16,7 @@ let cache: Map<string, string>
 const now = 1_800_000_000_000
 
 beforeEach(() => {
+  vi.mocked(logDiagnostic).mockClear()
   information.channel = 'stable'
   cache = new Map()
   vi.stubGlobal('localStorage', {
@@ -95,4 +98,12 @@ it('aborts after five seconds and still returns the stale config', async () => {
   const result = loadRemoteConfig()
   await vi.advanceTimersByTimeAsync(5000)
   expect((await result)?.envelope.revision).toBe(1)
+  expect(logDiagnostic).toHaveBeenLastCalledWith('config', 'refresh', 'failed', { errorCode: 'timeout' })
+})
+
+it('distinguishes truncated UTF-8 from a failed connection and keeps the cached config', async () => {
+  saveCache(now - 300_000)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Uint8Array([0xe4]))))
+  expect((await loadRemoteConfig())?.envelope.revision).toBe(1)
+  expect(logDiagnostic).toHaveBeenCalledExactlyOnceWith('config', 'refresh', 'failed', { errorCode: 'invalid_response' })
 })

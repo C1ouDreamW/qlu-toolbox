@@ -18,9 +18,11 @@ vi.mock('@capacitor/core', () => ({
   registerPlugin: () => native,
 }))
 vi.mock('../build-info', () => ({ buildInformation: information }))
+vi.mock('../diagnostics', () => ({ logDiagnostic: vi.fn() }))
 
+import { logDiagnostic } from '../diagnostics'
 import { checkAndroidUpdate, DISTRIBUTION_URL, fetchAndroidDistributionMode, fetchAnnouncement, findAvailableUpdate, UPDATE_NETWORK_ERROR } from './updateService'
-import { appUpdate } from './appUpdate'
+import { appUpdate, updateDownloadDiagnostic } from './appUpdate'
 import type { CurrentAppVersion, UpdateManifest } from './types'
 
 const api = `https://api.github.com/repos/${GITHUB_REPOSITORY}`
@@ -94,6 +96,7 @@ function releaseRoutes(item: UpdateManifest) {
 }
 
 beforeEach(() => {
+  vi.mocked(logDiagnostic).mockClear()
   cache.clear()
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => cache.get(key) ?? null,
@@ -109,6 +112,36 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('public release and distribution', () => {
+  it.each([
+    [() => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('stream closed')) } })), 'network_unavailable'],
+    [() => new Response('{'), 'parse_failed'],
+  ] as const)('distinguishes a broken response stream from invalid JSON: %s', async (response, code) => {
+    const routes = releaseRoutes(manifest())
+    routes.set(primaryUrl(), async () => response())
+    network(routes)
+    expect((await checkAndroidUpdate(false)).status).toBe('checked')
+    expect(logDiagnostic).toHaveBeenNthCalledWith(1, 'update', 'check', 'fallback', expect.objectContaining({ errorCode: code }))
+  })
+
+  it('preserves manifest conflicts, HTTP and download integrity failures without logging the original error', async () => {
+    const [first, second] = androidBackupManifestSources('stable')
+    const item = manifest()
+    network(new Map<string, Route>([
+      [primaryUrl(), new Response('', { status: 503 })], [first, item], [second, { ...item, size: 200 }], [listUrl(), []],
+    ]))
+    expect((await checkAndroidUpdate(false)).status).toBe('failed')
+    expect(logDiagnostic).toHaveBeenCalledTimes(2)
+    expect(logDiagnostic).toHaveBeenNthCalledWith(1, 'update', 'check', 'fallback', expect.objectContaining({ errorCode: 'http_error' }))
+    expect(logDiagnostic).toHaveBeenLastCalledWith('update', 'check', 'failed', expect.objectContaining({
+      errorCode: 'integrity_failed', durationMs: expect.any(Number),
+    }))
+    expect(JSON.stringify(vi.mocked(logDiagnostic).mock.calls)).not.toContain('https://')
+    expect(updateDownloadDiagnostic({ code: 'UPDATE_SIGNATURE_MISMATCH' })).toBe('integrity_failed')
+    expect(updateDownloadDiagnostic({ code: 'UNTRUSTED_UPDATE_URL' })).toBe('permission_denied')
+    expect(updateDownloadDiagnostic({ code: 'UPDATE_HTTP_ERROR' })).toBe('http_error')
+    expect(updateDownloadDiagnostic({ code: 'UPDATE_DOWNLOAD_FAILED' })).toBe('network_unavailable')
+  })
+
   it('skips both native and network calls during cooldown, keeping manual checks available', async () => {
     const fetcher = network(new Map([[primaryUrl(), publicManifest()]]))
     expect(await checkAndroidUpdate(false)).toMatchObject({ status: 'checked', item: { versionCode: 11 } })

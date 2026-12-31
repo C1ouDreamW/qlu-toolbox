@@ -1,4 +1,5 @@
 import { CapacitorHttp } from '@capacitor/core'
+import { diagnosticDuration, tryDiagnosticTrace, type DiagnosticError } from '@lumatile/contracts'
 import type { AndroidDistributionMode, Announcement, AvailableUpdate, CurrentAppVersion, UpdateManifest } from './types'
 import {
   androidBackupManifestSources, androidTagVersion, validateAndroidManifest, validatePublicAndroidManifest,
@@ -9,6 +10,7 @@ import {
   publicDistributionUrl, publicPlatformReleaseUrl, UPDATE_ORIGIN, validateDistributionPolicy, WEBSITE_ORIGIN,
 } from '../../../../packages/release-contract/update-contract.mjs'
 import { buildInformation } from '../build-info'
+import { logDiagnostic } from '../diagnostics'
 import { startupRequests } from '../startupRequests'
 import { appUpdate } from './appUpdate'
 
@@ -22,15 +24,30 @@ export const WEBSITE_URL = WEBSITE_ORIGIN
 export const UPDATE_NETWORK_ERROR = '无法检查更新，请检查网络连接'
 export const DISTRIBUTION_URL = publicDistributionUrl()
 
-class GithubUnavailable extends Error {}
+class GithubUnavailable extends Error {
+  constructor(message: string, readonly diagnosticCode: DiagnosticError = 'network_unavailable') { super(message) }
+}
+class TransportError extends Error {
+  constructor(readonly timedOut: boolean) { super(UPDATE_NETWORK_ERROR) }
+}
 class ManifestConflict extends Error {}
 class HttpError extends Error {
   constructor(readonly status: number) { super(`更新源返回 HTTP ${status}`) }
 }
 
+function checkFailure(error: unknown): DiagnosticError {
+  if (error instanceof GithubUnavailable) return error.diagnosticCode
+  if (error instanceof TransportError) return error.timedOut ? 'timeout' : 'network_unavailable'
+  if (error instanceof HttpError) return error.status === 429 ? 'rate_limited' : 'http_error'
+  if (error instanceof ManifestConflict) return 'integrity_failed'
+  if (error instanceof SyntaxError) return 'parse_failed'
+  if (error instanceof DOMException && error.name === 'AbortError') return 'timeout'
+  return 'invalid_response'
+}
+
 function remaining(deadline: number): number {
   const milliseconds = deadline - performance.now()
-  if (milliseconds <= 0) throw new GithubUnavailable('更新请求超时')
+  if (milliseconds <= 0) throw new GithubUnavailable('更新请求超时', 'timeout')
   return Math.ceil(milliseconds)
 }
 
@@ -41,8 +58,12 @@ async function requestJson(url: string, deadline: number, options: RequestInit =
   const timer = setTimeout(() => controller.abort(), remaining(deadline))
   try {
     const response = await fetch(url, { cache: 'no-store', redirect: 'error', ...options, signal: controller.signal })
+      .catch(() => { throw new TransportError(controller.signal.aborted) })
     if (response.status !== 200) throw new HttpError(response.status)
-    const value: unknown = await response.json()
+    const value: unknown = await response.json().catch((error: unknown) => {
+      if (error instanceof TypeError) throw new TransportError(controller.signal.aborted)
+      throw error
+    })
     remaining(deadline)
     return { value, response }
   } finally { clearTimeout(timer) }
@@ -72,8 +93,19 @@ export async function fetchAnnouncement(): Promise<Announcement | null> {
 export async function checkAndroidUpdate(manual: boolean) {
   const { channel, updatesEnabled } = buildInformation
   if (!updatesEnabled || channel === 'debug') return { status: 'disabled' } as const
-  return startupRequests.update(channel, manual,
-    async () => findAvailableUpdate(await appUpdate.getCurrentVersion()), update => update.mandatory)
+  return startupRequests.update(channel, manual, async () => {
+    const started = performance.now()
+    const traceId = tryDiagnosticTrace()
+    try {
+      const current = await appUpdate.getCurrentVersion()
+      const item = await findAvailableUpdate(current, errorCode => logDiagnostic('update', 'check', 'fallback', { traceId, errorCode }))
+      logDiagnostic('update', 'check', 'succeeded', { traceId, durationMs: diagnosticDuration(started) })
+      return item
+    } catch (error) {
+      logDiagnostic('update', 'check', 'failed', { traceId, errorCode: checkFailure(error), durationMs: diagnosticDuration(started) })
+      throw error
+    }
+  }, update => update.mandatory)
 }
 
 function updateOrder(item: Pick<UpdateManifest, 'versionCode' | 'versionName'>, current: CurrentAppVersion, channel: 'stable' | 'alpha') {
@@ -82,7 +114,7 @@ function updateOrder(item: Pick<UpdateManifest, 'versionCode' | 'versionName'>, 
   return version
 }
 
-export async function findAvailableUpdate(current: CurrentAppVersion): Promise<AvailableUpdate | null> {
+export async function findAvailableUpdate(current: CurrentAppVersion, onFallback?: (code: DiagnosticError) => void): Promise<AvailableUpdate | null> {
   const { channel } = buildInformation
   if (!buildInformation.updatesEnabled || channel === 'debug') throw new Error('Debug 版本不提供在线更新')
   if (current.applicationId !== buildInformation.applicationId || current.channel !== channel ||
@@ -96,7 +128,7 @@ export async function findAvailableUpdate(current: CurrentAppVersion): Promise<A
     const { value } = await requestJson(primary, newDeadline())
     const item = validatePublicAndroidManifest(value, channel)
     return updateOrder(item, current, channel) > 0 ? { ...item, source: primary } : null
-  } catch { /* 仅主源不能给出可靠结果时检查 GitHub。 */ }
+  } catch (error) { onFallback?.(checkFailure(error)) }
 
   return findGithubBackup(current, channel)
 }
@@ -117,11 +149,11 @@ async function findGithubBackup(current: CurrentAppVersion, channel: 'stable' | 
     fetchGithubManifests(current, channel, deadline),
   ])
   const candidates: (UpdateManifest & { source: string })[] = []
-  let unavailable = false
+  let unavailable: DiagnosticError | undefined
   for (const result of results) {
     if (result.status === 'rejected') {
       if (result.reason instanceof ManifestConflict) throw result.reason
-      unavailable = true
+      unavailable ??= checkFailure(result.reason)
     } else if (Array.isArray(result.value)) {
       candidates.push(...result.value.map(item => ({ ...item, source: 'GitHub Releases' })))
     } else if (result.value) {
@@ -137,13 +169,13 @@ async function findGithubBackup(current: CurrentAppVersion, channel: 'stable' | 
   }
   const newer = candidates.filter(item => updateOrder(item, current, channel) > 0)
   if (!newer.length) {
-    if (unavailable) throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
+    if (unavailable) throw new GithubUnavailable(UPDATE_NETWORK_ERROR, unavailable)
     return null
   }
   const highest = Math.max(...newer.map(item => item.versionCode))
   const versions = newer.filter(item => item.versionCode === highest)
   const selected = versions.find(item => item.apkUrl.startsWith('https://github.com/'))
-  if (!selected) throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
+  if (!selected) throw new GithubUnavailable(UPDATE_NETWORK_ERROR, 'invalid_response')
   const { apkUrl, ...manifest } = selected
   // 兼容仍指向历史直连域名的 GitHub raw 镜像，仅与同一已核验 APK 配对。
   const direct = versions.find(item => item.apkUrl.startsWith(`${API_ORIGIN}/`) || item.apkUrl.startsWith(`${UPDATE_ORIGIN}/`))?.apkUrl
@@ -159,7 +191,7 @@ async function githubJson(url: string, deadline: number) {
     return await requestJson(url, deadline, { headers: { Accept: 'application/vnd.github+json' } })
   } catch (error) {
     if (error instanceof HttpError && ![403, 429].includes(error.status) && error.status < 500) throw error
-    throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
+    throw new GithubUnavailable(UPDATE_NETWORK_ERROR, checkFailure(error))
   }
 }
 
@@ -190,7 +222,7 @@ async function fetchGithubAsset(url: string, tag: string, deadline: number): Pro
   const assetDeadline = Math.min(deadline, newDeadline())
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new GithubUnavailable(UPDATE_NETWORK_ERROR)), remaining(assetDeadline))
+    timer = setTimeout(() => reject(new GithubUnavailable(UPDATE_NETWORK_ERROR, 'timeout')), remaining(assetDeadline))
   })
   try {
     const load = async () => {
@@ -212,7 +244,9 @@ async function fetchGithubAsset(url: string, tag: string, deadline: number): Pro
           continue
         }
         if (result.status !== 200) {
-          if ([403, 429].includes(result.status) || result.status >= 500) throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
+          if ([403, 429].includes(result.status) || result.status >= 500) {
+            throw new GithubUnavailable(UPDATE_NETWORK_ERROR, checkFailure(new HttpError(result.status)))
+          }
           throw new HttpError(result.status)
         }
         const length = Object.entries(result.headers).find(([key]) => key.toLowerCase() === 'content-length')?.[1]
@@ -230,14 +264,14 @@ async function fetchGithubAsset(url: string, tag: string, deadline: number): Pro
 
 async function fetchGithubManifests(current: CurrentAppVersion, channel: 'stable' | 'alpha', deadline: number): Promise<UpdateManifest[]> {
   const candidates: GithubRelease[] = []
-  let invalid = false
+  let invalid: DiagnosticError | undefined
   for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
     const { value, response } = await githubJson(`${GITHUB_API}/releases?per_page=100&page=${page}`, deadline)
     if (!Array.isArray(value)) throw new Error('GitHub 发布列表无效')
     for (const item of value) {
       if (!item || typeof item.draft !== 'boolean' || typeof item.prerelease !== 'boolean' ||
           typeof item.tag_name !== 'string' || !item.tag_name.trim()) {
-        invalid = true
+        invalid = 'invalid_response'
         continue
       }
       if (item.draft || item.prerelease !== (channel === 'alpha')) continue
@@ -249,7 +283,7 @@ async function fetchGithubManifests(current: CurrentAppVersion, channel: 'stable
       candidates.push(item)
     }
     if (value.length < 100 && !response.headers.get('link')?.includes('rel="next"')) break
-    if (page === MAX_RELEASE_PAGES) throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
+    if (page === MAX_RELEASE_PAGES) throw new GithubUnavailable(UPDATE_NETWORK_ERROR, 'invalid_response')
   }
   const manifests: UpdateManifest[] = []
   for (const release of candidates) {
@@ -276,9 +310,9 @@ async function fetchGithubManifests(current: CurrentAppVersion, channel: 'stable
         if (manifests.length === 0) throw error
         break
       }
-      invalid = true
+      invalid = checkFailure(error)
     }
   }
-  if (!manifests.length && invalid) throw new GithubUnavailable(UPDATE_NETWORK_ERROR)
+  if (!manifests.length && invalid) throw new GithubUnavailable(UPDATE_NETWORK_ERROR, invalid)
   return manifests
 }
