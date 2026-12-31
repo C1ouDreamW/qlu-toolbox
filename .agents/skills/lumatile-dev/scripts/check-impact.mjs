@@ -96,7 +96,11 @@ function addUnique(list, item) {
   if (item && !list.includes(item)) list.push(item)
 }
 
-export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
+function isAppModule(file) {
+  return /^apps\/(mobile|desktop)\/src\/.+\.ts$/.test(file) && !/\.(test|spec|d)\.ts$/.test(file)
+}
+
+export function analyzeImpact(rawFiles, { suspectedDebugInjection = [], existingModules = new Set() } = {}) {
   const files = [...new Set(rawFiles.map(normalizePath).filter(Boolean))]
     .filter(file => !file.startsWith('.changes/'))
     .sort()
@@ -270,6 +274,31 @@ export function analyzeImpact(rawFiles, { suspectedDebugInjection = [] } = {}) {
     highRisk.push({ category: '发布、更新与签名链路', files: releaseRiskMatches })
   }
 
+  // 新业务模块可能尚无固定的请求路径；已知模块只按入口和职责提示。
+  const constraints = []
+  const appSources = files.filter(file => isAppModule(file)
+    || (/^apps\/(mobile|desktop)\/.+\.(vue|kt|rs)$/.test(file) && !file.endsWith('Test.kt')))
+  const touchesRequests = matches(/^packages\/academic-core\/src\/(startupRequests|remoteConfig)\.ts$/)
+    || appSources.some(file => /(network|http|upload|download|feedback|diagnostic|telemetry|request|remoteConfig|update|\/stats\.ts|\/api\/)/i.test(file))
+  const touchesEntry = appSources.some(file => /^apps\/(mobile|desktop)\/src\/(App\.vue|main\.ts|store\.ts)$/.test(file))
+  const addsModule = appSources.some(file => isAppModule(file) && !existingModules.has(file))
+  if (touchesRequests || touchesEntry || addsModule) {
+    constraints.push('NET-001 联网带宽、缓存与失败退避')
+  }
+  if (touchesRequests || touchedReleaseContract || starts('updates/')) {
+    constraints.push('API-001 公开契约与兼容回退')
+  }
+  if (securityMatches.length || touchedSchoolWeb || appSources.some(file =>
+    /(school|session|crypto|diagnostic|feedback|\/stats\.ts|\/bridge\.ts)/i.test(file))) {
+    constraints.push('SEC-001 教务隔离与隐私')
+  }
+  if (storageMatches.length || appSources.some(file => /(storage|vault|crypto|store\.kt|cache)/i.test(file))) {
+    constraints.push('DATA-001 本地存储与迁移')
+  }
+  if (constraints.length) {
+    reminders.push(`按实际行为核对 docs/engineering-constraints.md：${constraints.join('；')}`)
+  }
+
   // 7. 提交卫生警告
   const touchedCarriers = files.filter(file => VERSION_CARRIER_FILES.has(file))
   if (touchedCarriers.length > 0) {
@@ -377,7 +406,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     ;({ suspectedDebugInjection } = detectDebugInjectionMarkers(files, { cwd: repositoryRoot, base: values.base }))
   }
 
-  const result = analyzeImpact(files, { suspectedDebugInjection })
+  const modules = files.map(normalizePath).filter(isAppModule)
+  let existingModules
+  if (modules.length) {
+    const baseline = values.base ? runGit(['merge-base', values.base, 'HEAD']).trim() : 'HEAD'
+    existingModules = new Set(runGit(['ls-tree', '-rz', '--name-only', baseline, '--', ...modules]).split('\0'))
+  }
+  const result = analyzeImpact(files, { suspectedDebugInjection, existingModules })
   if (values.json) {
     console.log(JSON.stringify(result, null, 2))
   } else {

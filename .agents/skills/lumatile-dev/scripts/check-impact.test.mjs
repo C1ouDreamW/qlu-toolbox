@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { analyzeImpact, parseGitStatusPorcelainZ } from './check-impact.mjs'
+import { readFileSync } from 'node:fs'
+import { analyzeImpact, formatReport, parseGitStatusPorcelainZ } from './check-impact.mjs'
 
 test('parseGitStatusPorcelainZ handles modified, untracked, and renamed files', () => {
   const sample = ' M apps/desktop/src/App.vue\0?? .agents/skills/lumatile-plan/SKILL.md\0R  packages/new.ts\0packages/old.ts\0'
@@ -87,4 +88,53 @@ test('Tauri changes trigger Rust verification and classify native security, stor
   assert.ok(result.areas.includes('desktop-tauri'))
   assert.ok(result.commands.includes('npm run test:desktop'))
   assert.equal(result.highRisk.length, 3)
+})
+
+test('new client modules and existing request paths independently prompt a bandwidth review', () => {
+  for (const file of [
+    'apps\\mobile\\src\\news.ts',
+    'apps/desktop/src/App.vue',
+    'apps/desktop/src-tauri/src/network.rs',
+    'apps/mobile/android/app/src/main/java/example/AssetDownload.kt',
+    'packages/academic-core/src/startupRequests.ts',
+    'packages/academic-core/src/remoteConfig.ts',
+  ]) {
+    const result = analyzeImpact([file])
+    assert.ok(result.reminders.some(item => item.includes('NET-001')), file)
+  }
+  assert.deepEqual(analyzeImpact(['apps/mobile/src/news.ts']).highRisk, [])
+})
+
+test('existing local modules skip the new-module prompt, but established request paths still match', () => {
+  const local = 'apps/mobile/src/theme.ts'
+  const remote = 'apps/mobile/src/remoteConfig.ts'
+  const existingModules = new Set([local, remote])
+  const needsReview = file => analyzeImpact([file], { existingModules }).reminders.some(item => item.includes('NET-001'))
+  assert.equal(needsReview(local), false)
+  assert.equal(needsReview(remote), true)
+  assert.equal(needsReview('apps/desktop/src/events.ts'), true)
+})
+
+test('constraint reminders point to local entries once, including security and storage', () => {
+  const result = analyzeImpact([
+    'apps/mobile/src/feedback.ts', 'apps/mobile/src/update/updateService.ts',
+    'apps/desktop/src-tauri/src/school_window.rs', 'apps/desktop/src-tauri/src/storage.rs',
+  ])
+  const guide = readFileSync(new URL('../../../../docs/engineering-constraints.md', import.meta.url), 'utf8')
+  const report = formatReport(result)
+  assert.ok(report.includes('docs/engineering-constraints.md'))
+  for (const id of ['NET-001', 'API-001', 'SEC-001', 'DATA-001']) {
+    assert.ok(guide.includes(id), id)
+    assert.equal(report.split(id).length - 1, 1, id)
+  }
+})
+
+test('local UI, unrelated shared logic, tests and handoff notes need no constraint reminders', () => {
+  for (const file of [
+    'apps/mobile/src/WheelPicker.vue', 'packages/academic-core/src/credit.ts',
+    'apps/mobile/src/stats.test.ts', 'apps/mobile/android/app/src/test/java/example/AppUpdateSecurityTest.kt',
+    'docs/engineering-constraints.md', '.changes/local.md',
+  ]) {
+    assert.ok(!analyzeImpact([file]).reminders.some(item => item.includes('engineering-constraints.md')), file)
+  }
 })
