@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::{write_error, ErrorCode},
     identity::{
         bridge_version, channel_version, is_lower_hex, BuildInfo, Channel, MIGRATION_POLICY,
     },
@@ -144,26 +145,57 @@ fn client(user_agent: &'static str, seconds: u64) -> Result<Client, String> {
         .map_err(|_| "无法初始化联网服务".into())
 }
 
-async fn body(response: Response) -> Result<Value, String> {
-    body_limited(response, MAX_RESPONSE_BYTES).await
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkIssue {
+    pub code: ErrorCode,
+    pub status: Option<u16>,
 }
 
-async fn body_limited(mut response: Response, limit: usize) -> Result<Value, String> {
-    let invalid = "服务响应无效";
+impl NetworkIssue {
+    fn new(code: ErrorCode) -> Self {
+        Self { code, status: None }
+    }
+
+    fn transport(error: reqwest::Error) -> Self {
+        Self::new(if error.is_timeout() {
+            ErrorCode::Timeout
+        } else if error.is_redirect() {
+            ErrorCode::PermissionDenied
+        } else {
+            ErrorCode::NetworkUnavailable
+        })
+    }
+
+    fn http(status: StatusCode) -> Self {
+        let code = match status.as_u16() {
+            429 => ErrorCode::RateLimited,
+            401 | 403 => ErrorCode::PermissionDenied,
+            _ => ErrorCode::HttpError,
+        };
+        Self { code, status: Some(status.as_u16()) }
+    }
+}
+
+async fn body(response: Response) -> Result<Value, String> {
+    body_limited(response, MAX_RESPONSE_BYTES).await.map_err(|_| "服务响应无效".into())
+}
+
+async fn body_limited(mut response: Response, limit: usize) -> Result<Value, NetworkIssue> {
+    let invalid = NetworkIssue::new(ErrorCode::InvalidResponse);
     if response
         .content_length()
         .is_some_and(|size| size > limit as u64)
     {
-        return Err(invalid.into());
+        return Err(invalid);
     }
     let mut content = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| invalid)? {
+    while let Some(chunk) = response.chunk().await.map_err(NetworkIssue::transport)? {
         if chunk.len() > limit - content.len() {
-            return Err(invalid.into());
+            return Err(invalid);
         }
         content.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&content).map_err(|_| invalid.into())
+    serde_json::from_slice(&content).map_err(|_| NetworkIssue::new(ErrorCode::ParseFailed))
 }
 
 fn channel_name(channel: Channel) -> &'static str {
@@ -397,8 +429,8 @@ fn assets_match(artifacts: &BTreeMap<String, Artifact>, assets: &[Value]) -> boo
 }
 
 enum UpdateError {
-    Unavailable(String),
-    Invalid(String),
+    Unavailable(NetworkIssue),
+    Invalid(NetworkIssue),
 }
 
 async fn github_json(http: &Client, url: &str) -> Result<(Value, bool), UpdateError> {
@@ -407,22 +439,20 @@ async fn github_json(http: &Client, url: &str) -> Result<(Value, bool), UpdateEr
         .header(header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
-        .map_err(|_| UpdateError::Unavailable("无法连接 GitHub 更新源".into()))?;
+        .map_err(|error| UpdateError::Unavailable(NetworkIssue::transport(error)))?;
     let status = response.status();
     if matches!(status.as_u16(), 403 | 429) || status.is_server_error() {
-        return Err(UpdateError::Unavailable(format!(
-            "GitHub 更新检查不可用（{status}）"
-        )));
+        return Err(UpdateError::Unavailable(NetworkIssue::http(status)));
     }
     if status != StatusCode::OK {
-        return Err(UpdateError::Invalid(format!("更新源返回 {status}")));
+        return Err(UpdateError::Invalid(NetworkIssue::http(status)));
     }
     let next = response
         .headers()
         .get(header::LINK)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|link| link.contains("rel=\"next\""));
-    Ok((body(response).await.map_err(UpdateError::Invalid)?, next))
+    Ok((body_limited(response, MAX_RESPONSE_BYTES).await.map_err(UpdateError::Invalid)?, next))
 }
 
 async fn candidate(
@@ -442,42 +472,45 @@ async fn candidate(
         .and_then(|item| item["browser_download_url"].as_str())
         .filter(|url| github_url(url, &release.tag_name, &name));
     let Some(url) = url.filter(|_| metadata.next().is_none()) else {
-        return Err(UpdateError::Invalid("GitHub 发布缺少本架构清单".into()));
+        return Err(UpdateError::Invalid(NetworkIssue::new(ErrorCode::InvalidResponse)));
     };
     let (raw, _) = github_json(http, url).await?;
-    let manifest = validate_manifest(raw, target, channel, bridge).map_err(UpdateError::Invalid)?;
+    let manifest = validate_manifest(raw, target, channel, bridge)
+        .map_err(|_| UpdateError::Invalid(NetworkIssue::new(ErrorCode::InvalidData)))?;
     if manifest.tag != release.tag_name {
-        return Err(UpdateError::Invalid("GitHub 清单与发布标签不一致".into()));
+        return Err(UpdateError::Invalid(NetworkIssue::new(ErrorCode::IntegrityFailed)));
     }
     let (commit, _) =
         github_json(http, &format!("{GITHUB_API}/commits/{}", release.tag_name)).await?;
     if commit["sha"].as_str() != Some(&manifest.commit) {
-        return Err(UpdateError::Invalid(
-            "GitHub 清单与标签 commit 不一致".into(),
-        ));
+        return Err(UpdateError::Invalid(NetworkIssue::new(ErrorCode::IntegrityFailed)));
     }
     if !assets_match(&manifest.artifacts, &release.assets) {
-        return Err(UpdateError::Invalid("GitHub 清单与安装包资产不一致".into()));
+        return Err(UpdateError::Invalid(NetworkIssue::new(ErrorCode::IntegrityFailed)));
     }
     Ok(manifest)
 }
 
-pub async fn check_update(info: &BuildInfo) -> Result<Option<UpdateInfo>, String> {
+type UpdateResult = Result<Option<UpdateInfo>, (String, NetworkIssue)>;
+
+pub async fn check_update(info: &BuildInfo, fallback: impl FnOnce(NetworkIssue)) -> UpdateResult {
+    let unsupported = NetworkIssue::new(ErrorCode::UnsupportedVersion);
     if !info.updates_enabled || info.channel == Channel::Debug {
-        return Err("当前构建未启用在线更新".into());
+        return Err(("当前构建未启用在线更新".into(), unsupported));
     }
-    let http = client("LumaTile-UpdateChecker", UPDATE_TIMEOUT_SECONDS)?;
+    let http = client("LumaTile-UpdateChecker", UPDATE_TIMEOUT_SECONDS)
+        .map_err(|message| (message, NetworkIssue::new(ErrorCode::Unexpected)))?;
     let target = if info.platform == "macos" {
         MAC
     } else {
         WINDOWS
     };
     let bridge = if info.channel == Channel::Stable {
-        bridge_version(MIGRATION_POLICY)?
+        bridge_version(MIGRATION_POLICY).map_err(|message| (message.into(), unsupported))?
     } else {
         None
     };
-    let current = channel_version(&info.version, info.channel)?;
+    let current = channel_version(&info.version, info.channel).map_err(|message| (message.into(), unsupported))?;
     let channel = info.channel;
     let url = format!(
         "{API_ORIGIN}/public/channels/{}/releases/{}.json",
@@ -488,6 +521,7 @@ pub async fn check_update(info: &BuildInfo) -> Result<Option<UpdateInfo>, String
         async {
             let raw = fetch_public_release(&http, &url).await?;
             validate_public_manifest(raw, target, channel, bridge.as_deref(), &current)
+                .map_err(|_| NetworkIssue::new(ErrorCode::InvalidData))
         },
         async {
             tokio::time::timeout(
@@ -502,32 +536,37 @@ pub async fn check_update(info: &BuildInfo) -> Result<Option<UpdateInfo>, String
                 ),
             )
             .await
-            .map_err(|_| UPDATE_NETWORK_ERROR)?
+            .map_err(|_| NetworkIssue::new(ErrorCode::Timeout))?
         },
+        fallback,
     )
     .await
 }
 
-async fn fetch_public_release(http: &Client, url: &str) -> Result<Value, String> {
+async fn fetch_public_release(http: &Client, url: &str) -> Result<Value, NetworkIssue> {
     let response = http
         .get(url)
         .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|_| "公开更新清单不可用")?;
+        .map_err(NetworkIssue::transport)?;
     if response.status() != StatusCode::OK {
-        return Err("公开更新清单不可用".into());
+        return Err(NetworkIssue::http(response.status()));
     }
-    body(response).await
+    body_limited(response, MAX_RESPONSE_BYTES).await
 }
 
 async fn update_with_fallback(
-    primary: impl Future<Output = Result<Option<UpdateInfo>, String>>,
-    backup: impl Future<Output = Result<Option<UpdateInfo>, String>>,
-) -> Result<Option<UpdateInfo>, String> {
+    primary: impl Future<Output = Result<Option<UpdateInfo>, NetworkIssue>>,
+    backup: impl Future<Output = Result<Option<UpdateInfo>, NetworkIssue>>,
+    fallback: impl FnOnce(NetworkIssue),
+) -> UpdateResult {
     match primary.await {
         Ok(result) => Ok(result),
-        Err(_) => backup.await.map_err(|_| UPDATE_NETWORK_ERROR.into()),
+        Err(issue) => {
+            fallback(issue);
+            backup.await.map_err(|issue| (UPDATE_NETWORK_ERROR.into(), issue))
+        }
     }
 }
 
@@ -538,7 +577,7 @@ async fn github_update(
     channel: Channel,
     bridge: Option<&str>,
     current: &Version,
-) -> Result<Option<UpdateInfo>, String> {
+) -> Result<Option<UpdateInfo>, NetworkIssue> {
     const MAX_PAGES: u8 = 5;
     let mut releases = Vec::new();
     let mut first_error = None;
@@ -546,15 +585,15 @@ async fn github_update(
         let (raw, next) = github_json(http, &format!("{releases_url}?per_page=100&page={page}"))
             .await
             .map_err(|error| match error {
-                UpdateError::Invalid(text) | UpdateError::Unavailable(text) => text,
+                UpdateError::Invalid(issue) | UpdateError::Unavailable(issue) => issue,
             })?;
-        let items = raw.as_array().ok_or("GitHub 发布列表无效")?;
+        let items = raw.as_array().ok_or(NetworkIssue::new(ErrorCode::InvalidResponse))?;
         for raw in items {
             let Some(release) = serde_json::from_value::<Release>(raw.clone())
                 .ok()
                 .filter(|release| !release.tag_name.trim().is_empty())
             else {
-                first_error.get_or_insert_with(|| "GitHub 发布列表包含无效条目".to_owned());
+                first_error.get_or_insert(NetworkIssue::new(ErrorCode::InvalidResponse));
                 continue;
             };
             if release.draft || release.prerelease != (channel == Channel::Alpha) {
@@ -595,7 +634,7 @@ async fn github_update(
             break;
         }
         if page == MAX_PAGES {
-            return Err("GitHub 发布列表过长，无法完成更新检查".into());
+            return Err(NetworkIssue::new(ErrorCode::InvalidResponse));
         }
     }
     releases.sort_by(|a, b| b.0.cmp(&a.0));
@@ -616,7 +655,7 @@ async fn github_update(
         }
     }
     if let Some(error) = first_error {
-        return Err(format!("没有可核验的本平台更新：{error}"));
+        return Err(error);
     }
     Ok(None)
 }
@@ -768,6 +807,8 @@ fn config_etag(value: &str) -> Option<header::HeaderValue> {
 pub struct ConfigResult {
     value: Value,
     pub failed: bool,
+    #[serde(skip)]
+    pub issue: Option<NetworkIssue>,
 }
 
 pub async fn fetch_remote_config(
@@ -780,6 +821,7 @@ pub async fn fetch_remote_config(
         return ConfigResult {
             value: Value::Null,
             failed: false,
+            issue: None,
         };
     }
     let channel = channel_name(info.channel);
@@ -789,6 +831,7 @@ pub async fn fetch_remote_config(
         return ConfigResult {
             value: read_config_cache(&path, channel).map_or(Value::Null, |cache| cache.envelope),
             failed: false,
+            issue: None,
         };
     }
     fetch_config(
@@ -815,8 +858,11 @@ async fn fetch_config(
         now.checked_sub(cached.fetched_at)
             .is_some_and(|age| age < cached.ttl_seconds)
     });
-    let mut failed = force || !fresh;
-    if let Some(http) = http.filter(|_| failed) {
+    let refresh = async {
+        if !force && fresh {
+            return Ok(None);
+        }
+        let http = http.ok_or(NetworkIssue::new(ErrorCode::Unexpected))?;
         let mut request = http.get(url).header(header::ACCEPT, "application/json");
         let etag = cached
             .as_ref()
@@ -826,48 +872,36 @@ async fn fetch_config(
         if let Some(etag) = etag {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
-        if let Ok(response) = request.send().await {
-            match response.status() {
-                StatusCode::NOT_MODIFIED if conditional => {
-                    if let Some(cached) = &mut cached {
-                        cached.fetched_at = now;
-                        let _ = storage::atomic_json(path, cached);
-                        failed = false;
-                    }
-                }
-                StatusCode::OK => {
-                    let etag = response
-                        .headers()
-                        .get(header::ETAG)
-                        .and_then(|value| value.to_str().ok())
-                        .filter(|value| config_etag(value).is_some())
-                        .map(str::to_owned);
-                    if let Ok(envelope) = body_limited(response, MAX_CONFIG_BYTES).await {
-                        let ttl = config_ttl(&envelope, channel).filter(|_| {
-                            serde_json::to_vec(&envelope)
-                                .is_ok_and(|bytes| bytes.len() <= MAX_CONFIG_BYTES)
-                        });
-                        if let Some(ttl_seconds) = ttl {
-                            let next = ConfigCache {
-                                channel: channel.into(),
-                                etag,
-                                fetched_at: now,
-                                ttl_seconds,
-                                envelope,
-                            };
-                            let _ = storage::atomic_json(path, &next);
-                            cached = Some(next);
-                            failed = false;
-                        }
-                    }
-                }
-                _ => {}
+        let response = request.send().await.map_err(NetworkIssue::transport)?;
+        let next = match response.status() {
+            StatusCode::NOT_MODIFIED if conditional => {
+                let mut next = cached.take().ok_or(NetworkIssue::new(ErrorCode::InvalidResponse))?;
+                next.fetched_at = now;
+                next
             }
-        }
-    }
+            StatusCode::OK => {
+                let etag = response
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| config_etag(value).is_some())
+                    .map(str::to_owned);
+                let envelope = body_limited(response, MAX_CONFIG_BYTES).await?;
+                let ttl_seconds = config_ttl(&envelope, channel)
+                    .filter(|_| serde_json::to_vec(&envelope).is_ok_and(|bytes| bytes.len() <= MAX_CONFIG_BYTES))
+                    .ok_or(NetworkIssue::new(ErrorCode::InvalidData))?;
+                ConfigCache { channel: channel.into(), etag, fetched_at: now, ttl_seconds, envelope }
+            }
+            status => return Err(NetworkIssue::http(status)),
+        };
+        let issue = storage::atomic_json(path, &next).err().map(|error| NetworkIssue::new(write_error(&error)));
+        cached = Some(next);
+        Ok(issue)
+    }.await;
     ConfigResult {
         value: cached.map_or(Value::Null, |cached| cached.envelope),
-        failed,
+        failed: refresh.is_err(),
+        issue: refresh.unwrap_or_else(Some),
     }
 }
 
@@ -1076,24 +1110,34 @@ mod tests {
         };
         assert!(tauri::async_runtime::block_on(update_with_fallback(
             future::ready(Ok(None)),
-            github
+            github,
+            |_| panic!("primary succeeded")
         ))
         .unwrap()
         .is_none());
         assert_eq!(calls.get(), 0);
 
-        for failure in ["404", "超时", "非法清单"] {
+        for failure in [
+            NetworkIssue::http(StatusCode::NOT_FOUND),
+            NetworkIssue::new(ErrorCode::Timeout),
+            NetworkIssue::new(ErrorCode::InvalidData),
+        ] {
             let primary = async {
                 calls.set(1);
-                Err(failure.into())
+                Err(failure)
             };
             let github = async {
                 assert_eq!(calls.get(), 1);
                 calls.set(2);
-                Err("GitHub 不可用".into())
+                Err(NetworkIssue::http(StatusCode::TOO_MANY_REQUESTS))
             };
-            let result = tauri::async_runtime::block_on(update_with_fallback(primary, github));
-            assert_eq!(result.err().as_deref(), Some(UPDATE_NETWORK_ERROR));
+            let result = tauri::async_runtime::block_on(update_with_fallback(primary, github, |issue| {
+                assert_eq!(issue, failure);
+            }));
+            let (message, issue) = result.err().unwrap();
+            assert_eq!(message, UPDATE_NETWORK_ERROR);
+            assert_eq!(issue.code, ErrorCode::RateLimited);
+            assert_eq!(issue.status, Some(429));
             assert_eq!(calls.get(), 2);
         }
     }
@@ -1317,6 +1361,7 @@ mod tests {
             let (url, request) = http_once("200 OK", "", "x".repeat(MAX_CONFIG_BYTES + 1));
             let oversized = run(url, 311, true).await;
             assert!(oversized.failed);
+            assert_eq!(oversized.issue.unwrap().code, ErrorCode::InvalidResponse);
             assert_eq!(oversized.value, envelope);
             request.join().unwrap();
             assert_eq!(read_config_cache(&path, "stable").unwrap().fetched_at, 310);
@@ -1324,8 +1369,19 @@ mod tests {
             let (url, request) = http_once("200 OK", "", json!({"schemaVersion": 2}).to_string());
             let invalid = run(url, 312, true).await;
             assert!(invalid.failed);
+            assert_eq!(invalid.issue.unwrap().code, ErrorCode::InvalidData);
             assert_eq!(invalid.value, envelope);
             request.join().unwrap();
+            for (status, body, issue) in [
+                ("503 Service Unavailable", "", NetworkIssue::http(StatusCode::SERVICE_UNAVAILABLE)),
+                ("200 OK", "{", NetworkIssue::new(ErrorCode::ParseFailed)),
+            ] {
+                let (url, request) = http_once(status, "", body.into());
+                let rejected = run(url, 313, true).await;
+                request.join().unwrap();
+                assert_eq!(rejected.issue, Some(issue));
+                assert_eq!(serde_json::to_value(rejected).unwrap(), json!({"failed":true,"value":envelope}));
+            }
             let offline = fetch_remote_config(&stable_build(MAC), dir.path(), false, true).await;
             assert!(!offline.failed);
             assert_eq!(offline.value, envelope);

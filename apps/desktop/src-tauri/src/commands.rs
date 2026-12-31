@@ -2,6 +2,7 @@ use crate::{
     crypto::CryptoBox,
     diagnostics::{duration_ms, Diagnostics, ErrorCode, Module, Outcome, Record, Stage},
     identity::{AppPaths, BuildInfo},
+    network::NetworkIssue,
     school_window::{self, GradeOptions, Request, ScheduleOptions},
     session_vault::SessionVault,
     storage::{self, CreditRulesStore, ScheduleStore, SettingsStore, TaskStore},
@@ -406,13 +407,21 @@ pub async fn desktop_network(
     }
     match method.as_str() {
         "checkUpdate" => {
-            let result = crate::network::check_update(&state.info).await;
-            log_network_result(&state, Module::Update, Stage::Check, result.is_err());
-            response(result)
+            let trace = uuid::Uuid::new_v4().to_string();
+            let started = Instant::now();
+            let result = crate::network::check_update(&state.info, |issue| {
+                let record = Record::new(&trace, Module::Update, Stage::Check, Outcome::Fallback);
+                log_network_result(&state, record, Some(issue), started);
+            }).await;
+            let outcome = if result.is_ok() { Outcome::Succeeded } else { Outcome::Failed };
+            let record = Record::new(trace, Module::Update, Stage::Check, outcome);
+            log_network_result(&state, record, result.as_ref().err().map(|(_, issue)| *issue), started);
+            response(result.map_err(|(message, _)| message))
         }
         "fetchAnnouncement" => crate::network::fetch_announcement(&state.info).await,
         "fetchRemoteConfig" => {
             let cache_only = params["cacheOnly"].as_bool().unwrap_or(false);
+            let started = Instant::now();
             let result = crate::network::fetch_remote_config(
                 &state.info,
                 &state.paths.config_dir,
@@ -421,7 +430,10 @@ pub async fn desktop_network(
             )
             .await;
             if !cache_only {
-                log_network_result(&state, Module::Config, Stage::Refresh, result.failed);
+                let stage = if !result.failed && result.issue.is_some() { Stage::Save } else { Stage::Refresh };
+                let outcome = if result.issue.is_some() { Outcome::Failed } else { Outcome::Succeeded };
+                let record = Record::new(uuid::Uuid::new_v4().to_string(), Module::Config, stage, outcome);
+                log_network_result(&state, record, result.issue, started);
             }
             serde_json::to_value(result).map_err(err)
         }
@@ -443,14 +455,12 @@ pub async fn desktop_network(
     }
 }
 
-fn log_network_result(state: &Desktop, module: Module, stage: Stage, failed: bool) {
-    let mut record = Record::new(
-        uuid::Uuid::new_v4().to_string(), module, stage,
-        if failed { Outcome::Failed } else { Outcome::Succeeded },
-    );
-    if failed {
-        record.error_code = Some(ErrorCode::NetworkUnavailable);
+fn log_network_result(state: &Desktop, mut record: Record, issue: Option<NetworkIssue>, started: Instant) {
+    if let Some(issue) = issue {
+        record.error_code = Some(issue.code);
+        record.http_status = issue.status.filter(|status| (100..=599).contains(status));
     }
+    record.duration_ms = Some(duration_ms(started));
     state.diagnostics.record(record);
 }
 
