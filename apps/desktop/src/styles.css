@@ -314,17 +314,16 @@ select {
 }
 
 .page-header {
-    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
     margin-bottom: 25px
 }
 
-.eyebrow {
-    display: block;
-    margin-bottom: 7px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: .16em;
-    color: var(--primary)
+.page-header-copy {
+    min-width: 0
 }
 
 .page-header h1,
@@ -342,20 +341,11 @@ select {
     font-size: 13px
 }
 
-.page-header>.search-box,
-.page-header>.header-actions,
-.save-top {
-    position: absolute;
-    right: 0;
-    bottom: 0
-}
-
 .hero-card {
     position: relative;
-    min-height: 246px;
     display: flex;
     overflow: hidden;
-    padding: 34px 40px;
+    padding: 32px 38px;
     margin-bottom: 30px;
     border-radius: 22px;
     color: #fff;
@@ -376,22 +366,11 @@ select {
 .hero-copy {
     position: relative;
     z-index: 1;
-    max-width: 55%
-}
-
-.hero-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 10px;
-    border: 1px solid rgba(255, 255, 255, .23);
-    border-radius: 99px;
-    background: rgba(255, 255, 255, .1);
-    font-size: 10px
+    max-width: 100%
 }
 
 .hero-copy h2 {
-    margin: 19px 0 9px;
+    margin: 0 0 9px;
     font-size: 27px;
     letter-spacing: -.025em
 }
@@ -722,7 +701,8 @@ select {
 }
 
 .tool-card {
-    min-height: 275px;
+    display: flex;
+    flex-direction: column;
     padding: 22px;
     border: 1px solid var(--line);
     border-radius: 17px;
@@ -742,21 +722,8 @@ select {
     justify-content: space-between
 }
 
-.tool-version {
-    font-size: 9px;
-    color: var(--muted)
-}
-
-.category {
-    display: block;
-    margin-top: 20px;
-    color: var(--primary);
-    font-size: 9px;
-    font-weight: 700
-}
-
 .tool-card h2 {
-    margin: 6px 0;
+    margin: 16px 0 6px;
     font-size: 17px
 }
 
@@ -768,54 +735,17 @@ select {
     line-height: 1.7
 }
 
-.tool-meta {
-    display: flex;
-    gap: 17px;
-    margin: 15px 0
-}
-
-.tool-meta span {
-    display: flex;
-    gap: 5px;
-    align-items: center;
-    color: var(--muted);
-    font-size: 9px
-}
-
 .tool-card>button {
     display: flex;
     align-items: center;
     gap: 7px;
+    margin-top: 16px;
+    padding: 0;
     border: 0;
     background: transparent;
     color: var(--primary);
     font-size: 11px;
     font-weight: 700
-}
-
-.tool-card.coming {
-    display: grid;
-    place-items: center;
-    align-content: center;
-    border-style: dashed;
-    text-align: center;
-    box-shadow: none
-}
-
-.coming-mark {
-    display: grid;
-    place-items: center;
-    width: 48px;
-    height: 48px;
-    border-radius: 14px;
-    background: var(--surface-2);
-    color: var(--faint);
-    font-size: 25px
-}
-
-.tool-card.coming p {
-    max-width: 320px;
-    min-height: 0
 }
 
 .header-actions {

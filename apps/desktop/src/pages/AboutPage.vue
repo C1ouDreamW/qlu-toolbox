@@ -56,17 +56,17 @@ async function copyQQGroupNumber() {
 
 <template>
   <div class="page about-page">
-    <PageHeader eyebrow="ABOUT" title="关于一格有光" description="由学生开发者维护，为更轻松的校园生活而做。" />
+    <PageHeader title="关于一格有光" />
     <section class="about-hero">
       <div class="about-logo"><img :src="logoUrl" alt="一格有光 Logo" /></div>
       <div>
         <h2>一格有光 · LumaTile{{ data.channel === 'alpha' ? ' Alpha' : data.channel === 'debug' ? ' Debug' : '' }} <span>v{{ data.version }}</span></h2>
         <p>一个注重隐私、完全本地运行的校园效率工具。</p>
         <div class="about-links">
-          <button @click="api.openExternal(data.metadata.repository)"><Github :size="18" /><span><strong>GitHub</strong><small>查看项目源码</small></span><ExternalLink :size="13" /></button>
+          <button @click="api.openExternal(data.metadata.repository)"><Github :size="18" /><span><strong>GitHub</strong><small>C1ouDreamW/qlu-toolbox</small></span><ExternalLink :size="13" /></button>
           <button class="about-contact-card" type="button" title="点击复制群号" :aria-label="`复制 QQ 群号 ${qqGroupNumber}`" @click="copyQQGroupNumber"><span class="qq-symbol">Q</span><span><strong>加入 QQ 群</strong><small>{{ qqGroupNumber }}</small></span><Copy :size="13" /></button>
           <button @click="api.openExternal(`mailto:${data.metadata.email}`)"><Mail :size="18" /><span><strong>联系作者</strong><small>cloud_aaa@163.com</small></span></button>
-          <button @click="emit('feedback')"><Bug :size="18" /><span><strong>反馈问题</strong><small>在应用内告诉我们</small></span></button>
+          <button @click="emit('feedback')"><Bug :size="18" /><span><strong>反馈问题</strong></span></button>
           <template v-if="remoteLinks">
             <button v-if="remoteLinks.qqGroup" @click="api.openExternal(remoteLinks.qqGroup!)"><ExternalLink :size="18" /><span><strong>QQ 群直达</strong></span></button>
             <button v-if="remoteLinks.helpDoc" @click="api.openExternal(remoteLinks.helpDoc!)"><ExternalLink :size="18" /><span><strong>帮助文档</strong></span></button>

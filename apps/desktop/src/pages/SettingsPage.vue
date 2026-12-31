@@ -75,25 +75,25 @@ function openDataLocation(key: 'settings' | 'tasks' | 'schedules') {
 
 <template>
   <div class="page settings-page">
-    <PageHeader eyebrow="PREFERENCES" title="设置" description="按照你的习惯调整工具箱。">
+    <PageHeader title="设置">
       <button class="primary-button save-top" @click="save"><Save :size="17" /> 保存更改</button>
     </PageHeader>
 
     <section class="settings-section">
-      <div class="settings-title"><Monitor :size="20" /><div><h2>通用</h2><p>外观、文件保存和登录偏好</p></div></div>
+      <div class="settings-title"><Monitor :size="20" /><div><h2>通用</h2></div></div>
       <div class="settings-card">
-        <div class="setting-row"><div><strong>默认保存位置</strong><span>导出的 Excel 文件会优先保存到这里</span></div><div class="path-picker"><input v-model="form.default_output_dir" /><button class="secondary-button" @click="browse"><FolderOpen :size="16" /> 选择</button></div></div>
-        <div class="setting-row"><div><strong>界面主题</strong><span>更改会在保存后立即生效</span></div><div class="segmented theme-segments"><button :class="{active:form.theme==='light'}" @click="form.theme='light'"><Sun :size="15" />浅色</button><button :class="{active:form.theme==='dark'}" @click="form.theme='dark'"><Moon :size="15" />深色</button><button :class="{active:form.theme==='system'}" @click="form.theme='system'"><Monitor :size="15" />跟随系统</button></div></div>
-        <div class="setting-row"><div><strong>启动页</strong><span>打开应用时默认显示的页面</span></div><div class="segmented theme-segments"><button :class="{active:form.start_page==='schedule'}" @click="form.start_page='schedule'"><CalendarDays :size="15" />课表</button><button :class="{active:form.start_page==='home'}" @click="form.start_page='home'"><Home :size="15" />首页</button><button :class="{active:form.start_page==='last'}" @click="form.start_page='last'"><History :size="15" />上次页面</button></div></div>
-        <label class="setting-row toggle-row"><div><strong>保留教务登录状态</strong><span>下次使用时可能无需重新登录</span></div><input v-model="form.keep_login_state" type="checkbox" class="switch" /></label>
-        <div class="setting-row"><div><strong>教务采集通道</strong><span>优先通过加密保存的登录态直连后台接口，失败或过期时自动回退到教务浏览器</span></div><div class="segmented theme-segments"><button :class="{active:form.school_fetch_channel==='auto'}" @click="form.school_fetch_channel='auto'">快速接口优先</button><button :class="{active:form.school_fetch_channel==='webview'}" @click="form.school_fetch_channel='webview'">仅用教务浏览器</button></div></div>
-        <label class="setting-row toggle-row"><div><strong>启动时检查更新</strong><span>{{ data.channel === 'debug' ? 'Debug 版本使用开发构建，不提供在线更新' : '检查成功后 6 小时内不再自动检查，仍可手动检查' }}</span></div><input v-model="form.check_updates" :disabled="data.channel === 'debug'" type="checkbox" class="switch" /></label>
-        <label class="setting-row toggle-row"><div><strong>匿名使用统计</strong><span>正式版每天成功上报一次，仅含随机安装编号、版本、渠道和系统信息</span></div><input v-model="form.anonymous_stats" :disabled="data.channel === 'debug' || data.channel === 'alpha'" type="checkbox" class="switch" /></label>
+        <div class="setting-row"><div><strong>默认保存位置</strong><span>成绩导出默认目录</span></div><div class="path-picker"><input v-model="form.default_output_dir" /><button class="secondary-button" @click="browse"><FolderOpen :size="16" /> 选择</button></div></div>
+        <div class="setting-row"><div><strong>界面主题</strong></div><div class="segmented theme-segments"><button :class="{active:form.theme==='light'}" @click="form.theme='light'"><Sun :size="15" />浅色</button><button :class="{active:form.theme==='dark'}" @click="form.theme='dark'"><Moon :size="15" />深色</button><button :class="{active:form.theme==='system'}" @click="form.theme='system'"><Monitor :size="15" />跟随系统</button></div></div>
+        <div class="setting-row"><div><strong>启动页</strong></div><div class="segmented theme-segments"><button :class="{active:form.start_page==='schedule'}" @click="form.start_page='schedule'"><CalendarDays :size="15" />课表</button><button :class="{active:form.start_page==='home'}" @click="form.start_page='home'"><Home :size="15" />首页</button><button :class="{active:form.start_page==='last'}" @click="form.start_page='last'"><History :size="15" />上次页面</button></div></div>
+        <label class="setting-row toggle-row"><div><strong>保留教务登录状态</strong></div><input v-model="form.keep_login_state" type="checkbox" class="switch" /></label>
+        <div class="setting-row"><div><strong>教务采集通道</strong><span>优先复用加密登录态直连，失败时自动回退到教务浏览器</span></div><div class="segmented theme-segments"><button :class="{active:form.school_fetch_channel==='auto'}" @click="form.school_fetch_channel='auto'">快速接口优先</button><button :class="{active:form.school_fetch_channel==='webview'}" @click="form.school_fetch_channel='webview'">仅用教务浏览器</button></div></div>
+        <label class="setting-row toggle-row"><div><strong>启动时检查更新</strong><span v-if="data.channel === 'debug'">Debug 版本不提供在线更新</span></div><input v-model="form.check_updates" :disabled="data.channel === 'debug'" type="checkbox" class="switch" /></label>
+        <label class="setting-row toggle-row"><div><strong>匿名使用统计</strong><span>仅上报随机编号、版本、渠道与系统信息，不含个人数据</span></div><input v-model="form.anonymous_stats" :disabled="data.channel === 'debug' || data.channel === 'alpha'" type="checkbox" class="switch" /></label>
       </div>
     </section>
 
     <section class="settings-section">
-      <div class="settings-title"><Database :size="20" /><div><h2>数据与隐私</h2><p>查看和管理保存在本机的数据</p></div></div>
+      <div class="settings-title"><Database :size="20" /><div><h2>数据与隐私</h2></div></div>
       <div class="settings-card data-card">
         <div v-for="item in [{k:'settings',n:'设置文件'},{k:'schedules',n:'课表数据'},{k:'tasks',n:'任务记录'}]" :key="item.k" class="data-row"><div><strong>{{ item.n }}</strong><span>{{ data.paths[item.k as keyof typeof data.paths] }}</span></div><button class="icon-button" title="打开位置" @click="openDataLocation(item.k as 'settings' | 'tasks' | 'schedules')"><ExternalLink :size="16" /></button></div>
         <label class="setting-row toggle-row"><div><strong>本机诊断日志</strong><span>仅保存在本机 · 最近 7 天且最多 10 MiB · {{ diagnostics?.bytes == null ? '占用不可用' : `已占 ${formatDiagnosticBytes(diagnostics.bytes)}` }}</span><span v-if="diagnosticError" role="alert">{{ diagnosticError }}</span></div><input class="switch" type="checkbox" :checked="diagnostics?.enabled" :disabled="!diagnostics || changingDiagnostics || clearing" @click.prevent="toggleDiagnostics" /></label>

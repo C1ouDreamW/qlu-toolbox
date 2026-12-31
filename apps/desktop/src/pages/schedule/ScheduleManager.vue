@@ -117,7 +117,7 @@ function toggleIgnoredDate(date: string) {
         <ChevronRight :size="16" />
       </button>
       <div v-if="!draft.courses.length" class="manager-empty">
-        <p>暂无课程。可以手工添加，或稍后从教务文件导入。</p>
+        <p>暂无课程</p>
       </div>
     </div>
 
@@ -192,7 +192,7 @@ function toggleIgnoredDate(date: string) {
 
       <section class="settings-group">
         <h2><CalendarOff :size="15" /> 调休/补课</h2>
-        <p class="setting-hint">原日期自动停课。删除全部关联调休后恢复，手动设置的停课日期仍保留。补课日仅显示对应日期的课程。</p>
+        <p class="setting-hint">添加后原日期自动停课（删光关联调休恢复，不覆盖手动停课），补课日仅显示原日期课程。</p>
         <div class="settings-card makeup-adder">
           <label><span>实际补课日</span><input v-model="newMakeUpDate" type="date" /></label>
           <label><span>补哪一天的课</span><input v-model="newMakeUpSourceDate" type="date" /></label>

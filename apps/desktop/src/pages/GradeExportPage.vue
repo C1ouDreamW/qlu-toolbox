@@ -3,7 +3,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import {
   ArrowLeft, FileSpreadsheet, FolderOpen, Play, Square, Check, Circle,
   Loader2, LogIn, ExternalLink, RotateCcw, ChevronDown, ChevronUp,
-  ShieldCheck, Wifi, Calculator, ArrowRight, Sparkles,
+  ShieldCheck, Wifi, Calculator, ArrowRight,
 } from 'lucide-vue-next'
 import { resolveDefaultTerm } from '@lumatile/academic-core'
 import BaseSelect from '@/components/BaseSelect.vue'
@@ -117,12 +117,12 @@ function reset() {
     <button class="back-button" @click="emit('navigate', 'tools')"><ArrowLeft :size="17" /> 返回全部工具</button>
     <div class="grade-heading">
       <div class="tool-icon xl excel"><FileSpreadsheet :size="29" /></div>
-      <div><span class="eyebrow">ACADEMIC TOOL</span><h1>分项成绩导出</h1><p>从教务系统获取经过校验的成绩明细 Excel。</p></div>
-      <div class="trust-badges"><span><ShieldCheck :size="15" /> 本地处理</span><span><Wifi :size="15" /> 需要校园网或 VPN</span></div>
+      <div><h1>分项成绩导出</h1></div>
+      <div class="trust-badges"><span><Wifi :size="15" /> 需要校园网或 VPN</span></div>
     </div>
     <div class="grade-layout">
       <section class="form-panel">
-        <div class="panel-heading"><span>01</span><div><h2>导出设置</h2><p>选择需要查询的学期和保存位置</p></div></div>
+        <div class="panel-heading"><div><h2>导出设置</h2></div></div>
         <div class="field">
           <span>学年</span>
           <BaseSelect :model-value="form.academicYear" :options="academicYearOptions" :disabled="grade.running" aria-label="选择学年" @update:model-value="selectAcademicYear" />
@@ -142,16 +142,16 @@ function reset() {
         <div class="field">
           <span>采集通道</span>
           <div class="segmented theme-segments">
-            <button type="button" :disabled="grade.running" :class="{ active: form.channel === 'auto' }" @click="form.channel = 'auto'">快速接口（默认）</button>
+            <button type="button" :disabled="grade.running" :class="{ active: form.channel === 'auto' }" @click="form.channel = 'auto'">快速接口</button>
             <button type="button" :disabled="grade.running" :class="{ active: form.channel === 'webview' }" @click="form.channel = 'webview'">教务浏览器</button>
           </div>
         </div>
-        <div class="privacy-strip"><ShieldCheck :size="19" /><p><strong>账号信息不会被工具箱收集</strong><span>{{ form.channel === 'auto' ? '优先复用本地加密登录态直连后台接口，需要登录或异常时自动打开独立教务窗口。' : '你将在独立浏览器窗口中完成登录。' }}</span></p></div>
+        <div class="privacy-strip"><ShieldCheck :size="19" /><p><strong>账号信息不会被工具箱收集</strong><span>{{ form.channel === 'auto' ? '优先复用加密登录态直连，未登录或异常时自动打开教务窗口。' : '你将在独立教务窗口中手动登录。' }}</span></p></div>
         <button v-if="!grade.running && !grade.resultPath" class="primary-button wide large-button" @click="start"><Play :size="18" fill="currentColor" /> 开始导出</button>
         <button v-if="grade.running" class="cancel-button wide" @click="command('cancel')"><Square :size="16" fill="currentColor" /> 取消任务</button>
       </section>
       <section class="status-panel" :data-state="grade.failed ? 'error' : grade.resultPath ? 'success' : grade.running ? 'running' : 'idle'">
-        <div class="panel-heading"><span>02</span><div><h2>任务进度 <em v-if="grade.running && grade.channel" class="channel-badge" :data-channel="grade.channel">{{ channelBadgeLabel }}</em></h2><p><template v-if="grade.running && grade.totalSteps > 0">第 {{ grade.step }}/{{ grade.totalSteps }} 步 · </template>{{ grade.status }}</p></div></div>
+        <div class="panel-heading"><div><h2>任务进度 <em v-if="grade.running && grade.channel" class="channel-badge" :data-channel="grade.channel">{{ channelBadgeLabel }}</em></h2><p><template v-if="grade.running && grade.totalSteps > 0">第 {{ grade.step }}/{{ grade.totalSteps }} 步 · </template>{{ grade.status }}</p></div></div>
         <div class="steps">
           <div v-for="(stage, index) in stages" :key="stage.id" class="step" :data-state="stageState(index)">
             <div class="step-line" />
@@ -165,7 +165,7 @@ function reset() {
           <div><button class="primary-button" @click="api.openPath(grade.resultPath)"><ExternalLink :size="16" /> 打开文件</button><button class="secondary-button" @click="api.showItem(grade.resultPath)"><FolderOpen :size="16" /> 所在文件夹</button></div>
           <button class="gpa-guide" @click="emit('navigate', 'gpa')">
             <span class="gpa-guide-icon"><Calculator :size="21" /></span>
-            <span class="gpa-guide-copy"><small><Sparkles :size="13" /> 下一步</small><strong>用刚导出的成绩计算 GPA</strong></span>
+            <span class="gpa-guide-copy"><strong>用刚导出的成绩计算 GPA</strong></span>
             <span class="gpa-guide-action">前往绩点计算器 <ArrowRight :size="17" /></span>
           </button>
           <button class="text-button" @click="reset"><RotateCcw :size="15" /> 再次导出</button>

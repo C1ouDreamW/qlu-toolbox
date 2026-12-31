@@ -108,7 +108,7 @@ function toggleCourse(course: GPACourse) {
     <button class="back-button" @click="emit('navigate', 'tools')"><ArrowLeft :size="17" /> 返回全部工具</button>
     <div class="grade-heading">
       <div class="tool-icon xl gpa"><Calculator :size="29" /></div>
-      <div><span class="eyebrow">ACADEMIC TOOL</span><h1>绩点计算器</h1><p>导入分项成绩 Excel，勾选需要的课程并实时计算 GPA。</p></div>
+      <div><h1>绩点计算器</h1></div>
       <div class="trust-badges"><span><ShieldCheck :size="15" /> 成绩仅在本地读取</span></div>
     </div>
 
@@ -121,7 +121,7 @@ function toggleCourse(course: GPACourse) {
     >
       <div class="drop-orb"><RefreshCw v-if="loading" class="spin" :size="30" /><UploadCloud v-else :size="31" /></div>
       <h2>{{ loading ? '正在读取成绩…' : '拖放 XLSX 文件到这里' }}</h2>
-      <p>使用“分项成绩导出”工具生成的文件，或点击此处选择文件</p>
+      <p>支持「分项成绩导出」生成的 .xlsx 文件</p>
       <button class="primary-button" :disabled="loading" @click.stop="chooseFile"><FolderOpen :size="16" /> 选择 XLSX 文件</button>
       <div v-if="error" class="gpa-error"><AlertCircle :size="16" /> {{ error }}</div>
     </section>
@@ -135,7 +135,7 @@ function toggleCourse(course: GPACourse) {
 
       <section class="gpa-summary">
         <article><span>所选课程</span><strong>{{ summary.selectedCourses }}</strong><small>/ {{ workbook.courses.length }} 门</small></article>
-        <article><span>总学分</span><strong>{{ display(summary.totalCredits, 2) }}</strong><small>所选课程</small></article>
+        <article><span>总学分</span><strong>{{ display(summary.totalCredits, 2) }}</strong></article>
         <article><span>总成绩点</span><strong>{{ display(summary.totalGradePoints, 2) }}</strong><small>绩点 × 学分</small></article>
         <article class="primary"><span>加权平均 GPA</span><strong>{{ display(summary.averageGpa, 3) }}</strong><small>满绩点 5.0</small></article>
       </section>

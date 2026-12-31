@@ -534,7 +534,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
     <template v-if="schedule">
       <header class="schedule-header">
         <div class="schedule-heading">
-          <span class="eyebrow">TIMETABLE</span>
           <h1>{{ schedule.name }}</h1>
           <p>{{ title }}<template v-if="dateRange"> · {{ dateRange }}</template><template v-if="rows.length > 1"> · 共 {{ rows.length }} 份课表</template></p>
         </div>
@@ -619,16 +618,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
     </template>
 
     <template v-else-if="loadError">
-      <PageHeader eyebrow="TIMETABLE" title="课表" description="课表数据出现问题，暂时无法显示。" />
+      <PageHeader title="课表" />
       <section class="empty-card"><div class="empty-icon"><CalendarDays :size="25" /></div><h3>无法读取课表</h3><p>{{ loadError }}</p><button class="secondary-button" @click="switching = true">切换课表</button><button class="danger-ghost" @click="confirmDelete = true">删除无法读取的课表</button></section>
     </template>
 
     <template v-else>
-      <PageHeader eyebrow="TIMETABLE" title="课表" description="把一学期的课程安排在一张周视图里，本地保存，随开随看。" />
+      <PageHeader title="课表" />
       <section class="empty-card schedule-empty">
         <div class="empty-icon"><CalendarDays :size="28" /></div>
         <h3>还没有课表</h3>
-        <p>新建一份空白课表手工维护，或导入教务导出的课表文件和同学分享的备份。</p>
         <div class="empty-actions">
           <button class="primary-button" :disabled="busy" @click="importFromSchool"><Download :size="16" /> 从教务导入</button>
           <button class="secondary-button" :disabled="busy" @click="importFromFile"><FolderOpen :size="16" /> 从文件导入…</button>

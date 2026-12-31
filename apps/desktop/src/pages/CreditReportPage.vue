@@ -238,12 +238,9 @@ function jumpToNode(nodeId: string) {
     <div class="grade-heading">
       <div class="tool-icon xl credit"><BookOpenCheck :size="29" /></div>
       <div>
-        <span class="eyebrow">ACADEMIC PROGRESS</span>
         <h1>学分修读情况</h1>
-        <p>直连教务「学生学业情况查询」（N105515），还原完整培养方案树并加密保存在本机以便离线查看。</p>
       </div>
       <div class="trust-badges">
-        <span><ShieldCheck :size="15" /> 本地加密存储</span>
         <span><Wifi :size="15" /> 刷新需校园网或 VPN</span>
       </div>
     </div>
@@ -254,7 +251,7 @@ function jumpToNode(nodeId: string) {
           <span class="ap-field-label">采集通道</span>
           <div class="segmented ap-channel-segments">
             <button type="button" :disabled="credit.running" :class="{ active: channel === 'auto' }" @click="channel = 'auto'">
-              快速接口（默认）
+              快速接口
             </button>
             <button type="button" :disabled="credit.running" :class="{ active: channel === 'webview' }" @click="channel = 'webview'">
               教务浏览器
@@ -284,8 +281,8 @@ function jumpToNode(nodeId: string) {
         <span>
           {{
             channel === 'auto'
-              ? '优先复用本地加密登录态直连后台接口，异常或未登录时自动打开独立教务窗口。学号、姓名与原始页面仅在内存解析后丢弃。'
-              : '将在独立受限浏览器窗口完成登录并单页采集，学号、姓名与原始页面不会落盘。'
+              ? '优先复用加密登录态直连，未登录或异常时打开教务窗口；学号、姓名与原始页面不落盘。'
+              : '将在独立教务窗口手动登录并采集；学号、姓名与原始页面不落盘。'
           }}
         </span>
       </div>
@@ -326,8 +323,8 @@ function jumpToNode(nodeId: string) {
 
     <section v-if="!report && !credit.running && !credit.loadingSnapshot" class="empty-card ap-empty">
       <div class="empty-icon"><GraduationCap :size="26" /></div>
-      <h3>还没有本地学业进度快照</h3>
-      <p>点击上方「获取学业情况」即可同步本人培养方案树、各模块已修与在修学分、未通过课程与选课建议。</p>
+      <h3>暂无学业记录</h3>
+      <p>点击上方「获取学业情况」从教务系统同步。</p>
     </section>
 
     <template v-if="report">
@@ -494,7 +491,6 @@ function jumpToNode(nodeId: string) {
         <header class="ap-tree-head">
           <div>
             <h3>培养方案完整树</h3>
-            <p class="ap-card-sub">点击模块展开子分支与课程明细，状态严格对齐教务判定。</p>
           </div>
           <div class="ap-tree-actions">
             <button type="button" class="text-button" @click="expandAll">展开全部</button>
